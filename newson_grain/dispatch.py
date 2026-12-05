@@ -477,9 +477,9 @@ def run_film_pipeline_streaming(
     fmt_spec = FILM_FORMAT_SPECS.get(film_format, FILM_FORMAT_SPECS["35mm 4-Perf"])
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
     px_per_um = get_px_per_um(film_format, ref_w)
-    # Physical scale of local optical effects on current frame vs 35mm 1920px reference
-    opt_w_scale = float(w) / float(max(ref_w, 1))
-    px_per_um_local = px_per_um * opt_w_scale
+    # In FIT preview `ref_w == fw` (already downscaled); in 1:1 CROP `ref_w == orig_w` (native 1:1 pixels).
+    # Therefore `px_per_um` and `res_scale = ref_w / 1920.0` are exact in Run, FIT, and 1:1 CROP!
+    res_scale = max(float(ref_w) / 1920.0, 0.1)
 
     use_physical_color = (
         enable_film_color
@@ -547,7 +547,7 @@ def run_film_pipeline_streaming(
                         weave_px = (
                             float(gate_weave)
                             if fmt_spec.gate_width_mm is None
-                            else float(gate_weave) * fmt_spec.weave_um * px_per_um_local
+                            else float(gate_weave) * fmt_spec.weave_um * px_per_um
                         )
                         x = apply_gate_weave(x, weave_px, seed=seed, frame_offset=start)
 
@@ -556,15 +556,15 @@ def run_film_pipeline_streaming(
                             x,
                             turbidity_um=stock.turbidity_um,
                             unscattered_frac=stock.turbidity_unscattered,
-                            px_per_um=px_per_um_local,
+                            px_per_um=px_per_um,
                             strength=float(turbidity_strength),
                         )
 
                     if float(pre_mtf_blur) > 1e-5:
-                        x = apply_pre_mtf(x, float(pre_mtf_blur) * opt_w_scale)
+                        x = apply_pre_mtf(x, float(pre_mtf_blur) * res_scale)
 
                     # Format-scaled & remjet-scaled physical base halation (added BEFORE H&D curve)
-                    base_scale = (stock.halation_base_um * px_per_um_local) / 11.2
+                    base_scale = (stock.halation_base_um * px_per_um) / 11.2
                     eff_hal_rad = max(2.0, float(halation_radius) * max(base_scale, 0.25))
                     remjet_scale = stock.remjet_transmission / 0.26 if enable_film_color else 1.0
                     eff_hal_s = float(halation_strength) * remjet_scale
@@ -595,7 +595,7 @@ def run_film_pipeline_streaming(
                     u_dens_clean = apply_dir_couplers_and_adjacency(
                         u_dens_clean,
                         stock,
-                        px_per_um=px_per_um_local,
+                        px_per_um=px_per_um,
                         dir_strength=dir_strength,
                         edge_strength=dir_strength,
                     )

@@ -69,7 +69,7 @@ class NewsonFilmEmulation:
                 "halation_threshold": ("FLOAT", {"default": 0.55, "min": 0.05, "max": 1.50, "step": 0.02}),
                 "bloom_strength": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 1.0, "step": 0.02}),
                 "highlight_expansion": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 3.0, "step": 0.05}),
-                "pre_mtf_blur": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.50, "step": 0.02}),
+                "pre_mtf_blur": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.05}),
                 "gate_weave": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 3.0, "step": 0.05}),
                 "scanner_acutance": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.02}),
                 # Section 3: Film Color

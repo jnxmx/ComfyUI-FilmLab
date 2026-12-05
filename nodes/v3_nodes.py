@@ -227,9 +227,9 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     "pre_mtf_blur",
                     default=0.0,
                     min=0.0,
-                    max=1.50,
-                    step=0.02,
-                    tooltip="Optional extra Gaussian pre-blur (0.0 uses pure physical Frieser turbidity).",
+                    max=6.0,
+                    step=0.05,
+                    tooltip="Optional extra Gaussian pre-blur in 1920px-reference pixels (0.0 uses pure physical Frieser turbidity).",
                 ),
                 io.Float.Input(
                     "gate_weave",
