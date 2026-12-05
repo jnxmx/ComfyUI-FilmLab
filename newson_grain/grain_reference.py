@@ -1,10 +1,12 @@
 """Vectorized PyTorch reference implementation (MPS/CPU/CUDA fallback & test oracle).
 
-Implements Newson et al. (2017) pixel-wise Boolean grain synthesis with:
-- ChickenDream exact lambda & truncated log-normal moment correction
-- Roberts R2 Morton-sorted QMC filter offsets
-- Stateless Philox-4x32-7 PRNG emulated via int64 for exact CPU/MPS compatibility
-- Cornish-Fisher large-lambda Poisson approximation
+Implements:
+- Campbell-exact translucent biweight dye clouds (0 < cloud_kappa < 50) & classic
+  Newson et al. (2017) hard Boolean silver disks (cloud_kappa <= 0 or >= 50)
+- Exact Lewis-Shedler inhomogeneous Poisson thinning with bilinear exposure lookup
+  for delta > 1.0 (eliminates cell-grid rectangular blockiness at large grain sizes)
+- ChickenDream truncated log-normal moment correction & Roberts R2 Morton-sorted QMC
+- Stateless Philox-4x32-7 PRNG emulated via int64 for exact CPU/MPS/CUDA parity
 """
 
 from __future__ import annotations
@@ -49,10 +51,10 @@ def _philox4x32_7_torch(
     for _ in range(7):
         p0 = x0 * _PHILOX_M0
         p1 = x2 * _PHILOX_M1
-        hi0 = (p0 >> 32) & _MASK32
         lo0 = p0 & _MASK32
-        hi1 = (p1 >> 32) & _MASK32
+        hi0 = (p0 >> 32) & _MASK32
         lo1 = p1 & _MASK32
+        hi1 = (p1 >> 32) & _MASK32
 
         x0 = (hi1 ^ x1 ^ k0) & _MASK32
         x1 = lo1
@@ -124,6 +126,44 @@ def _sample_poisson_torch(
     return counts
 
 
+def _bilinear_sample_2d(plane: torch.Tensor, x_pos: torch.Tensor, y_pos: torch.Tensor) -> torch.Tensor:
+    """Bilinearly sample 2D [H, W] tensor at continuous pixel coordinates (x_pos, y_pos)."""
+    h, w = plane.shape
+    fx = (x_pos - 0.5).clamp(0.0, float(w - 1))
+    fy = (y_pos - 0.5).clamp(0.0, float(h - 1))
+    x0 = torch.floor(fx).to(dtype=torch.int64)
+    y0 = torch.floor(fy).to(dtype=torch.int64)
+    x1 = (x0 + 1).clamp(max=w - 1)
+    y1 = (y0 + 1).clamp(max=h - 1)
+    wx = fx - x0.to(dtype=torch.float32)
+    wy = fy - y0.to(dtype=torch.float32)
+
+    v00 = plane[y0, x0]
+    v10 = plane[y0, x1]
+    v01 = plane[y1, x0]
+    v11 = plane[y1, x1]
+    return (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy) + (v01 * (1.0 - wx) + v11 * wx) * wy
+
+
+def _cell_max_lambda_torch(
+    lam_plane: torch.Tensor,
+    cx: torch.Tensor,
+    cy: torch.Tensor,
+    delta: float,
+) -> torch.Tensor:
+    """Upper-bound cell lambda across center & 4 corners for Lewis-Shedler thinning."""
+    h, w = lam_plane.shape
+    cx_f = cx.to(dtype=torch.float32)
+    cy_f = cy.to(dtype=torch.float32)
+
+    lam_max = torch.zeros_like(cx_f)
+    for ox, oy in ((0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)):
+        px = torch.floor((cx_f + ox) * delta).to(dtype=torch.int64).clamp(0, w - 1)
+        py = torch.floor((cy_f + oy) * delta).to(dtype=torch.int64).clamp(0, h - 1)
+        lam_max = torch.maximum(lam_max, lam_plane[py, px])
+    return lam_max
+
+
 def newson_grain_forward_pytorch(
     input_bchw: torch.Tensor,
     qmc_offsets: torch.Tensor,
@@ -139,8 +179,9 @@ def newson_grain_forward_pytorch(
     frame_offset: int,
     constant_frame: bool,
     constant_planes: bool,
+    cloud_kappa: float = 0.0,
 ) -> torch.Tensor:
-    """Vectorized PyTorch Boolean film grain rendering on [B, C, H, W] in [0, 1]."""
+    """Vectorized PyTorch film grain rendering on [B, C, H, W] in [0, 1]."""
     b, c, h, w = input_bchw.shape
     device = input_bchw.device
     n_variants, n_samples, _ = qmc_offsets.shape
@@ -153,7 +194,6 @@ def newson_grain_forward_pytorch(
     xs = torch.arange(w, device=device, dtype=torch.float32) + 0.5
     grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")  # [H, W]
 
-    # Per-pixel variant index from integer hash to prevent spatial QMC repetition
     ix = torch.arange(w, device=device, dtype=torch.int64).view(1, w)
     iy = torch.arange(h, device=device, dtype=torch.int64).view(h, 1)
     var_idx = ((ix * 73856093) ^ (iy * 19349663) ^ (seed & _MASK32)) % n_variants  # [H, W]
@@ -167,6 +207,9 @@ def newson_grain_forward_pytorch(
     inv_delta = 1.0 / delta
     two_pi = 2.0 * math.pi
     has_dev = dev > 1e-6 and sigma_ln > 1e-6
+    soft_cloud = 0.0 < float(cloud_kappa) < 50.0
+    kappa = float(cloud_kappa)
+    use_thinning = delta > 1.0 + 1e-5
 
     for bi in range(b):
         f_seed = 0 if constant_frame else (int(frame_offset) + bi)
@@ -174,9 +217,8 @@ def newson_grain_forward_pytorch(
             p_seed = 0 if constant_planes else ci
             plane_key = ((int(seed) & _MASK32) ^ (f_seed * 0x9E3779B1) ^ (p_seed * 0x85EBCA77)) & _MASK32
             lam_plane = lambda_map[bi, ci]  # [H, W]
-
-            # Exact uniform-plane fast exit
             u_plane = u[bi, ci]
+
             if float(u_plane.max()) <= 1e-6:
                 out[bi, ci].zero_()
                 continue
@@ -194,9 +236,11 @@ def newson_grain_forward_pytorch(
                 gx = torch.floor(sx * inv_delta).to(dtype=torch.int64)
                 gy = torch.floor(sy * inv_delta).to(dtype=torch.int64)
 
-                covered = torch.zeros((cur_s, h, w), device=device, dtype=torch.bool)
+                if soft_cloud:
+                    tau = torch.zeros((cur_s, h, w), device=device, dtype=torch.float32)
+                else:
+                    covered = torch.zeros((cur_s, h, w), device=device, dtype=torch.bool)
 
-                # Check center cell (0,0) first for maximum early-exit rate, then 8 neighbors
                 for ox, oy in (
                     (0, 0),
                     (-1, 0),
@@ -208,7 +252,7 @@ def newson_grain_forward_pytorch(
                     (-1, 1),
                     (1, 1),
                 ):
-                    active_mask = ~covered
+                    active_mask = (tau < 9.0) if soft_cloud else (~covered)
                     if not active_mask.any():
                         break
 
@@ -217,18 +261,28 @@ def newson_grain_forward_pytorch(
                     sx_a = sx[active_mask]
                     sy_a = sy[active_mask]
 
-                    px = torch.floor((cx.to(dtype=torch.float32) + 0.5) * delta).to(dtype=torch.int64).clamp(0, w - 1)
-                    py = torch.floor((cy.to(dtype=torch.float32) + 0.5) * delta).to(dtype=torch.int64).clamp(0, h - 1)
-                    lam_a = lam_plane[py, px]
+                    if use_thinning:
+                        lam_a = _cell_max_lambda_torch(lam_plane, cx, cy, delta)
+                    else:
+                        px = torch.floor((cx.to(dtype=torch.float32) + 0.5) * delta).to(dtype=torch.int64).clamp(0, w - 1)
+                        py = torch.floor((cy.to(dtype=torch.float32) + 0.5) * delta).to(dtype=torch.int64).clamp(0, h - 1)
+                        lam_a = lam_plane[py, px]
 
                     k_counts = _sample_poisson_torch(lam_a, cx, cy, plane_key)
                     max_k = int(k_counts.max().item()) if k_counts.numel() > 0 else 0
                     if max_k <= 0:
                         continue
 
-                    hit_local = torch.zeros_like(k_counts, dtype=torch.bool)
+                    if soft_cloud:
+                        tau_local = torch.zeros_like(lam_a)
+                    else:
+                        hit_local = torch.zeros_like(k_counts, dtype=torch.bool)
+
                     for gi in range(max_k):
-                        need = (gi < k_counts) & (~hit_local)
+                        if soft_cloud:
+                            need = (gi < k_counts) & (tau_local < 9.0)
+                        else:
+                            need = (gi < k_counts) & (~hit_local)
                         if not need.any():
                             break
                         cx_g = cx[need]
@@ -252,13 +306,37 @@ def newson_grain_forward_pytorch(
 
                         dx_g = sx_a[need] - gx_pos
                         dy_g = sy_a[need] - gy_pos
-                        inside = (dx_g * dx_g + dy_g * dy_g) <= r_sq
-                        hit_local[need] = inside
+                        d2 = dx_g * dx_g + dy_g * dy_g
+                        inside = d2 <= r_sq
 
-                    if hit_local.any():
+                        if use_thinning and inside.any():
+                            # Lewis-Shedler inhomogeneous Poisson thinning at continuous (gx_pos, gy_pos)
+                            u_at_g = _bilinear_sample_2d(u_plane, gx_pos, gy_pos).clamp(0.0, 0.9995)
+                            lam_exact = -torch.log1p(-u_at_g) * lam_scale
+                            c3_t = torch.ones_like(cx_g)
+                            rt0, _, _, _ = _philox4x32_7_torch(
+                                cx_g, cy_g, c2_g, c3_t, plane_key, 0x243F6A88
+                            )
+                            u_thin = _u32_to_unit_torch(rt0)
+                            keep = (u_thin * lam_a[need]) < lam_exact
+                            inside = inside & keep
+
+                        if soft_cloud:
+                            t = (1.0 - d2 / r_sq).clamp(min=0.0)
+                            add_tau = torch.where(inside, kappa * t * t, torch.zeros_like(d2))
+                            tau_local[need] = tau_local[need] + add_tau
+                        else:
+                            hit_local[need] = inside
+
+                    if soft_cloud:
+                        tau[active_mask] = tau[active_mask] + tau_local
+                    elif hit_local.any():
                         covered[active_mask] |= hit_local
 
-                hit_sum += covered.to(dtype=torch.float32).sum(dim=0)
+                if soft_cloud:
+                    hit_sum += (1.0 - torch.exp(-tau)).sum(dim=0)
+                else:
+                    hit_sum += covered.to(dtype=torch.float32).sum(dim=0)
 
             out[bi, ci] = (hit_sum / float(n_samples)).clamp(0.0, 1.0)
 

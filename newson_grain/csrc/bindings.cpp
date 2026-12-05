@@ -16,6 +16,7 @@ extern "C" void launch_newson_grain_cuda(
     float rad, float dev, float sigma_filter,
     float delta, float mu_ln, float sigma_ln, float r_max,
     float inv_pi_er2,
+    float cloud_kappa,
     uint32_t base_seed, int64_t frame_offset,
     bool constant_frame, bool constant_planes,
     cudaStream_t stream
@@ -35,7 +36,8 @@ torch::Tensor newson_grain_forward_cuda(
     int64_t seed,
     int64_t frame_offset,
     bool constant_frame,
-    bool constant_planes
+    bool constant_planes,
+    double cloud_kappa = 0.0
 ) {
     TORCH_CHECK(input_bchw.is_cuda(), "input_bchw must be a CUDA tensor");
     TORCH_CHECK(qmc_offsets.is_cuda(), "qmc_offsets must be a CUDA tensor");
@@ -72,6 +74,7 @@ torch::Tensor newson_grain_forward_cuda(
         static_cast<float>(sigma_ln),
         static_cast<float>(r_max),
         static_cast<float>(inv_pi_er2),
+        static_cast<float>(cloud_kappa),
         static_cast<uint32_t>(seed & 0xFFFFFFFFLL),
         frame_offset,
         constant_frame,

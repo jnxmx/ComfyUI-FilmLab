@@ -10,8 +10,32 @@ import torch
 
 from .presets import FilmStockPreset
 
-INPUT_COLOR_SPACES = ("sRGB", "Rec.709", "Linear")
+INPUT_COLOR_SPACES = (
+    "sRGB",
+    "Rec.709",
+    "Linear",
+    "ACEScg",
+    "ARRI LogC3",
+    "ARRI LogC4",
+    "Sony S-Log3",
+    "DaVinci Intermediate",
+    "Cineon",
+)
+OUTPUT_COLOR_SPACES = ("Match Input",) + INPUT_COLOR_SPACES
+SCENE_REFERRED_SPACES = {
+    "Linear",
+    "ACEScg",
+    "ARRI LogC3",
+    "ARRI LogC4",
+    "Sony S-Log3",
+    "DaVinci Intermediate",
+    "Cineon",
+}
 DITHER_MODES = ("8-bit", "10-bit", "Off")
+
+
+def is_scene_referred(color_space: str) -> bool:
+    return color_space in SCENE_REFERRED_SPACES
 
 
 class ColorTransferProfile(ABC):
@@ -76,10 +100,134 @@ class LinearTransferProfile(ColorTransferProfile):
         return x.clamp(min=0.0)
 
 
+class ACEScgTransferProfile(LinearTransferProfile):
+    """Scene-linear ACEScg pass-through."""
+
+    name = "ACEScg"
+
+
+class ARRILogC3TransferProfile(ColorTransferProfile):
+    """ARRI LogC3 (EI 800) exact piecewise transfer function."""
+
+    name = "ARRI LogC3"
+    _CUT = 0.010591
+    _A = 5.555556
+    _B = 0.052272
+    _C = 0.247190
+    _D = 0.385537
+    _E = 5.367655
+    _F = 0.092809
+    _LOG_CUT = _E * _CUT + _F
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = (x - self._F) / self._E
+        high = (torch.pow(10.0, ((x - self._D) / self._C).clamp(-10.0, 10.0)) - self._B) / self._A
+        return torch.where(x <= self._LOG_CUT, low, high).clamp(min=0.0)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        x_c = x.clamp(min=0.0)
+        low = self._E * x_c + self._F
+        high = self._C * torch.log10((self._A * x_c + self._B).clamp(min=1e-12)) + self._D
+        return torch.where(x_c <= self._CUT, low, high)
+
+
+class ARRILogC4TransferProfile(ColorTransferProfile):
+    """ARRI LogC4 exact piecewise transfer function."""
+
+    name = "ARRI LogC4"
+    _A = (262144.0 - 16.0) / 117.45
+    _B = (1023.0 - 95.0) / 1023.0
+    _C = 95.0 / 1023.0
+    _S = (7.0 * math.log(2.0) * (2.0 ** (7.0 - 14.0 * _C / _B))) / (_A * _B)
+    _T = ((2.0 ** (14.0 * (-_C / _B) + 6.0)) - 64.0) / _A
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = x * self._S + self._T
+        exp_arg = (14.0 * (x - self._C) / self._B + 6.0).clamp(-30.0, 30.0)
+        high = (torch.pow(2.0, exp_arg) - 64.0) / self._A
+        return torch.where(x < 0.0, low, high).clamp(min=0.0)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = (x - self._T) / self._S
+        high = (torch.log2((self._A * x + 64.0).clamp(min=1e-12)) - 6.0) / 14.0 * self._B + self._C
+        return torch.where(x < self._T, low, high)
+
+
+class SonySLog3TransferProfile(ColorTransferProfile):
+    """Sony S-Log3 exact piecewise transfer function."""
+
+    name = "Sony S-Log3"
+    _LIN_CUT = 0.01125000
+    _LOG_CUT = 171.2102946929 / 1023.0
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = (x * 1023.0 - 95.0) * self._LIN_CUT / (171.2102946929 - 95.0)
+        exp_arg = ((x * 1023.0 - 420.0) / 261.5).clamp(-10.0, 10.0)
+        high = torch.pow(10.0, exp_arg) * (0.18 + 0.01) - 0.01
+        return torch.where(x < self._LOG_CUT, low, high).clamp(min=0.0)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        x_c = x.clamp(min=0.0)
+        low = (x_c * (171.2102946929 - 95.0) / self._LIN_CUT + 95.0) / 1023.0
+        high = (420.0 + torch.log10(((x_c + 0.01) / (0.18 + 0.01)).clamp(min=1e-12)) * 261.5) / 1023.0
+        return torch.where(x_c < self._LIN_CUT, low, high)
+
+
+class DaVinciIntermediateTransferProfile(ColorTransferProfile):
+    """Blackmagic DaVinci Intermediate exact piecewise transfer function."""
+
+    name = "DaVinci Intermediate"
+    _A = 0.0075
+    _B = 7.0
+    _C = 0.07329248
+    _M = 10.44426855
+    _LIN_CUT = 0.00262409
+    _LOG_CUT = 0.02740668
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = x / self._M
+        exp_arg = (x / self._C - self._B).clamp(-30.0, 30.0)
+        high = torch.pow(2.0, exp_arg) - self._A
+        return torch.where(x <= self._LOG_CUT, low, high).clamp(min=0.0)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        x_c = x.clamp(min=0.0)
+        low = x_c * self._M
+        high = (torch.log2((x_c + self._A).clamp(min=1e-12)) + self._B) * self._C
+        return torch.where(x_c <= self._LIN_CUT, low, high)
+
+
+class CineonTransferProfile(ColorTransferProfile):
+    """Kodak Cineon 10-bit printing-density log transfer function."""
+
+    name = "Cineon"
+    _REF_WHITE = 685.0
+    _REF_BLACK = 95.0
+    _GAMMA = 0.6
+    _BLACK_LIN = 10.0 ** ((_REF_BLACK - _REF_WHITE) * 0.002 / _GAMMA)
+    _GAIN = 1.0 / (1.0 - _BLACK_LIN)
+    _OFFSET = _GAIN - 1.0
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        exp_arg = ((x * 1023.0 - self._REF_WHITE) * (0.002 / self._GAMMA)).clamp(-10.0, 10.0)
+        return (self._GAIN * torch.pow(10.0, exp_arg) - self._OFFSET).clamp(min=0.0)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        x_c = x.clamp(min=0.0)
+        val = ((x_c + self._OFFSET) / self._GAIN).clamp(min=1e-12)
+        return ((self._REF_WHITE + torch.log10(val) * (self._GAMMA / 0.002)) / 1023.0).clamp(min=0.0)
+
+
 COLOR_TRANSFER_PROFILES: Dict[str, ColorTransferProfile] = {
     "sRGB": SRGBTransferProfile(),
     "Rec.709": Rec709TransferProfile(),
     "Linear": LinearTransferProfile(),
+    "ACEScg": ACEScgTransferProfile(),
+    "ARRI LogC3": ARRILogC3TransferProfile(),
+    "ARRI LogC4": ARRILogC4TransferProfile(),
+    "Sony S-Log3": SonySLog3TransferProfile(),
+    "DaVinci Intermediate": DaVinciIntermediateTransferProfile(),
+    "Cineon": CineonTransferProfile(),
 }
 
 

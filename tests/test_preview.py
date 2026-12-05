@@ -105,5 +105,16 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
         cy=0.5,
         crop_size=128,
     )
-    # With rad=0.25 at 1920px and box filter (sigma=0), spatial variance should reflect real grain
-    assert crop_out.std().item() > 0.15
+    # With rad=0.25 at 1920px (translucent dye clouds, box filter), spatial variance should reflect full-res grain
+    small_img = torch.full((1, 128, 128, 3), 0.5, dtype=torch.float32)
+    small_out, _, _ = render_preview_tensor(
+        small_img,
+        node_class="NewsonFilmEmulation",
+        params=params,
+        mode="crop",
+        cx=0.5,
+        cy=0.5,
+        crop_size=128,
+    )
+    assert crop_out.std().item() > 0.09
+    assert crop_out.std().item() > small_out.std().item() * 1.25

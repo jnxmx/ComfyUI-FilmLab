@@ -11,30 +11,38 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 
+from .chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
 from .color_srgb import (
-    apply_film_stock_color,
+    apply_subtractive_saturation,
     apply_tpdf_dither,
     compress_highlights,
     expand_highlights,
     from_linear,
+    is_scene_referred,
     to_linear,
 )
 from .grain_reference import compute_cell_size, newson_grain_forward_pytorch
 from .grain_triton import HAS_TRITON, newson_grain_forward_triton
 from .optics import (
+    apply_frieser_turbidity,
     apply_gate_weave,
     apply_halation_and_bloom,
     apply_pre_mtf,
     apply_scanner_acutance,
+    apply_veiling_glare,
 )
 from .presets import (
+    FILM_FORMAT_SPECS,
     FILM_STOCK_PRESETS,
     QUALITY_PRESETS,
     FilmStockPreset,
     build_qmc_offset_table,
+    compute_campbell_area_factor,
     compute_lognormal_params,
+    get_px_per_um,
     resolve_grain_radius,
 )
+from .spectral import apply_spectral_capture, apply_spectral_readout
 
 logger = logging.getLogger("ComfyUI-NewsonGrain")
 
@@ -164,6 +172,7 @@ def _run_grain_plane_kernel(
     constant_frame: bool,
     constant_planes: bool,
     backend: str,
+    cloud_kappa: float = 0.0,
 ) -> torch.Tensor:
     rad = max(float(rad), 0.005)
     dev = max(float(dev), 0.0)
@@ -171,7 +180,8 @@ def _run_grain_plane_kernel(
 
     mu_ln, sigma_ln, r_max, e_r2 = compute_lognormal_params(rad, dev)
     delta, _ = compute_cell_size(r_max)
-    inv_pi_er2 = 1.0 / (math.pi * e_r2)
+    c_kappa = compute_campbell_area_factor(cloud_kappa)
+    inv_pi_er2 = 1.0 / (math.pi * c_kappa * e_r2)
 
     qmc_offsets = build_qmc_offset_table(
         n_samples=n_samples,
@@ -200,6 +210,7 @@ def _run_grain_plane_kernel(
                 int(frame_offset),
                 bool(constant_frame),
                 bool(constant_planes),
+                float(cloud_kappa),
             )
 
     if chosen == "triton" and u_bchw.is_cuda and HAS_TRITON:
@@ -218,6 +229,7 @@ def _run_grain_plane_kernel(
             int(frame_offset),
             bool(constant_frame),
             bool(constant_planes),
+            cloud_kappa=float(cloud_kappa),
         )
 
     return newson_grain_forward_pytorch(
@@ -235,6 +247,7 @@ def _run_grain_plane_kernel(
         int(frame_offset),
         bool(constant_frame),
         bool(constant_planes),
+        cloud_kappa=float(cloud_kappa),
     )
 
 
@@ -255,8 +268,9 @@ def render_stochastic_grain(
     constant_planes: bool = False,
     backend: str = "auto",
     reference_frame_width: Optional[int] = None,
+    cloud_kappa: float = 1.75,
 ) -> torch.Tensor:
-    """Apply stochastic Newson/ChickenDream film grain in linear light [B, C, H, W]."""
+    """Apply stochastic translucent dye-cloud / Boolean film grain in [B, C, H, W]."""
     strength = min(max(float(grain_strength), 0.0), 1.0)
     if strength <= 1e-6:
         return linear_bchw
@@ -271,7 +285,7 @@ def render_stochastic_grain(
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
     eff_rad = resolve_grain_radius(grain_radius, film_format, ref_w)
 
-    # Preserve HDR specular energy above 1.0 while running Boolean coverage on [0, 1]
+    # Preserve HDR specular energy above 1.0 while running coverage on [0, 1]
     u_base = linear_bchw.clamp(0.0, 1.0)
     specular_excess = (linear_bchw - 1.0).clamp(min=0.0)
 
@@ -296,6 +310,7 @@ def render_stochastic_grain(
             constant_frame=constant_frame,
             constant_planes=True,
             backend=backend,
+            cloud_kappa=cloud_kappa,
         )
         if c == 1:
             return luma_g
@@ -315,9 +330,9 @@ def render_stochastic_grain(
                 constant_frame=constant_frame,
                 constant_planes=constant_planes,
                 backend=backend,
+                cloud_kappa=cloud_kappa,
             )
 
-        # Run each channel with its physical crystal scale if multipliers differ
         m0, m1, m2 = dye_channel_mult
         if abs(m0 - m1) < 1e-4 and abs(m1 - m2) < 1e-4:
             return _run_grain_plane_kernel(
@@ -331,6 +346,7 @@ def render_stochastic_grain(
                 constant_frame=constant_frame,
                 constant_planes=constant_planes,
                 backend=backend,
+                cloud_kappa=cloud_kappa,
             )
 
         planes = []
@@ -347,6 +363,7 @@ def render_stochastic_grain(
                 constant_frame=constant_frame,
                 constant_planes=True,
                 backend=backend,
+                cloud_kappa=cloud_kappa,
             )
             planes.append(g_c)
         return torch.cat(planes, dim=1)
@@ -365,9 +382,9 @@ def render_stochastic_grain(
             constant_frame=constant_frame,
             constant_planes=constant_planes,
             backend=backend,
+            cloud_kappa=cloud_kappa,
         )
     else:
-        # dye_clouds: variance-preserving blend between independent CMY dye clouds & luminance grain
         corr = min(max(float(color_correlation), 0.0), 1.0)
         if corr >= 0.999:
             grained_base = _run_luminance()
@@ -405,21 +422,26 @@ def run_film_pipeline_streaming(
     enable_film_color: bool = True,
     film_stock: str = "Kodak Vision3 500T",
     film_format: str = "35mm 4-Perf",
+    readout_mode: str = "Scanner (Direct)",
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
     grain_radius: float = 0.11,
     grain_dev: float = 0.22,
     sigma_filter: float = 0.45,
     grain_strength: float = 0.85,
+    cloud_softness: float = 1.0,
     color_correlation: float = 0.35,
     highlight_expansion: float = 0.80,
     halation_strength: float = 0.35,
     halation_radius: float = 28.0,
     halation_threshold: float = 0.55,
     bloom_strength: float = 0.10,
-    pre_mtf_blur: float = 0.25,
-    gate_weave: float = 0.15,
-    color_strength: float = 0.65,
+    turbidity_strength: float = 1.0,
+    veiling_glare: float = 1.0,
+    pre_mtf_blur: float = 0.0,
+    gate_weave: float = 1.0,
+    dir_strength: float = 1.0,
+    color_strength: float = 1.0,
     warmth: float = 0.0,
     subtractive_sat_offset: float = 0.0,
     shadow_toe_offset: float = 0.0,
@@ -431,12 +453,13 @@ def run_film_pipeline_streaming(
     constant_planes: bool = False,
     augment_radius_jitter: float = 0.0,
     input_space: str = "sRGB",
+    output_space: str = "Match Input",
     chunk_size: int = 8,
     backend: str = "auto",
     progress_callback: Optional[Callable[[int, int], None]] = None,
     reference_frame_width: Optional[int] = None,
 ) -> torch.Tensor:
-    """Execute the full sRGB-ready cinema film emulation pipeline in VRAM-safe chunks."""
+    """Execute the 8-stage physical & chemical film emulation pipeline in VRAM-safe chunks."""
     if images_bhwc.dim() != 4:
         raise ValueError(f"Expected BHWC image tensor, got shape {tuple(images_bhwc.shape)}")
 
@@ -451,11 +474,30 @@ def run_film_pipeline_streaming(
     stock: FilmStockPreset = FILM_STOCK_PRESETS.get(
         film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"]
     )
-    eff_grain_mode = "luminance" if (enable_film_color and stock.bw) else grain_mode
-    eff_dye_mult = stock.dye_channel_mult if enable_film_color else (1.0, 1.0, 1.0)
+    fmt_spec = FILM_FORMAT_SPECS.get(film_format, FILM_FORMAT_SPECS["35mm 4-Perf"])
+    ref_w = int(reference_frame_width) if reference_frame_width is not None else w
+    px_per_um = get_px_per_um(film_format, ref_w)
+    # Physical scale of local optical effects on current frame vs 35mm 1920px reference
+    opt_w_scale = float(w) / float(max(ref_w, 1))
+    px_per_um_local = px_per_um * opt_w_scale
+
+    use_physical_color = (
+        enable_film_color
+        and float(color_strength) > 1e-6
+        and stock.name != "Clean (Grain Only)"
+    )
+    eff_grain_mode = "luminance" if (use_physical_color and stock.bw) else grain_mode
+    eff_dye_mult = stock.dye_channel_mult if use_physical_color else (1.0, 1.0, 1.0)
     eff_halation_tint = stock.halation_tint if enable_film_color else (1.0, 0.25, 0.04)
-    eff_hi_exp = highlight_expansion if enable_halation_gate else 0.0
+    eff_hi_exp = highlight_expansion if (enable_halation_gate and not is_scene_referred(input_space)) else 0.0
     constant_frame = temporal_seed == "fixed"
+    eff_out_space = input_space if (not output_space or output_space == "Match Input") else output_space
+
+    # Resolve Campbell translucent dye-cloud kappa
+    if float(cloud_softness) <= 0.02:
+        eff_kappa = 0.0  # Classic hard Boolean silver disk
+    else:
+        eff_kappa = stock.cloud_kappa / max(float(cloud_softness), 0.05)
 
     # Cap chunk size automatically for large frames (4K+) to keep VRAM usage low
     pixels_per_frame = h * w
@@ -481,83 +523,154 @@ def run_film_pipeline_streaming(
             else:
                 chunk_rgb = chunk
 
-            if not enable_grain and not enable_halation_gate and not enable_film_color:
+            if (
+                not enable_grain
+                and not enable_halation_gate
+                and not enable_film_color
+                and eff_out_space == input_space
+            ):
                 processed_rgb = chunk_rgb
             else:
-                # Convert BHWC -> BCHW
                 x = chunk_rgb.permute(0, 3, 1, 2).contiguous()
 
-                # Stage 1: Exact Transfer Decode + Inverse Highlight Recovery
+                # Stage 0: Input Radiometry (Log/Linear or SDR + highlight reconstruction)
                 x = to_linear(x, input_space)
                 if eff_hi_exp > 1e-6:
                     x = expand_highlights(x, eff_hi_exp)
 
-                # Stage 2 & 3: Gate Weave, MTF Pre-Softening & Dual-Exponential Halation / Bloom
+                # Stage 1 & 2 & 3: Veiling Glare, Gate Weave, Frieser Turbidity & Pre-H&D Base Halation
                 if enable_halation_gate:
-                    x = apply_gate_weave(x, gate_weave, seed=seed, frame_offset=start)
-                    x = apply_pre_mtf(x, pre_mtf_blur)
+                    if float(veiling_glare) > 1e-5:
+                        x = apply_veiling_glare(x, fmt_spec.veiling_glare * float(veiling_glare))
+
+                    if float(gate_weave) > 1e-5:
+                        weave_px = (
+                            float(gate_weave)
+                            if fmt_spec.gate_width_mm is None
+                            else float(gate_weave) * fmt_spec.weave_um * px_per_um_local
+                        )
+                        x = apply_gate_weave(x, weave_px, seed=seed, frame_offset=start)
+
+                    if float(turbidity_strength) > 1e-5:
+                        x = apply_frieser_turbidity(
+                            x,
+                            turbidity_um=stock.turbidity_um,
+                            unscattered_frac=stock.turbidity_unscattered,
+                            px_per_um=px_per_um_local,
+                            strength=float(turbidity_strength),
+                        )
+
+                    if float(pre_mtf_blur) > 1e-5:
+                        x = apply_pre_mtf(x, float(pre_mtf_blur) * opt_w_scale)
+
+                    # Format-scaled & remjet-scaled physical base halation (added BEFORE H&D curve)
+                    base_scale = (stock.halation_base_um * px_per_um_local) / 11.2
+                    eff_hal_rad = max(2.0, float(halation_radius) * max(base_scale, 0.25))
+                    remjet_scale = stock.remjet_transmission / 0.26 if enable_film_color else 1.0
+                    eff_hal_s = float(halation_strength) * remjet_scale
                     x = apply_halation_and_bloom(
                         x,
-                        halation_strength=halation_strength,
-                        halation_radius=halation_radius,
+                        halation_strength=eff_hal_s,
+                        halation_radius=eff_hal_rad,
                         halation_threshold=halation_threshold,
                         halation_tint=eff_halation_tint,
                         bloom_strength=bloom_strength,
                     )
 
-                # Stage 4: sRGB-Safe Film Stock Colorimetry
-                if enable_film_color:
-                    sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
-                    toe = max(0.0, stock.shadow_toe + float(shadow_toe_offset))
-                    lift = max(0.0, stock.black_lift + float(black_lift_offset))
-                    x = apply_film_stock_color(
-                        x,
+                # Compute per-frame grain radius (with optional augment_radius_jitter)
+                eff_radius = grain_radius
+                if enable_grain and augment_radius_jitter > 1e-5:
+                    gen = torch.Generator(device="cpu")
+                    gen.manual_seed((int(seed) + start) & 0x7FFFFFFF)
+                    j_val = (torch.rand((1,), generator=gen).item() * 2.0 - 1.0) * float(augment_radius_jitter)
+                    eff_radius = max(0.005, float(grain_radius) * (1.0 + j_val))
+
+                # Stage 4, 5 & 6: Spectral Capture -> H&D -> DIR Chemistry -> Density Grain -> Spectral Readout
+                if use_physical_color:
+                    x_pre_color = x
+                    e_emulsion = apply_spectral_capture(x, stock)
+                    u_dens = exposure_to_normalized_density(
+                        e_emulsion, stock, shadow_toe_offset=shadow_toe_offset
+                    )
+                    u_dens = apply_dir_couplers_and_adjacency(
+                        u_dens,
                         stock,
-                        color_strength=color_strength,
-                        subtractive_sat_override=sub_sat,
-                        black_lift_override=lift,
-                        shadow_toe_override=toe,
-                        warmth=float(warmth),
+                        px_per_um=px_per_um_local,
+                        dir_strength=dir_strength,
+                        edge_strength=dir_strength,
                     )
 
-                # Stage 5: Stochastic Newson / ChickenDream Film Grain
-                if enable_grain:
-                    eff_radius = grain_radius
-                    if augment_radius_jitter > 1e-5:
-                        gen = torch.Generator(device="cpu")
-                        gen.manual_seed((int(seed) + start) & 0x7FFFFFFF)
-                        j_val = (torch.rand((1,), generator=gen).item() * 2.0 - 1.0) * float(augment_radius_jitter)
-                        eff_radius = max(0.005, float(grain_radius) * (1.0 + j_val))
+                    if enable_grain and float(grain_strength) > 1e-6:
+                        u_dens = render_stochastic_grain(
+                            u_dens,
+                            grain_radius=eff_radius,
+                            grain_dev=grain_dev,
+                            sigma_filter=sigma_filter,
+                            quality=quality,
+                            grain_mode=eff_grain_mode,
+                            grain_strength=grain_strength,
+                            color_correlation=color_correlation,
+                            dye_channel_mult=eff_dye_mult,
+                            film_format=film_format,
+                            seed=seed,
+                            frame_offset=start,
+                            constant_frame=constant_frame,
+                            constant_planes=constant_planes,
+                            backend=backend,
+                            reference_frame_width=ref_w,
+                            cloud_kappa=eff_kappa,
+                        )
 
-                    x = render_stochastic_grain(
-                        x,
-                        grain_radius=eff_radius,
-                        grain_dev=grain_dev,
-                        sigma_filter=sigma_filter,
-                        quality=quality,
-                        grain_mode=eff_grain_mode,
-                        grain_strength=grain_strength,
-                        color_correlation=color_correlation,
-                        dye_channel_mult=eff_dye_mult,
-                        film_format=film_format,
-                        seed=seed,
-                        frame_offset=start,
-                        constant_frame=constant_frame,
-                        constant_planes=constant_planes,
-                        backend=backend,
-                        reference_frame_width=reference_frame_width,
+                    x_film = apply_spectral_readout(
+                        u_dens,
+                        stock,
+                        readout_mode=readout_mode,
+                        warmth=warmth,
                     )
 
-                # Stage 6: Scanner PSF Acutance, Re-Tonemap, Display Transfer, TPDF Dither
-                if enable_halation_gate:
+                    if abs(float(subtractive_sat_offset)) > 1e-5 and not stock.bw:
+                        x_film = apply_subtractive_saturation(x_film, float(subtractive_sat_offset))
+
+                    eff_lift = stock.black_lift + float(black_lift_offset)
+                    if abs(eff_lift) > 1e-5:
+                        x_film = x_film * (1.0 - eff_lift) + eff_lift
+
+                    if abs(float(color_strength) - 1.0) > 1e-5:
+                        x = (x_pre_color + float(color_strength) * (x_film - x_pre_color)).clamp(min=0.0)
+                    else:
+                        x = x_film
+                else:
+                    if enable_grain and float(grain_strength) > 1e-6:
+                        x = render_stochastic_grain(
+                            x,
+                            grain_radius=eff_radius,
+                            grain_dev=grain_dev,
+                            sigma_filter=sigma_filter,
+                            quality=quality,
+                            grain_mode=eff_grain_mode,
+                            grain_strength=grain_strength,
+                            color_correlation=color_correlation,
+                            dye_channel_mult=eff_dye_mult,
+                            film_format=film_format,
+                            seed=seed,
+                            frame_offset=start,
+                            constant_frame=constant_frame,
+                            constant_planes=constant_planes,
+                            backend=backend,
+                            reference_frame_width=ref_w,
+                            cloud_kappa=eff_kappa,
+                        )
+
+                # Stage 7: Scanner Acutance, Re-Tonemap (only if physical H&D didn't run), Output Encode & Dither
+                if enable_halation_gate and float(scanner_acutance) > 1e-5:
                     x = apply_scanner_acutance(x, scanner_acutance)
-                if eff_hi_exp > 1e-6:
+                if eff_hi_exp > 1e-6 and not use_physical_color:
                     x = compress_highlights(x, eff_hi_exp)
-                x = from_linear(x, input_space)
+
+                x = from_linear(x, eff_out_space)
                 if enable_film_color:
                     x = apply_tpdf_dither(x, mode=dither, seed=seed, frame_offset=start)
 
-                # Back to BHWC
                 processed_rgb = x.permute(0, 2, 3, 1).contiguous()
 
             # Optional MASK blending (1.0 = full effect, 0.0 = original)

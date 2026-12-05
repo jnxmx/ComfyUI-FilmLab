@@ -20,8 +20,19 @@ class QualityPreset:
 
 
 @dataclass(frozen=True)
+class FilmFormatSpec:
+    """Physical motion-picture film gate dimensions & mechanical tolerances."""
+
+    name: str
+    gate_width_mm: Optional[float]
+    grain_scale: Optional[float]
+    weave_um: float
+    veiling_glare: float
+
+
+@dataclass(frozen=True)
 class FilmStockPreset:
-    """sRGB-safe film stock colorimetry, halation, and dye-cloud characteristics."""
+    """Physical & sensitometric film stock datasheet (capture, emulsion, chemistry, grain)."""
 
     name: str
     bw: bool
@@ -42,15 +53,49 @@ class FilmStockPreset:
     default_radius: float
     default_dev: float
     dye_channel_mult: Tuple[float, float, float]
+    # Physical emulsion & chemical parameters (clean-room datasheet model)
+    is_reversal: bool = False
+    turbidity_um: Tuple[float, float, float] = (8.5, 5.2, 3.2)  # (R_deep, G_mid, B_top)
+    turbidity_unscattered: Tuple[float, float, float] = (0.64, 0.72, 0.80)
+    halation_base_um: float = 145.0
+    remjet_transmission: float = 0.28  # 0.15-0.30 remjet stocks, ~1.0 remjet-removed (CineStill 800T)
+    hd_gamma: Tuple[float, float, float] = (0.64, 0.65, 0.67)
+    hd_dmin: Tuple[float, float, float] = (0.14, 0.14, 0.14)
+    hd_dmax: Tuple[float, float, float] = (2.15, 2.20, 2.25)
+    hd_shoulder: float = 0.35
+    hd_toe: float = 0.25
+    dir_edge_strength: float = 0.18
+    dir_interlayer: float = 0.14
+    dir_diffusion_um: float = 34.0
+    cloud_kappa: float = 1.75  # Translucent CMY dye cloud (~1.4-2.2); high (~12+) for B&W silver
+    spectral_profile: str = "vision3_500t"
 
+
+FILM_FORMAT_SPECS: Dict[str, FilmFormatSpec] = {
+    "35mm 4-Perf": FilmFormatSpec("35mm 4-Perf", 24.89, 1.0, 3.0, 0.004),
+    "Super 16mm": FilmFormatSpec("Super 16mm", 12.52, 1.65, 5.5, 0.008),
+    "Super 8": FilmFormatSpec("Super 8", 5.79, 2.35, 10.5, 0.014),
+    "8mm": FilmFormatSpec("8mm", 4.50, 2.6, 14.0, 0.018),
+    "35mm VistaVision": FilmFormatSpec("35mm VistaVision", 36.00, 0.72, 2.2, 0.003),
+    "65mm IMAX": FilmFormatSpec("65mm IMAX", 70.41, 0.55, 1.5, 0.002),
+    "Custom (Pixels)": FilmFormatSpec("Custom (Pixels)", None, None, 3.0, 0.004),
+}
 
 FILM_FORMATS: Dict[str, Optional[float]] = {
-    "35mm 4-Perf": 1.0,
-    "Super 16mm": 1.65,
-    "8mm": 2.6,
-    "65mm IMAX": 0.55,
-    "Custom (Pixels)": None,
+    k: v.grain_scale for k, v in FILM_FORMAT_SPECS.items()
 }
+
+
+def get_px_per_um(film_format: str, frame_width: int) -> float:
+    """Return physical pixels per micrometer for a film gate width at `frame_width` px."""
+    spec = FILM_FORMAT_SPECS.get(film_format, FILM_FORMAT_SPECS["35mm 4-Perf"])
+    gate_mm = spec.gate_width_mm if spec.gate_width_mm is not None else 24.89
+    return max(float(frame_width) / (1000.0 * gate_mm), 1e-4)
+
+
+def um_to_px(um: float, film_format: str, frame_width: int) -> float:
+    """Convert a physical distance on the film emulsion (in µm) to pixels."""
+    return float(um) * get_px_per_um(film_format, frame_width)
 
 GRAIN_MODES = ("dye_clouds", "luminance", "rgb")
 
@@ -104,6 +149,45 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.14,
         default_dev=0.25,
         dye_channel_mult=(1.02, 0.85, 1.28),
+        turbidity_um=(9.5, 5.8, 3.6),
+        turbidity_unscattered=(0.62, 0.70, 0.78),
+        halation_base_um=145.0,
+        remjet_transmission=0.26,
+        hd_gamma=(0.63, 0.65, 0.67),
+        dir_edge_strength=0.18,
+        dir_interlayer=0.15,
+        cloud_kappa=1.65,
+        spectral_profile="vision3_500t",
+    ),
+    "CineStill 800T (Remjet Off)": FilmStockPreset(
+        name="CineStill 800T (Remjet Off)",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (1.04, -0.02, -0.02),
+            (-0.02, 1.02, 0.00),
+            (-0.02, 0.03, 0.99),
+        ),
+        subtractive_sat=0.24,
+        black_lift=0.009,
+        shadow_toe=0.16,
+        highlight_warmth=0.05,
+        shadow_coolth=0.08,
+        halation_strength=0.95,
+        halation_radius=36.0,
+        halation_tint=(1.0, 0.20, 0.02),
+        default_radius=0.16,
+        default_dev=0.28,
+        dye_channel_mult=(1.05, 0.86, 1.32),
+        turbidity_um=(10.5, 6.2, 3.8),
+        turbidity_unscattered=(0.58, 0.68, 0.76),
+        halation_base_um=175.0,
+        remjet_transmission=1.00,
+        hd_gamma=(0.66, 0.68, 0.70),
+        dir_edge_strength=0.20,
+        dir_interlayer=0.16,
+        cloud_kappa=1.55,
+        spectral_profile="cinestill_800t",
     ),
     "Kodak Vision3 250D": FilmStockPreset(
         name="Kodak Vision3 250D",
@@ -125,6 +209,15 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.10,
         default_dev=0.20,
         dye_channel_mult=(1.00, 0.85, 1.20),
+        turbidity_um=(8.0, 4.9, 3.0),
+        turbidity_unscattered=(0.68, 0.75, 0.82),
+        halation_base_um=140.0,
+        remjet_transmission=0.22,
+        hd_gamma=(0.64, 0.65, 0.66),
+        dir_edge_strength=0.18,
+        dir_interlayer=0.14,
+        cloud_kappa=1.80,
+        spectral_profile="vision3_250d",
     ),
     "Kodak Portra 400": FilmStockPreset(
         name="Kodak Portra 400",
@@ -146,6 +239,15 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.11,
         default_dev=0.22,
         dye_channel_mult=(1.00, 0.88, 1.18),
+        turbidity_um=(8.4, 5.2, 3.3),
+        turbidity_unscattered=(0.66, 0.74, 0.81),
+        halation_base_um=130.0,
+        remjet_transmission=0.35,
+        hd_gamma=(0.61, 0.62, 0.64),
+        dir_edge_strength=0.16,
+        dir_interlayer=0.12,
+        cloud_kappa=1.55,
+        spectral_profile="portra_400",
     ),
     "Fujifilm Eterna 250D": FilmStockPreset(
         name="Fujifilm Eterna 250D",
@@ -167,6 +269,15 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.10,
         default_dev=0.20,
         dye_channel_mult=(0.98, 0.84, 1.22),
+        turbidity_um=(8.2, 5.0, 3.1),
+        turbidity_unscattered=(0.66, 0.74, 0.81),
+        halation_base_um=140.0,
+        remjet_transmission=0.24,
+        hd_gamma=(0.61, 0.63, 0.64),
+        dir_edge_strength=0.16,
+        dir_interlayer=0.15,
+        cloud_kappa=1.70,
+        spectral_profile="eterna_250d",
     ),
     "Kodak Ektachrome E100": FilmStockPreset(
         name="Kodak Ektachrome E100",
@@ -188,6 +299,18 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.07,
         default_dev=0.15,
         dye_channel_mult=(0.95, 0.85, 1.10),
+        is_reversal=True,
+        turbidity_um=(6.2, 3.8, 2.4),
+        turbidity_unscattered=(0.76, 0.82, 0.88),
+        halation_base_um=125.0,
+        remjet_transmission=0.16,
+        hd_gamma=(0.95, 0.96, 0.98),
+        hd_dmin=(0.10, 0.10, 0.10),
+        hd_dmax=(2.85, 2.90, 2.95),
+        dir_edge_strength=0.22,
+        dir_interlayer=0.18,
+        cloud_kappa=2.20,
+        spectral_profile="ektachrome_e100",
     ),
     "Kodak Tri-X 400 (B&W)": FilmStockPreset(
         name="Kodak Tri-X 400 (B&W)",
@@ -209,6 +332,15 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.16,
         default_dev=0.32,
         dye_channel_mult=(1.0, 1.0, 1.0),
+        turbidity_um=(7.5, 7.5, 7.5),
+        turbidity_unscattered=(0.66, 0.66, 0.66),
+        halation_base_um=130.0,
+        remjet_transmission=0.30,
+        hd_gamma=(0.72, 0.72, 0.72),
+        dir_edge_strength=0.26,
+        dir_interlayer=0.0,
+        cloud_kappa=12.0,
+        spectral_profile="trix_400",
     ),
     "Ilford HP5 Plus (B&W)": FilmStockPreset(
         name="Ilford HP5 Plus (B&W)",
@@ -230,6 +362,15 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         default_radius=0.14,
         default_dev=0.28,
         dye_channel_mult=(1.0, 1.0, 1.0),
+        turbidity_um=(7.0, 7.0, 7.0),
+        turbidity_unscattered=(0.68, 0.68, 0.68),
+        halation_base_um=125.0,
+        remjet_transmission=0.25,
+        hd_gamma=(0.68, 0.68, 0.68),
+        dir_edge_strength=0.22,
+        dir_interlayer=0.0,
+        cloud_kappa=10.5,
+        spectral_profile="hp5_plus",
     ),
 }
 
@@ -246,6 +387,36 @@ def resolve_grain_radius(
     if scale is None:
         return rad
     return max(rad * (float(frame_width) / reference_width) * scale, 1e-4)
+
+
+def compute_campbell_area_factor(kappa: float) -> float:
+    """Exact Campbell integral C(kappa) = int_0^1 (1 - exp(-kappa * (1 - t)^2)) dt.
+
+    Guarantees E[1 - exp(-tau)] == u for Poisson biweight dye clouds tau(d) = kappa * (1 - d^2/r^2)_+^2.
+    For kappa <= 0 or kappa >= 50.0, returns 1.0 (classic Boolean hard-disk limit).
+    """
+    k = float(kappa)
+    if k <= 0.0 or k >= 50.0:
+        return 1.0
+    # 16-point Gauss-Legendre nodes & weights on [-1, 1]
+    nodes = (
+        -0.9894009349916499, -0.9445750230732326, -0.8656312023878318, -0.7554044083550030,
+        -0.6178762444026438, -0.4580167776572274, -0.2816035507792589, -0.0950125098376374,
+         0.0950125098376374,  0.2816035507792589,  0.4580167776572274,  0.6178762444026438,
+         0.7554044083550030,  0.8656312023878318,  0.9445750230732326,  0.9894009349916499,
+    )
+    weights = (
+        0.0271524594117541, 0.0622535239386479, 0.0951585116824928, 0.1246289712555339,
+        0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
+        0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
+        0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541,
+    )
+    acc = 0.0
+    for x, w in zip(nodes, weights):
+        t = 0.5 * (x + 1.0)
+        u = 1.0 - t
+        acc += 0.5 * w * (1.0 - math.exp(-k * u * u))
+    return max(acc, 1e-6)
 
 
 def _norm_cdf(z: float) -> float:

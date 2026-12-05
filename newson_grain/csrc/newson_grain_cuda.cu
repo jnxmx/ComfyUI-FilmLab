@@ -86,15 +86,13 @@ __device__ __forceinline__ int sample_poisson(
     return max(0, static_cast<int>(floorf(cf)));
 }
 
-__device__ __forceinline__ float fetch_lambda(
+__device__ __forceinline__ float fetch_lambda_px(
     const float* __restrict__ smem_lambda,
     const float* __restrict__ plane_u,
     int tile_x0, int tile_y0, int halo_px, int tile_w, int tile_h,
-    int H, int W, float delta, float lam_scale,
-    int cx, int cy
+    int H, int W, float lam_scale,
+    int px, int py
 ) {
-    int px = static_cast<int>(floorf((static_cast<float>(cx) + 0.5f) * delta));
-    int py = static_cast<int>(floorf((static_cast<float>(cy) + 0.5f) * delta));
     px = max(0, min(W - 1, px));
     py = max(0, min(H - 1, py));
 
@@ -107,14 +105,75 @@ __device__ __forceinline__ float fetch_lambda(
     return -__logf(1.0f - u) * lam_scale;
 }
 
-template <bool HAS_DEV>
-__device__ __forceinline__ bool check_point_microcells(
+__device__ __forceinline__ float fetch_lambda(
+    const float* __restrict__ smem_lambda,
+    const float* __restrict__ plane_u,
+    int tile_x0, int tile_y0, int halo_px, int tile_w, int tile_h,
+    int H, int W, float delta, float lam_scale,
+    int cx, int cy
+) {
+    int px = static_cast<int>(floorf((static_cast<float>(cx) + 0.5f) * delta));
+    int py = static_cast<int>(floorf((static_cast<float>(cy) + 0.5f) * delta));
+    return fetch_lambda_px(
+        smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h,
+        H, W, lam_scale, px, py
+    );
+}
+
+__device__ __forceinline__ float fetch_cell_max_lambda(
+    const float* __restrict__ smem_lambda,
+    const float* __restrict__ plane_u,
+    int tile_x0, int tile_y0, int halo_px, int tile_w, int tile_h,
+    int H, int W, float delta, float lam_scale,
+    int cx, int cy
+) {
+    const float cxf = static_cast<float>(cx);
+    const float cyf = static_cast<float>(cy);
+    float lam = fetch_lambda_px(
+        smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h,
+        H, W, lam_scale,
+        static_cast<int>(floorf((cxf + 0.5f) * delta)),
+        static_cast<int>(floorf((cyf + 0.5f) * delta))
+    );
+    const int pxl = static_cast<int>(floorf(cxf * delta));
+    const int pxr = static_cast<int>(floorf((cxf + 1.0f) * delta));
+    const int pyt = static_cast<int>(floorf(cyf * delta));
+    const int pyb = static_cast<int>(floorf((cyf + 1.0f) * delta));
+    lam = fmaxf(lam, fetch_lambda_px(smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h, H, W, lam_scale, pxl, pyt));
+    lam = fmaxf(lam, fetch_lambda_px(smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h, H, W, lam_scale, pxr, pyt));
+    lam = fmaxf(lam, fetch_lambda_px(smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h, H, W, lam_scale, pxl, pyb));
+    lam = fmaxf(lam, fetch_lambda_px(smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h, H, W, lam_scale, pxr, pyb));
+    return lam;
+}
+
+__device__ __forceinline__ float bilinear_u_global(
+    const float* __restrict__ plane_u, int H, int W, float gx_pos, float gy_pos
+) {
+    float fx = fminf(fmaxf(gx_pos - 0.5f, 0.0f), static_cast<float>(W - 1));
+    float fy = fminf(fmaxf(gy_pos - 0.5f, 0.0f), static_cast<float>(H - 1));
+    int x0 = static_cast<int>(floorf(fx));
+    int y0 = static_cast<int>(floorf(fy));
+    int x1 = min(x0 + 1, W - 1);
+    int y1 = min(y0 + 1, H - 1);
+    float wx = fx - static_cast<float>(x0);
+    float wy = fy - static_cast<float>(y0);
+
+    float v00 = __ldg(&plane_u[y0 * W + x0]);
+    float v10 = __ldg(&plane_u[y0 * W + x1]);
+    float v01 = __ldg(&plane_u[y1 * W + x0]);
+    float v11 = __ldg(&plane_u[y1 * W + x1]);
+    return (v00 * (1.0f - wx) + v10 * wx) * (1.0f - wy) + (v01 * (1.0f - wx) + v11 * wx) * wy;
+}
+
+template <bool HAS_DEV, bool SOFT_CLOUD, bool USE_THINNING>
+__device__ __forceinline__ float eval_point_microcells(
     float sx, float sy,
     const float* __restrict__ smem_lambda,
     const float* __restrict__ plane_u,
     int tile_x0, int tile_y0, int halo_px, int tile_w, int tile_h,
     int H, int W, float delta, float inv_delta, float lam_scale,
     float rad_sq, float mu_ln, float sigma_ln, float r_max,
+    float cloud_kappa,
     uint32_t plane_key
 ) {
     const int gx = static_cast<int>(floorf(sx * inv_delta));
@@ -125,14 +184,21 @@ __device__ __forceinline__ bool check_point_microcells(
         {-1, -1}, {1, -1}, {-1, 1}, {1, 1}
     };
 
+    float tau = 0.0f;
+
     #pragma unroll
     for (int ni = 0; ni < 9; ++ni) {
         const int cx = gx + kOffsets[ni][0];
         const int cy = gy + kOffsets[ni][1];
-        const float lam = fetch_lambda(
-            smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h,
-            H, W, delta, lam_scale, cx, cy
-        );
+        const float lam = USE_THINNING
+            ? fetch_cell_max_lambda(
+                smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h,
+                H, W, delta, lam_scale, cx, cy
+              )
+            : fetch_lambda(
+                smem_lambda, plane_u, tile_x0, tile_y0, halo_px, tile_w, tile_h,
+                H, W, delta, lam_scale, cx, cy
+              );
         if (lam <= 0.0f) continue;
 
         const int k_count = sample_poisson(
@@ -159,15 +225,42 @@ __device__ __forceinline__ bool check_point_microcells(
             }
             float dx = sx - grain_x;
             float dy = sy - grain_y;
-            if (dx * dx + dy * dy <= cur_r_sq) {
-                return true;
+            float d2 = dx * dx + dy * dy;
+            if (d2 <= cur_r_sq) {
+                if constexpr (USE_THINNING) {
+                    float u_g = fminf(fmaxf(bilinear_u_global(plane_u, H, W, grain_x, grain_y), 0.0f), 0.9995f);
+                    float lam_ex = -__logf(1.0f - u_g) * lam_scale;
+                    Uint4 rt = philox4x32_7(
+                        static_cast<uint32_t>(cx),
+                        static_cast<uint32_t>(cy),
+                        static_cast<uint32_t>(gi),
+                        1u,
+                        plane_key,
+                        0x243F6A88u
+                    );
+                    if (u32_to_unit(rt.x) * lam >= lam_ex) {
+                        continue;
+                    }
+                }
+                if constexpr (SOFT_CLOUD) {
+                    float t = fmaxf(1.0f - d2 / cur_r_sq, 0.0f);
+                    tau += cloud_kappa * t * t;
+                    if (tau >= 9.0f) {
+                        return 1.0f - __expf(-tau);
+                    }
+                } else {
+                    return 1.0f;
+                }
             }
         }
     }
-    return false;
+    if constexpr (SOFT_CLOUD) {
+        return 1.0f - __expf(-tau);
+    }
+    return 0.0f;
 }
 
-template <bool HAS_DEV, bool ENABLE_TILED_BITMASK>
+template <bool HAS_DEV, bool ENABLE_TILED_BITMASK, bool SOFT_CLOUD, bool USE_THINNING>
 __global__ void newson_grain_kernel(
     const float* __restrict__ input_bchw,
     float* __restrict__ output_bchw,
@@ -177,6 +270,7 @@ __global__ void newson_grain_kernel(
     int halo_px,
     float rad_sq, float mu_ln, float sigma_ln, float r_max,
     float delta, float inv_delta, float lam_scale,
+    float cloud_kappa,
     uint32_t base_seed, int64_t frame_offset,
     bool constant_frame, bool constant_planes
 ) {
@@ -379,26 +473,44 @@ __global__ void newson_grain_kernel(
     const float px_c = static_cast<float>(x) + 0.5f;
     const float py_c = static_cast<float>(y) + 0.5f;
 
-    int hits = 0;
+    float hits = 0.0f;
     for (int m = 0; m < n_samples; ++m) {
         const float sx = px_c + __ldg(&var_ptr[m * 2 + 0]);
         const float sy = py_c + __ldg(&var_ptr[m * 2 + 1]);
-        if (check_point_microcells<HAS_DEV>(
-                sx, sy,
-                smem_lambda, plane_u,
-                tile_x0, tile_y0, halo_px, tile_w, tile_h,
-                H, W, delta, inv_delta, lam_scale,
-                rad_sq, mu_ln, sigma_ln, r_max,
-                plane_key
-            )) {
-            ++hits;
-        }
+        hits += eval_point_microcells<HAS_DEV, SOFT_CLOUD, USE_THINNING>(
+            sx, sy,
+            smem_lambda, plane_u,
+            tile_x0, tile_y0, halo_px, tile_w, tile_h,
+            H, W, delta, inv_delta, lam_scale,
+            rad_sq, mu_ln, sigma_ln, r_max,
+            cloud_kappa,
+            plane_key
+        );
     }
 
-    plane_out[y * W + x] = static_cast<float>(hits) / static_cast<float>(n_samples);
+    plane_out[y * W + x] = hits / static_cast<float>(n_samples);
 }
 
 } // namespace
+
+template <bool HAS_DEV, bool ENABLE_TILED_BITMASK, bool SOFT_CLOUD, bool USE_THINNING>
+static inline void dispatch_grain_kernel(
+    dim3 grid, dim3 block, size_t smem_bytes, cudaStream_t stream,
+    const float* input_bchw, float* output_bchw, const float* qmc_offsets,
+    int B, int C, int H, int W, int n_variants, int n_samples, int halo_px,
+    float rad_sq, float mu_ln, float sigma_ln, float r_max,
+    float delta, float inv_delta, float lam_scale, float cloud_kappa,
+    uint32_t base_seed, int64_t frame_offset, bool constant_frame, bool constant_planes
+) {
+    newson_grain_kernel<HAS_DEV, ENABLE_TILED_BITMASK, SOFT_CLOUD, USE_THINNING>
+        <<<grid, block, smem_bytes, stream>>>(
+            input_bchw, output_bchw, qmc_offsets,
+            B, C, H, W, n_variants, n_samples, halo_px,
+            rad_sq, mu_ln, sigma_ln, r_max,
+            delta, inv_delta, lam_scale, cloud_kappa,
+            base_seed, frame_offset, constant_frame, constant_planes
+        );
+}
 
 extern "C" void launch_newson_grain_cuda(
     const float* input_bchw,
@@ -409,6 +521,7 @@ extern "C" void launch_newson_grain_cuda(
     float rad, float dev, float sigma_filter,
     float delta, float mu_ln, float sigma_ln, float r_max,
     float inv_pi_er2,
+    float cloud_kappa,
     uint32_t base_seed, int64_t frame_offset,
     bool constant_frame, bool constant_planes,
     cudaStream_t stream
@@ -423,7 +536,10 @@ extern "C" void launch_newson_grain_cuda(
     const int tile_h = kBlockDim + 2 * halo_px;
     const size_t base_smem = static_cast<size_t>(tile_w * tile_h) * sizeof(float) + 16;
 
-    const bool use_tiled_bitmask = (delta >= 0.45f) && ((tile_w * kTileQuantScale) < 46000.0f);
+    const bool soft_cloud = (cloud_kappa > 0.0f) && (cloud_kappa < 50.0f);
+    const bool use_thinning = (delta > 1.00001f);
+    const bool use_tiled_bitmask =
+        (!soft_cloud) && (!use_thinning) && (delta >= 0.45f) && ((tile_w * kTileQuantScale) < 46000.0f);
     const size_t smem_bytes = use_tiled_bitmask
         ? base_smem + static_cast<size_t>(kMaxTileGrains) * 3 * sizeof(uint16_t)
         : base_smem;
@@ -435,39 +551,80 @@ extern "C" void launch_newson_grain_cuda(
 
     if (use_tiled_bitmask) {
         if (has_dev) {
-            newson_grain_kernel<true, true><<<grid, block, smem_bytes, stream>>>(
-                input_bchw, output_bchw, qmc_offsets,
-                B, C, H, W, n_variants, n_samples, halo_px,
-                rad_sq, mu_ln, sigma_ln, r_max,
-                delta, inv_delta, lam_scale,
-                base_seed, frame_offset, constant_frame, constant_planes
+            dispatch_grain_kernel<true, true, false, false>(
+                grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
             );
         } else {
-            newson_grain_kernel<false, true><<<grid, block, smem_bytes, stream>>>(
-                input_bchw, output_bchw, qmc_offsets,
-                B, C, H, W, n_variants, n_samples, halo_px,
-                rad_sq, mu_ln, sigma_ln, r_max,
-                delta, inv_delta, lam_scale,
-                base_seed, frame_offset, constant_frame, constant_planes
+            dispatch_grain_kernel<false, true, false, false>(
+                grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
             );
         }
-    } else {
-        if (has_dev) {
-            newson_grain_kernel<true, false><<<grid, block, smem_bytes, stream>>>(
-                input_bchw, output_bchw, qmc_offsets,
-                B, C, H, W, n_variants, n_samples, halo_px,
-                rad_sq, mu_ln, sigma_ln, r_max,
-                delta, inv_delta, lam_scale,
-                base_seed, frame_offset, constant_frame, constant_planes
-            );
+        return;
+    }
+
+    if (soft_cloud) {
+        if (use_thinning) {
+            if (has_dev) {
+                dispatch_grain_kernel<true, false, true, true>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            } else {
+                dispatch_grain_kernel<false, false, true, true>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            }
         } else {
-            newson_grain_kernel<false, false><<<grid, block, smem_bytes, stream>>>(
-                input_bchw, output_bchw, qmc_offsets,
-                B, C, H, W, n_variants, n_samples, halo_px,
-                rad_sq, mu_ln, sigma_ln, r_max,
-                delta, inv_delta, lam_scale,
-                base_seed, frame_offset, constant_frame, constant_planes
-            );
+            if (has_dev) {
+                dispatch_grain_kernel<true, false, true, false>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            } else {
+                dispatch_grain_kernel<false, false, true, false>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            }
+        }
+    } else {
+        if (use_thinning) {
+            if (has_dev) {
+                dispatch_grain_kernel<true, false, false, true>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            } else {
+                dispatch_grain_kernel<false, false, false, true>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            }
+        } else {
+            if (has_dev) {
+                dispatch_grain_kernel<true, false, false, false>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            } else {
+                dispatch_grain_kernel<false, false, false, false>(
+                    grid, block, smem_bytes, stream, input_bchw, output_bchw, qmc_offsets,
+                    B, C, H, W, n_variants, n_samples, halo_px, rad_sq, mu_ln, sigma_ln, r_max,
+                    delta, inv_delta, lam_scale, cloud_kappa, base_seed, frame_offset, constant_frame, constant_planes
+                );
+            }
         }
     }
 }

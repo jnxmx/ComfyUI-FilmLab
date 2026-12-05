@@ -122,6 +122,63 @@ def apply_pre_mtf(x_bchw: torch.Tensor, blur_sigma: float) -> torch.Tensor:
     return _separable_gaussian_blur(x_bchw, float(blur_sigma)).clamp(min=0.0)
 
 
+def apply_veiling_glare(
+    linear_bchw: torch.Tensor,
+    glare_amount: float = 0.004,
+) -> torch.Tensor:
+    """Energy-conserving wide optical lens veiling glare prior to emulsion exposure."""
+    g = min(max(float(glare_amount), 0.0), 0.25)
+    if g <= 1e-5:
+        return linear_bchw
+    _, _, h, w = linear_bchw.shape
+    glare_radius = max(16.0, 0.06 * float(max(h, w)))
+    scattered = _multi_scale_scatter(linear_bchw.clamp(min=0.0), glare_radius)
+    return ((1.0 - g) * linear_bchw + g * scattered).clamp(min=0.0)
+
+
+def apply_frieser_turbidity(
+    linear_bchw: torch.Tensor,
+    turbidity_um: Tuple[float, float, float] = (8.5, 5.2, 3.2),
+    unscattered_frac: Tuple[float, float, float] = (0.64, 0.72, 0.80),
+    px_per_um: float = 0.08,
+    strength: float = 1.0,
+) -> torch.Tensor:
+    """Heinz Frieser multi-layer emulsion turbidity PSF in linear exposure [B, 3, H, W].
+
+    Each emulsion layer (Red deepest > Green middle > Blue top) preserves a sharp
+    unscattered Dirac core plus an exponential-tail 3-scale scatter halo, matching
+    Frieser's Lorentzian MTF without digital Gaussian mush.
+    """
+    s = max(float(strength), 0.0)
+    if s <= 1e-5 or linear_bchw.shape[1] != 3:
+        return linear_bchw
+
+    out_channels = []
+    # 3-scale exponential/Bessel-K0 approximation ratios & weights
+    scale_mults = (0.45, 1.35, 3.20)
+    scale_wts = (0.46, 0.34, 0.20)
+
+    for ci in range(3):
+        ch = linear_bchw[:, ci : ci + 1]
+        ell_px = float(turbidity_um[ci]) * float(px_per_um) * s
+        if ell_px <= 0.08:
+            out_channels.append(ch)
+            continue
+
+        # Effective scattered weight scales smoothly with strength
+        base_scatter = 1.0 - min(max(float(unscattered_frac[ci]), 0.1), 0.98)
+        w_scat = min(base_scatter * min(s, 1.5), 0.88)
+
+        halo = torch.zeros_like(ch)
+        for mult, wt in zip(scale_mults, scale_wts):
+            sigma = min(max(ell_px * mult, 0.35), 10.0)
+            halo = halo + wt * _separable_gaussian_blur(ch, sigma)
+
+        out_channels.append((1.0 - w_scat) * ch + w_scat * halo)
+
+    return torch.cat(out_channels, dim=1).clamp(min=0.0)
+
+
 def _multi_scale_scatter(src: torch.Tensor, radius: float) -> torch.Tensor:
     """O(HW) 4-octave dual-exponential pyramid scatter (independent of radius up to 120+ px)."""
     _, _, h, w = src.shape

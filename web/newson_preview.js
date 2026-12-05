@@ -13,6 +13,7 @@ const SECTION_CHILDREN = {
         "grain_mode",
         "grain_radius",
         "grain_strength",
+        "cloud_softness",
         "grain_dev",
         "sigma_filter",
         "color_correlation",
@@ -22,6 +23,8 @@ const SECTION_CHILDREN = {
         "backend",
     ],
     enable_halation_gate: [
+        "turbidity_strength",
+        "veiling_glare",
         "halation_strength",
         "halation_radius",
         "halation_threshold",
@@ -33,6 +36,8 @@ const SECTION_CHILDREN = {
     ],
     enable_film_color: [
         "film_stock",
+        "readout_mode",
+        "dir_strength",
         "color_strength",
         "warmth",
         "subtractive_sat_offset",
@@ -46,12 +51,14 @@ const DEFAULT_PARAMS = {
     film_format: "35mm 4-Perf",
     seed: 12345,
     input_space: "sRGB",
+    output_space: "Match Input",
     chunk_size: 8,
     enable_grain: true,
     quality: "balanced",
     grain_mode: "dye_clouds",
     grain_radius: 0.11,
     grain_strength: 0.85,
+    cloud_softness: 1.0,
     grain_dev: 0.22,
     sigma_filter: 0.45,
     color_correlation: 0.35,
@@ -60,17 +67,21 @@ const DEFAULT_PARAMS = {
     constant_planes: false,
     backend: "auto",
     enable_halation_gate: true,
+    turbidity_strength: 1.0,
+    veiling_glare: 1.0,
     halation_strength: 0.35,
     halation_radius: 28.0,
     halation_threshold: 0.55,
     bloom_strength: 0.10,
     highlight_expansion: 0.80,
-    pre_mtf_blur: 0.25,
-    gate_weave: 0.15,
+    pre_mtf_blur: 0.0,
+    gate_weave: 1.0,
     scanner_acutance: 0.15,
     enable_film_color: true,
     film_stock: "Kodak Vision3 500T",
-    color_strength: 0.65,
+    readout_mode: "Scanner (Direct)",
+    dir_strength: 1.0,
+    color_strength: 1.0,
     warmth: 0.0,
     subtractive_sat_offset: 0.0,
     shadow_toe_offset: 0.0,
@@ -631,7 +642,7 @@ function attachPreviewWidget(node) {
             modeBadge.style.background = "#c96a1b";
             modeBadge.style.color = "#fff";
             img.style.cursor = "zoom-out";
-            img.style.imageRendering = "pixelated";
+            img.style.imageRendering = "auto";
             img.style.objectFit = "none";
         } else {
             modeBadge.textContent = "FIT";
