@@ -24,46 +24,53 @@ except Exception:
 
 
 if HAS_TRITON:
-    _TWO_PI: tl.constexpr = 6.283185307179586
-    _U32_TO_FLOAT: tl.constexpr = 5.960464477539063e-08
+    _PHILOX_M0 = tl.constexpr(0xD2511F53)
+    _PHILOX_M1 = tl.constexpr(0xCD9E8D57)
+    _PHILOX_W0 = tl.constexpr(0x9E3779B9)
+    _PHILOX_W1 = tl.constexpr(0xBB67AE85)
+    _MASK32 = tl.constexpr(0xFFFFFFFF)
+    _U32_TO_UNIT = tl.constexpr(5.960464477539063e-08)
+    _TWO_PI = tl.constexpr(6.283185307179586)
 
     @triton.jit
     def _philox4x32_7_triton(c0, c1, c2, c3, k0_init, k1_init):
-        x0 = c0
-        x1 = c1
-        x2 = c2
-        x3 = c3
-        k0 = k0_init
-        k1 = k1_init
+        x0 = c0 & _MASK32
+        x1 = c1 & _MASK32
+        x2 = c2 & _MASK32
+        x3 = c3 & _MASK32
+        k0 = k0_init & _MASK32
+        k1 = k1_init & _MASK32
 
         for _ in tl.static_range(7):
-            lo0 = x0 * 0xD2511F53
-            hi0 = tl.umulhi(x0, 0xD2511F53)
-            lo1 = x2 * 0xCD9E8D57
-            hi1 = tl.umulhi(x2, 0xCD9E8D57)
+            p0 = x0.to(tl.uint64) * _PHILOX_M0
+            p1 = x2.to(tl.uint64) * _PHILOX_M1
+            hi0 = ((p0 >> 32) & _MASK32).to(tl.uint32)
+            lo0 = (p0 & _MASK32).to(tl.uint32)
+            hi1 = ((p1 >> 32) & _MASK32).to(tl.uint32)
+            lo1 = (p1 & _MASK32).to(tl.uint32)
 
             x0 = hi1 ^ x1 ^ k0
             x1 = lo1
             x2 = hi0 ^ x3 ^ k1
             x3 = lo0
 
-            k0 = k0 + 0x9E3779B9
-            k1 = k1 + 0xBB67AE85
+            k0 = (k0 + _PHILOX_W0) & _MASK32
+            k1 = (k1 + _PHILOX_W1) & _MASK32
 
         return x0, x1, x2, x3
 
     @triton.jit
     def _u32_to_unit(x):
-        return (x >> 8).to(tl.float32) * _U32_TO_FLOAT
+        return (x >> 8).to(tl.float32) * _U32_TO_UNIT
 
     @triton.jit
     def _sample_poisson_scalar(lam, cx, cy, plane_key):
+        k_out = tl.zeros(cx.shape, dtype=tl.int32)
         small = (lam > 0.0) & (lam <= 12.0)
         large = lam > 12.0
 
         exp_neg_lam = tl.exp(-tl.where(small, lam, 0.0))
-        prod = tl.full(lam.shape, 1.0, dtype=tl.float32)
-        k_out = tl.zeros(lam.shape, dtype=tl.int32)
+        prod = tl.full(cx.shape, 1.0, dtype=tl.float32)
         active = small
 
         k0_p = plane_key ^ 0x9E3779B9
@@ -110,8 +117,10 @@ if HAS_TRITON:
 
     @triton.jit
     def _bilinear_u_triton(u_ptr, plane_base, gx_pos, gy_pos, H, W, mask):
-        fx = tl.minimum(tl.maximum(gx_pos - 0.5, 0.0), (W - 1).to(tl.float32))
-        fy = tl.minimum(tl.maximum(gy_pos - 0.5, 0.0), (H - 1).to(tl.float32))
+        w_max = tl.full(gx_pos.shape, W - 1, dtype=tl.float32)
+        h_max = tl.full(gy_pos.shape, H - 1, dtype=tl.float32)
+        fx = tl.minimum(tl.maximum(gx_pos - 0.5, 0.0), w_max)
+        fy = tl.minimum(tl.maximum(gy_pos - 0.5, 0.0), h_max)
         x0 = tl.floor(fx).to(tl.int32)
         y0 = tl.floor(fy).to(tl.int32)
         x1 = tl.minimum(x0 + 1, W - 1)
@@ -198,7 +207,10 @@ if HAS_TRITON:
 
             for ox in tl.static_range(-1, 2):
                 for oy in tl.static_range(-1, 2):
-                    need_cell = mask & (tau < 9.0) if SOFT_CLOUD else (mask & (~covered))
+                    if SOFT_CLOUD:
+                        need_cell = mask & (tau < 9.0)
+                    else:
+                        need_cell = mask & (~covered)
                     if tl.max(need_cell.to(tl.int32), axis=0) > 0:
                         cx_i = gx + ox
                         cy_i = gy + oy
@@ -227,11 +239,10 @@ if HAS_TRITON:
 
                         gi = tl.zeros((), dtype=tl.int32)
                         while gi < max_k:
-                            active_g = (
-                                need_cell & (tau < 9.0) & (gi < k_cnt)
-                                if SOFT_CLOUD
-                                else need_cell & (~covered) & (gi < k_cnt)
-                            )
+                            if SOFT_CLOUD:
+                                active_g = need_cell & (tau < 9.0) & (gi < k_cnt)
+                            else:
+                                active_g = need_cell & (~covered) & (gi < k_cnt)
                             if tl.max(active_g.to(tl.int32), axis=0) > 0:
                                 c2 = tl.full(offs.shape, gi, dtype=tl.uint32)
                                 c3 = tl.zeros(offs.shape, dtype=tl.uint32)

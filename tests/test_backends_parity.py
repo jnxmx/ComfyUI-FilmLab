@@ -19,6 +19,8 @@ def test_triton_module_ast_valid():
     src = triton_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(triton_path))
     assert tree is not None
+    assert "tl.umulhi" not in src, "Use portable uint64 multiply in Triton instead of non-standard tl.umulhi"
+    assert "tl.constexpr(" in src
 
 
 def test_cuda_sources_structural_integrity():
