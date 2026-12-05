@@ -67,15 +67,13 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     "input_space",
                     options=list(INPUT_COLOR_SPACES),
                     default="sRGB",
-                    optional=True,
                 ),
-                io.Int.Input("chunk_size", default=8, min=1, max=32, optional=True),
+                io.Int.Input("chunk_size", default=8, min=1, max=32),
                 # Section 1: Grain
                 io.Boolean.Input(
                     "enable_grain",
                     default=True,
                     display_name="Grain",
-                    optional=True,
                     tooltip="Enable or disable stochastic film grain synthesis.",
                 ),
                 io.Combo.Input(
@@ -110,7 +108,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=0.60,
                     step=0.01,
-                    optional=True,
                     tooltip="Log-normal grain size dispersion (ChickenDream dev). 0 disables size variation for max speed.",
                 ),
                 io.Float.Input(
@@ -119,7 +116,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=1.50,
                     step=0.01,
-                    optional=True,
                     tooltip="Gaussian vision/scanner filter sigma in pixels (0 uses 1px box filter).",
                 ),
                 io.Float.Input(
@@ -128,7 +124,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=1.0,
                     step=0.02,
-                    optional=True,
                     tooltip="Couples R/G/B dye clouds toward luminance grain (0 = pure chromatic, 1 = pure luminance).",
                 ),
                 io.Float.Input(
@@ -137,19 +132,16 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=0.50,
                     step=0.01,
-                    optional=True,
                     tooltip="Per-frame stochastic jitter of grain radius for temporal/data augmentation.",
                 ),
                 io.Combo.Input(
                     "temporal_seed",
                     options=["per_frame", "fixed"],
                     default="per_frame",
-                    optional=True,
                 ),
                 io.Boolean.Input(
                     "constant_planes",
                     default=False,
-                    optional=True,
                     tooltip="Reuse single grain crystal realization across all frames (static grain test).",
                 ),
                 io.Combo.Input("backend", options=list(BACKENDS), default="auto"),
@@ -158,7 +150,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     "enable_halation_gate",
                     default=True,
                     display_name="Halation & Gate",
-                    optional=True,
                     tooltip="Enable or disable halation, bloom, pre-MTF optics, gate weave, and scanner acutance.",
                 ),
                 io.Float.Input(
@@ -175,7 +166,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=2.0,
                     max=120.0,
                     step=1.0,
-                    optional=True,
                 ),
                 io.Float.Input(
                     "halation_threshold",
@@ -183,7 +173,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.05,
                     max=1.50,
                     step=0.02,
-                    optional=True,
                     tooltip="Perceptual highlight threshold above which halation & bloom trigger.",
                 ),
                 io.Float.Input(
@@ -192,7 +181,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=1.0,
                     step=0.02,
-                    optional=True,
                 ),
                 io.Float.Input(
                     "highlight_expansion",
@@ -200,7 +188,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=3.0,
                     step=0.05,
-                    optional=True,
                     tooltip="Reversible highlight recovery above knee=0.75 for realistic sRGB halation.",
                 ),
                 io.Float.Input(
@@ -209,7 +196,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=1.50,
                     step=0.02,
-                    optional=True,
                     tooltip="Pre-grain optical MTF softening to remove digital/AI oversharpening.",
                 ),
                 io.Float.Input(
@@ -218,7 +204,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=2.0,
                     step=0.02,
-                    optional=True,
                     tooltip="Temporally smoothed sub-pixel film gate weave amplitude in pixels.",
                 ),
                 io.Float.Input(
@@ -227,7 +212,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=0.0,
                     max=1.0,
                     step=0.02,
-                    optional=True,
                     tooltip="Post-grain optical scanner micro-contrast.",
                 ),
                 # Section 3: Film Color
@@ -235,7 +219,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     "enable_film_color",
                     default=True,
                     display_name="Film Color",
-                    optional=True,
                     tooltip="Enable or disable film stock colorimetry, subtractive saturation, tone curve, and dithering.",
                 ),
                 io.Combo.Input(
@@ -257,7 +240,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=-1.0,
                     max=1.0,
                     step=0.02,
-                    optional=True,
                 ),
                 io.Float.Input(
                     "subtractive_sat_offset",
@@ -265,7 +247,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=-0.5,
                     max=0.8,
                     step=0.02,
-                    optional=True,
                 ),
                 io.Float.Input(
                     "shadow_toe_offset",
@@ -273,7 +254,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=-0.3,
                     max=0.5,
                     step=0.02,
-                    optional=True,
                 ),
                 io.Float.Input(
                     "black_lift_offset",
@@ -281,13 +261,11 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     min=-0.02,
                     max=0.05,
                     step=0.002,
-                    optional=True,
                 ),
                 io.Combo.Input(
                     "dither",
                     options=list(DITHER_MODES),
                     default="8-bit",
-                    optional=True,
                 ),
             ],
             outputs=[

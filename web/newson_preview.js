@@ -410,8 +410,8 @@ function attachPreviewWidget(node) {
         "flex-direction:column",
         "width:100%",
         "height:100%",
-        `min-height:${MIN_EMPTY_HEIGHT}px`,
-        "flex:1 1 auto",
+        "max-height:100%",
+        "min-height:0",
         "background:#141416",
         "border:1px solid #2b2b30",
         "border-radius:6px",
@@ -512,6 +512,7 @@ function attachPreviewWidget(node) {
         "flex:1 1 auto",
         "min-height:0",
         "width:100%",
+        "height:100%",
         "display:flex",
         "align-items:center",
         "justify-content:center",
@@ -527,6 +528,8 @@ function attachPreviewWidget(node) {
         "display:none",
         "width:100%",
         "height:100%",
+        "max-width:100%",
+        "max-height:100%",
         "object-fit:contain",
         "cursor:zoom-in",
     ].join(";");
@@ -534,39 +537,30 @@ function attachPreviewWidget(node) {
     viewport.append(placeholder, img);
     root.append(header, viewport);
 
-    // Snapshot initial widget values & original computeSize/type for visibility toggling
+    // Snapshot initial widget values for Reset
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
             if (!w || w.name === "newson_preview") continue;
             if (w._newsonInitialValue === undefined) {
                 w._newsonInitialValue = w.value;
             }
-            if (w._newsonOrigType === undefined) {
-                w._newsonOrigType = w.type;
-            }
-            if (w._newsonOrigComputeSize === undefined) {
-                w._newsonOrigComputeSize = w.computeSize;
-            }
         }
     }
 
     function computeOtherWidgetsHeight(domWidget) {
-        let sum = 62; // node header + input/output slots + padding
+        let sum = 76; // node header + input/output slots + container padding
         if (!Array.isArray(node.widgets)) return sum;
         const nodeW = node.size?.[0] || 320;
         for (const w of node.widgets) {
-            if (!w || w === domWidget || w.hidden || w.type === "converted-widget") continue;
-            let h = 22;
+            if (!w || w === domWidget || w.hidden) continue;
+            let h = 28;
             if (typeof w.computedHeight === "number" && w.computedHeight > 0) {
                 h = w.computedHeight;
-            } else if (typeof w._newsonOrigComputeSize === "function") {
-                const sz = w._newsonOrigComputeSize.call(w, nodeW);
-                if (Array.isArray(sz) && sz[1] > 0) h = sz[1];
             } else if (typeof w.computeSize === "function") {
                 const sz = w.computeSize(nodeW);
                 if (Array.isArray(sz) && sz[1] > 0) h = sz[1];
             }
-            sum += h + 4;
+            sum += h + 6;
         }
         return sum;
     }
@@ -576,15 +570,14 @@ function attachPreviewWidget(node) {
     function applyPreviewHeight(targetH) {
         const clamped = Math.max(MIN_EMPTY_HEIGHT, Math.round(targetH));
         state.previewHeight = clamped;
-        root.style.minHeight = `${clamped}px`;
         if (domWidget) {
-            domWidget.computedHeight = clamped + 6;
+            domWidget.computedHeight = clamped;
         }
     }
 
     function relayoutNodeSize(preferMediaHeight = false) {
         if (!domWidget) return;
-        const curW = Math.max(290, node.size?.[0] || 340);
+        const curW = Math.max(300, node.size?.[0] || 340);
         const minH = state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT;
         const otherH = computeOtherWidgetsHeight(domWidget);
 
@@ -598,8 +591,9 @@ function attachPreviewWidget(node) {
         }
         applyPreviewHeight(nextPreviewH);
 
-        const targetNodeH = otherH + state.previewHeight + 10;
-        node.setSize?.([curW, targetNodeH]);
+        const autoSz = node.computeSize?.([curW, 0]);
+        const minTotalH = Math.max(otherH + state.previewHeight + 12, autoSz?.[1] || 0);
+        node.setSize?.([curW, minTotalH]);
         app.graph?.setDirtyCanvas?.(true, true);
     }
 
@@ -613,25 +607,20 @@ function attachPreviewWidget(node) {
             for (const childName of children) {
                 const cw = node.widgets.find((w) => w?.name === childName);
                 if (!cw) continue;
-                if (cw._newsonOrigType === undefined) cw._newsonOrigType = cw.type;
-                if (cw._newsonOrigComputeSize === undefined) cw._newsonOrigComputeSize = cw.computeSize;
-
-                const shouldHide = !enabled;
-                if (Boolean(cw.hidden) !== shouldHide) {
+                const shouldDisable = !enabled;
+                if (Boolean(cw.disabled) !== shouldDisable) {
                     changed = true;
                 }
-                cw.hidden = shouldHide;
-                if (shouldHide) {
-                    cw.type = "converted-widget";
-                    cw.computeSize = () => [0, -4];
-                } else {
-                    cw.type = cw._newsonOrigType;
-                    cw.computeSize = cw._newsonOrigComputeSize;
-                }
+                // Strictly use `.disabled` instead of mutating `type` or `hidden`
+                // so ComfyUI never converts disabled parameters into input sockets.
+                cw.disabled = shouldDisable;
             }
         }
 
-        if (changed || forceRelayout) {
+        if (changed) {
+            app.graph?.setDirtyCanvas?.(true, true);
+        }
+        if (forceRelayout) {
             relayoutNodeSize(false);
         }
     }
@@ -842,12 +831,12 @@ function attachPreviewWidget(node) {
     domWidget = node.addDOMWidget("newson_preview", "preview", root, {
         serialize: false,
         hideOnZoom: false,
-        getMinHeight: () => (state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT) + 6,
-        getHeight: () => state.previewHeight + 6,
+        getMinHeight: () => (state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT),
+        getHeight: () => state.previewHeight,
     });
 
     if (domWidget) {
-        domWidget.computeSize = (width) => [Math.max(260, width || 340), state.previewHeight + 6];
+        domWidget.computeSize = (width) => [Math.max(260, width || 340), state.previewHeight];
     }
 
     // Move preview widget to top (right below node title & input/output sockets)
@@ -889,7 +878,7 @@ function attachPreviewWidget(node) {
                 const res = origCb?.apply(this, args);
                 if (!state.bulkUpdating) {
                     if (isToggle) {
-                        syncSectionVisibility(true);
+                        syncSectionVisibility(false);
                     }
                     scheduleRefresh(isToggle ? 20 : 110);
                 }
@@ -904,7 +893,7 @@ function attachPreviewWidget(node) {
         if (Array.isArray(size) && domWidget) {
             const minH = state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT;
             const otherH = computeOtherWidgetsHeight(domWidget);
-            const avail = Math.max(minH, size[1] - otherH - 10);
+            const avail = Math.max(minH, size[1] - otherH - 12);
             applyPreviewHeight(avail);
         }
         return res;

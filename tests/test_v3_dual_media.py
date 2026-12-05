@@ -239,6 +239,15 @@ def test_v3_nodes_schema_and_dual_media_execution(monkeypatch: pytest.MonkeyPatc
             assert "enable_halation_gate" in input_ids
             assert "enable_film_color" in input_ids
             assert "augment_radius_jitter" in input_ids
+            # Only `mask` should carry optional=True so ComfyUI preserves section ordering
+            optional_ids = [inp["id"] for inp in schema.inputs if inp.get("optional")]
+            assert optional_ids == ["mask"]
+            assert input_ids.index("enable_grain") < input_ids.index("quality")
+            assert input_ids.index("backend") < input_ids.index("enable_halation_gate")
+            assert input_ids.index("enable_halation_gate") < input_ids.index("halation_strength")
+            assert input_ids.index("scanner_acutance") < input_ids.index("enable_film_color")
+            assert input_ids.index("enable_film_color") < input_ids.index("film_stock")
+            assert input_ids.index("film_stock") < input_ids.index("dither")
 
             # Run with IMAGE input
             res_img = node_cls.execute(images=frames)
