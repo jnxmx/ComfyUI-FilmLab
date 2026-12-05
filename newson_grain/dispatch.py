@@ -253,13 +253,13 @@ def _run_grain_plane_kernel(
 
 def render_stochastic_grain(
     linear_bchw: torch.Tensor,
-    grain_radius: float = 0.11,
+    grain_radius: float = 0.16,
     grain_dev: float = 0.22,
-    sigma_filter: float = 0.45,
+    sigma_filter: float = 0.55,
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
     grain_strength: float = 1.0,
-    color_correlation: float = 0.35,
+    color_correlation: float = 0.45,
     dye_channel_mult: Tuple[float, float, float] = (1.0, 0.85, 1.20),
     film_format: str = "35mm 4-Perf",
     seed: int = 12345,
@@ -269,6 +269,7 @@ def render_stochastic_grain(
     backend: str = "auto",
     reference_frame_width: Optional[int] = None,
     cloud_kappa: float = 1.75,
+    sublayer_rolloff: bool = False,
 ) -> torch.Tensor:
     """Apply stochastic translucent dye-cloud / Boolean film grain in [B, C, H, W]."""
     strength = min(max(float(grain_strength), 0.0), 1.0)
@@ -284,6 +285,16 @@ def render_stochastic_grain(
     )
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
     eff_rad = resolve_grain_radius(grain_radius, film_format, ref_w)
+
+    # Selwyn's Granularity Law anti-undersampling floor (sigma_D proportional to r):
+    # keeps QMC sample rays overlapping grains cleanly when eff_rad < 0.20 px.
+    r_selwyn_floor = 0.20
+    if eff_rad < r_selwyn_floor:
+        kernel_rad = r_selwyn_floor
+        selwyn_atten = max(eff_rad / r_selwyn_floor, 0.0)
+    else:
+        kernel_rad = eff_rad
+        selwyn_atten = 1.0
 
     # Preserve HDR specular energy above 1.0 while running coverage on [0, 1]
     u_base = linear_bchw.clamp(0.0, 1.0)
@@ -301,7 +312,7 @@ def render_stochastic_grain(
 
         luma_g = _run_grain_plane_kernel(
             luma,
-            rad=eff_rad,
+            rad=kernel_rad,
             dev=grain_dev,
             sigma_filter=eff_sigma,
             n_samples=q_preset.n_samples,
@@ -321,7 +332,7 @@ def render_stochastic_grain(
         if c != 3:
             return _run_grain_plane_kernel(
                 u_base,
-                rad=eff_rad,
+                rad=kernel_rad,
                 dev=grain_dev,
                 sigma_filter=eff_sigma,
                 n_samples=q_preset.n_samples,
@@ -337,7 +348,7 @@ def render_stochastic_grain(
         if abs(m0 - m1) < 1e-4 and abs(m1 - m2) < 1e-4:
             return _run_grain_plane_kernel(
                 u_base,
-                rad=eff_rad * m0,
+                rad=kernel_rad * m0,
                 dev=grain_dev,
                 sigma_filter=eff_sigma,
                 n_samples=q_preset.n_samples,
@@ -354,7 +365,7 @@ def render_stochastic_grain(
             p_seed = seed if constant_planes else (seed ^ (ci * 0x45D9F3B))
             g_c = _run_grain_plane_kernel(
                 u_base[:, ci : ci + 1],
-                rad=eff_rad * float(mult),
+                rad=kernel_rad * float(mult),
                 dev=grain_dev,
                 sigma_filter=eff_sigma * (1.0 + 0.08 * float(mult)),
                 n_samples=q_preset.n_samples,
@@ -373,7 +384,7 @@ def render_stochastic_grain(
     elif grain_mode == "rgb":
         grained_base = _run_grain_plane_kernel(
             u_base,
-            rad=eff_rad,
+            rad=kernel_rad,
             dev=grain_dev,
             sigma_filter=eff_sigma,
             n_samples=q_preset.n_samples,
@@ -397,7 +408,15 @@ def render_stochastic_grain(
             w_rgb = math.sqrt(max(0.0, 1.0 - corr * corr))
             grained_base = (u_base + w_rgb * (g_rgb - u_base) + w_lum * (g_lum - u_base)).clamp(0.0, 1.0)
 
-    grained_full = grained_base + specular_excess
+    grain_delta = grained_base - u_base
+    if selwyn_atten < 1.0 - 1e-6:
+        grain_delta = grain_delta * selwyn_atten
+    if sublayer_rolloff:
+        # Transition toward finer slow-sublayer crystals in dense highlights
+        sublayer_env = (1.0 - 0.50 * (u_base ** 3)).clamp(min=0.35)
+        grain_delta = grain_delta * sublayer_env
+
+    grained_full = (u_base + grain_delta).clamp(min=0.0) + specular_excess
     if strength < 1.0 - 1e-6:
         return linear_bchw + strength * (grained_full - linear_bchw)
     return grained_full
@@ -425,28 +444,28 @@ def run_film_pipeline_streaming(
     readout_mode: str = "Scanner (Direct)",
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
-    grain_radius: float = 0.11,
+    grain_radius: float = 0.16,
     grain_dev: float = 0.22,
-    sigma_filter: float = 0.45,
-    grain_strength: float = 0.85,
+    sigma_filter: float = 0.55,
+    grain_strength: float = 0.65,
     cloud_softness: float = 1.0,
-    color_correlation: float = 0.35,
-    highlight_expansion: float = 0.80,
-    halation_strength: float = 0.35,
+    color_correlation: float = 0.45,
+    highlight_expansion: float = 0.65,
+    halation_strength: float = 0.28,
     halation_radius: float = 28.0,
-    halation_threshold: float = 0.55,
-    bloom_strength: float = 0.10,
-    turbidity_strength: float = 1.0,
-    veiling_glare: float = 1.0,
+    halation_threshold: float = 0.62,
+    bloom_strength: float = 0.06,
+    turbidity_strength: float = 0.75,
+    veiling_glare: float = 0.60,
     pre_mtf_blur: float = 0.0,
-    gate_weave: float = 1.0,
-    dir_strength: float = 1.0,
-    color_strength: float = 1.0,
+    gate_weave: float = 0.60,
+    dir_strength: float = 0.85,
+    color_strength: float = 0.85,
     warmth: float = 0.0,
     subtractive_sat_offset: float = 0.0,
     shadow_toe_offset: float = 0.0,
     black_lift_offset: float = 0.0,
-    scanner_acutance: float = 0.15,
+    scanner_acutance: float = 0.12,
     dither: str = "8-bit",
     seed: int = 12345,
     temporal_seed: str = "per_frame",
@@ -620,6 +639,7 @@ def run_film_pipeline_streaming(
                             backend=backend,
                             reference_frame_width=ref_w,
                             cloud_kappa=eff_kappa,
+                            sublayer_rolloff=True,
                         )
                     else:
                         u_dens_grained = u_dens_clean
@@ -691,8 +711,8 @@ def run_film_pipeline_streaming(
                             backend=backend,
                             reference_frame_width=ref_w,
                             cloud_kappa=eff_kappa,
+                            sublayer_rolloff=False,
                         )
-
                 # Stage 7: Scanner Acutance, Re-Tonemap (only if physical H&D didn't run), Output Encode & Dither
                 if enable_halation_gate and float(scanner_acutance) > 1e-5:
                     x = apply_scanner_acutance(x, scanner_acutance)

@@ -199,6 +199,7 @@ def test_color_strength_does_not_mute_grain_strength():
     img = torch.full((1, 64, 64, 3), 0.45, dtype=torch.float32)
     common = dict(
         film_stock="Kodak Vision3 500T",
+        film_format="Custom (Pixels)",
         readout_mode="Scanner (Direct)",
         enable_halation_gate=False,
         enable_film_color=True,
@@ -285,3 +286,88 @@ def test_all_film_stocks_produce_distinct_colorimetry():
     assert diff_v3_portra > 0.008
     assert diff_v3_e100 > 0.02
     assert diff_bw > 0.005
+
+
+@pytest.mark.parametrize("readout_mode", READOUT_MODES)
+def test_black_and_white_anchors_all_stocks_and_modes(readout_mode: str):
+    """Zero exposure must map to deep black (< 0.04 sRGB), diffuse white > 0.85, and B&W print never clips at 0.7."""
+    ramp = torch.tensor([0.0, 0.70, 1.0], dtype=torch.float32).view(1, 1, 3, 1).expand(1, 8, 3, 3).contiguous()
+    for stock_name in FILM_STOCK_PRESETS:
+        out = run_film_pipeline_streaming(
+            ramp,
+            film_stock=stock_name,
+            readout_mode=readout_mode,
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=1.0,
+            dither="Off",
+            backend="pytorch",
+        )
+        blk = out[0, 4, 0, :].mean().item()
+        mid_hi = out[0, 4, 1, :].mean().item()
+        wht = out[0, 4, 2, :].mean().item()
+        assert blk < 0.045, f"{readout_mode} / {stock_name}: black point washed out ({blk:.3f})"
+        assert wht > 0.85, f"{readout_mode} / {stock_name}: white point clipped/dim ({wht:.3f})"
+        assert mid_hi < wht - 0.03, f"{readout_mode} / {stock_name}: early highlight clip ({mid_hi:.3f} vs {wht:.3f})"
+
+
+@pytest.mark.parametrize("readout_mode", READOUT_MODES)
+def test_equivalent_neutral_density_tracking(readout_mode: str):
+    """END normalization keeps neutral grays achromatic across shadows, midtones, and highlights (< 0.045 spread)."""
+    grays = torch.tensor([0.20, 0.50, 0.85], dtype=torch.float32).view(1, 1, 3, 1).expand(1, 8, 3, 3).contiguous()
+    out = run_film_pipeline_streaming(
+        grays,
+        film_stock="Kodak Vision3 500T",
+        readout_mode=readout_mode,
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        color_strength=1.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    for idx, lvl in enumerate((0.20, 0.50, 0.85)):
+        rgb = out[0, 4, idx, :]
+        spread = (rgb.max() - rgb.min()).item()
+        assert spread < 0.045, f"{readout_mode} at sRGB={lvl}: neutral gray color cast spread={spread:.4f} ({rgb.tolist()})"
+
+
+def test_selwyn_small_radius_monotonic_and_highlight_rolloff():
+    """Verify Selwyn granularity scales smoothly below 0.20 px and dense highlights have finer grain than midtones."""
+    patch = torch.full((1, 1, 96, 96), 0.50, dtype=torch.float32)
+    stds = []
+    for rad in (0.03, 0.10, 0.25):
+        out = render_stochastic_grain(
+            patch,
+            grain_radius=rad,
+            grain_dev=0.22,
+            sigma_filter=0.55,
+            quality="balanced",
+            grain_mode="luminance",
+            film_format="Custom (Pixels)",
+            seed=42,
+            backend="pytorch",
+            cloud_kappa=1.65,
+        )
+        stds.append(out.std().item())
+        assert abs(out.mean().item() - 0.50) < 0.015
+    assert stds[0] < stds[1] < stds[2], f"Expected monotonic Selwyn std, got {stds}"
+
+    # Full pipeline highlight rolloff: grain std at 0.92 sRGB highlights < std at 0.50 sRGB midtones
+    mid = torch.full((1, 96, 96, 3), 0.50, dtype=torch.float32)
+    hi = torch.full((1, 96, 96, 3), 0.92, dtype=torch.float32)
+    kw = dict(
+        film_stock="Kodak Vision3 500T",
+        readout_mode="Scanner (Direct)",
+        enable_grain=True,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        quality="balanced",
+        dither="Off",
+        seed=77,
+        backend="pytorch",
+    )
+    std_mid = run_film_pipeline_streaming(mid, **kw).std().item()
+    std_hi = run_film_pipeline_streaming(hi, **kw).std().item()
+    assert std_hi < std_mid, f"Expected highlight slow-sublayer rolloff std_hi ({std_hi:.4f}) < std_mid ({std_mid:.4f})"

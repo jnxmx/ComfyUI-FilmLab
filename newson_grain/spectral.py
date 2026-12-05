@@ -87,10 +87,10 @@ def _cmy_dye_absorption(dye_set: str, wl: torch.Tensor) -> torch.Tensor:
         eps_m = _skew_gauss(wl, 546.0, 28.0, 26.0) + 0.09 * _gauss(wl, 440.0, 26.0) + 0.02 * _gauss(wl, 650.0, 24.0)
         eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.06 * _gauss(wl, 522.0, 24.0)
     elif dye_set == "print_3513":
-        # Fuji Eterna-CP 3513 print dyes: cooler emerald-cyan shadows, softer magenta
-        eps_c = _skew_gauss(wl, 642.0, 38.0, 32.0) + 0.10 * _gauss(wl, 522.0, 28.0) + 0.03 * _gauss(wl, 445.0, 22.0)
-        eps_m = _skew_gauss(wl, 552.0, 26.0, 28.0) + 0.07 * _gauss(wl, 442.0, 24.0) + 0.03 * _gauss(wl, 655.0, 24.0)
-        eps_y = _skew_gauss(wl, 446.0, 28.0, 28.0) + 0.05 * _gauss(wl, 520.0, 22.0)
+        # Fuji Eterna-CP 3513DI print dyes: cooler emerald-cyan shadows, softer magenta
+        eps_c = _skew_gauss(wl, 646.0, 35.0, 34.0) + 0.09 * _gauss(wl, 526.0, 28.0) + 0.03 * _gauss(wl, 445.0, 22.0)
+        eps_m = _skew_gauss(wl, 548.0, 28.0, 27.0) + 0.08 * _gauss(wl, 442.0, 25.0) + 0.03 * _gauss(wl, 655.0, 24.0)
+        eps_y = _skew_gauss(wl, 445.0, 28.0, 28.0) + 0.05 * _gauss(wl, 520.0, 22.0)
     elif dye_set == "reversal_e100":
         # Ektachrome E100 reversal dyes: vivid, high-purity slide primaries
         eps_c = _skew_gauss(wl, 648.0, 30.0, 30.0) + 0.04 * _gauss(wl, 535.0, 24.0)
@@ -113,6 +113,30 @@ def _narrowband_scanner_weights(wl: torch.Tensor) -> torch.Tensor:
     w_b = _gauss(wl, 455.0, 14.0)
     w = torch.stack([w_r, w_g, w_b], dim=0)
     return w / w.sum(dim=1, keepdim=True).clamp(min=1e-6)
+
+
+def _normalize_dyes_end(
+    dyes_3x71: torch.Tensor, weights_3x71: torch.Tensor, d_match: float = 1.4
+) -> torch.Tensor:
+    """Enforce Equivalent Neutral Density (END) via exact Beer-Lambert Newton-Jacobian solve."""
+    m_eff = weights_3x71 @ dyes_3x71.t()  # [3, 3]
+    c_end = torch.linalg.solve(
+        m_eff, torch.ones(3, dtype=dyes_3x71.dtype, device=dyes_3x71.device)
+    ).clamp(min=0.2, max=3.0)
+    ln10 = 2.302585093
+    for _ in range(8):
+        trans = torch.pow(10.0, -(d_match * (c_end @ dyes_3x71)).clamp(0.0, 6.0))
+        resp = (weights_3x71 @ trans).clamp(min=1e-7)
+        jac = -ln10 * d_match * ((weights_3x71 * trans.unsqueeze(0)) @ dyes_3x71.t())
+        dc = torch.linalg.solve(jac, resp.mean().expand(3) - resp)
+        c_end = (c_end + dc).clamp(min=0.2, max=3.0)
+    return dyes_3x71 * c_end.view(3, 1)
+
+
+def _apply_shadow_zero_anchor(out: torch.Tensor, out_at_zero: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    """Smoothly anchor u=0 -> 0.0 without altering midtones/highlights (u >= 0.5 untouched)."""
+    shadow_w = (1.0 - 2.0 * u).clamp(min=0.0) ** 2
+    return (out - out_at_zero * shadow_w).clamp(min=0.0)
 
 
 def _print_hd_curve(log_e: torch.Tensor, contrast: float = 2.6, dmax: float = 2.65) -> torch.Tensor:
@@ -206,83 +230,112 @@ def evaluate_spectral_readout_exact(
     if is_bw:
         # Single-layer neutral metallic silver density
         luma_u = u.mean(dim=-1, keepdim=True)
-        # Re-map normalized H&D density back to scene-linear anchored at 0.18 mid-gray
         if readout_mode == "Scanner (Direct)":
-            rel_d = (luma_u - 0.5) * 2.0
-            out_l = 0.18 * torch.pow(10.0, (rel_d / 0.68).clamp(-3.5, 1.5))
+            rel_d = (luma_u - 0.5) * 2.02
+            out_l = 0.18 * torch.pow(10.0, (rel_d / 0.55).clamp(-4.0, 1.5))
+            rel_d0 = -0.5 * 2.02
+            out_l0 = 0.18 * (10.0 ** (rel_d0 / 0.55))
         else:
-            # High-contrast B&W cinema print paper S-curve
-            rel_d = (luma_u - 0.5) * 2.5
-            out_l = 0.18 * torch.pow(10.0, (rel_d / 0.52).clamp(-3.5, 1.2))
+            # Smooth silver-gelatin cinema print S-curve (soft highlight shoulder without clipping at 0.7)
+            log_e_p = (0.5 - luma_u) * 2.2
+            d_p = _print_hd_curve(log_e_p, contrast=3.2, dmax=2.95)
+            d_p0 = _print_hd_curve(torch.zeros_like(log_e_p), contrast=3.2, dmax=2.95)
+            out_l = 0.18 * torch.pow(10.0, (-0.55 * (d_p - d_p0)).clamp(-4.0, 1.5))
+            d_p_zero = _print_hd_curve(torch.full((1, 1), 1.1, device=u.device), contrast=3.2, dmax=2.95)
+            d_p_mid = _print_hd_curve(torch.zeros((1, 1), device=u.device), contrast=3.2, dmax=2.95)
+            out_l0 = 0.18 * torch.pow(10.0, (-0.55 * (d_p_zero - d_p_mid)).clamp(-4.0, 1.5))
+        out_l = _apply_shadow_zero_anchor(out_l, out_l0, luma_u)
         return out_l.clamp(0.0, 2.0).expand(-1, 3)
 
     # Convert normalized density u in [0, 1] -> physical CMY dye density [N, 3]
     d_neg = d_min_t + u * d_span  # [N, 3]
     neg_dye_set = "reversal_e100" if is_reversal else "negative"
-    eps_neg = _cmy_dye_absorption(neg_dye_set, wl)  # [3, 71]
-
-    # Beer-Lambert spectral transmittance of negative/reversal film: [N, 71]
-    opt_depth_neg = d_neg @ eps_neg  # [N, 71]
-    trans_neg = torch.pow(10.0, -opt_depth_neg.clamp(0.0, 6.0))
+    eps_neg_raw = _cmy_dye_absorption(neg_dye_set, wl)  # [3, 71]
 
     # Reference neutral mid-gray density (u = 0.5) for printer/scanner white balance
     d_ref = d_min_t + 0.5 * d_span  # [1, 3]
-    trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))  # [1, 71]
 
     if readout_mode == "Scanner (Direct)" or is_reversal:
         w_scan = _narrowband_scanner_weights(wl)  # [3, 71]
+        eps_neg = _normalize_dyes_end(eps_neg_raw, w_scan)
+        trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))
         if is_reversal:
             # Reversal positive slide: high scene exposure -> low dye density -> high transmittance
             d_rev = d_min_t + (1.0 - u) * d_span
             trans_rev = torch.pow(10.0, -(d_rev @ eps_neg).clamp(0.0, 6.0))
             rev_raw = (trans_rev @ w_scan.t()).clamp(min=1e-6)
             rev_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
-            # Calibrate reversal slide slope & anchor mid-gray u=0.5 to 0.18 linear
             rel_d = torch.log10(rev_raw / rev_ref)
             if abs(warmth) > 1e-5:
                 rel_d = rel_d + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-            out = 0.18 * torch.pow(10.0, (rel_d * 0.92).clamp(-3.5, 1.8))
+            out = 0.18 * torch.pow(10.0, (rel_d * 1.12).clamp(-4.0, 1.8))
+
+            # Zero-anchor at u=0
+            d_rev0 = d_min_t + d_span
+            trans_rev0 = torch.pow(10.0, -(d_rev0 @ eps_neg).clamp(0.0, 6.0))
+            rel_d0 = torch.log10(((trans_rev0 @ w_scan.t()).clamp(min=1e-6)) / rev_ref)
+            if abs(warmth) > 1e-5:
+                rel_d0 = rel_d0 + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
+            out0 = 0.18 * torch.pow(10.0, (rel_d0 * 1.12).clamp(-4.0, 1.8))
+            out = _apply_shadow_zero_anchor(out, out0, u)
         else:
             # Negative scan inversion with status-M gamma matching the H&D curve
-            scan_raw = (trans_neg @ w_scan.t()).clamp(min=1e-6)  # [N, 3]
-            scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)  # [1, 3]
-            rel_d = -torch.log10(scan_raw / scan_ref)  # 0 at u=0.5, >0 highlights, <0 shadows
+            trans_neg = torch.pow(10.0, -(d_neg @ eps_neg).clamp(0.0, 6.0))
+            scan_raw = (trans_neg @ w_scan.t()).clamp(min=1e-6)
+            scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
+            rel_d = -torch.log10(scan_raw / scan_ref)
             if abs(warmth) > 1e-5:
                 rel_d = rel_d + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-            # Calibrated to ~0.54 effective slope matching the dual-sublayer H&D curve so shadows & highlights retain full tonal range
-            out = 0.18 * torch.pow(10.0, (rel_d / 0.54).clamp(-3.5, 2.0))
-        return out.clamp(0.0, 4.0)
+            out = 0.18 * torch.pow(10.0, (rel_d / 0.54).clamp(-4.0, 2.0))
+
+            trans_neg0 = torch.pow(10.0, -(d_min_t @ eps_neg).clamp(0.0, 6.0))
+            rel_d0 = -torch.log10(((trans_neg0 @ w_scan.t()).clamp(min=1e-6)) / scan_ref)
+            if abs(warmth) > 1e-5:
+                rel_d0 = rel_d0 + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
+            out0 = 0.18 * torch.pow(10.0, (rel_d0 / 0.54).clamp(-4.0, 2.0))
+            out = _apply_shadow_zero_anchor(out, out0, u)
+        return out.clamp(min=0.0)
 
     # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513)
     print_dye_set = "print_3513" if "3513" in readout_mode else "print_2383"
-    # Narrowband printer sensitivities avoid triple-desaturation while preserving Beer-Lambert hue twist
     w_print = _narrowband_scanner_weights(wl)
-    e_print = (trans_neg @ w_print.t()).clamp(min=1e-7)  # [N, 3]
-    e_print_ref = (trans_ref @ w_print.t()).clamp(min=1e-7)  # [1, 3]
+    w_obs = _observer_weights(wl)  # [3, 71]
+    eps_neg = _normalize_dyes_end(eps_neg_raw, w_print, d_match=1.2)
+    eps_print = _normalize_dyes_end(_cmy_dye_absorption(print_dye_set, wl), w_obs, d_match=2.2)
 
-    # Printer light balancing (neutral mid-gray anchored + warmth printer light)
+    trans_neg = torch.pow(10.0, -(d_neg @ eps_neg).clamp(0.0, 6.0))
+    trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))
+
+    e_print = (trans_neg @ w_print.t()).clamp(min=1e-7)
+    e_print_ref = (trans_ref @ w_print.t()).clamp(min=1e-7)
+
     log_e_print = torch.log10(e_print / e_print_ref)
     if abs(warmth) > 1e-5:
         p_trim = u.new_tensor([-0.045 * warmth, 0.0, 0.045 * warmth]).view(1, 3)
         log_e_print = log_e_print + p_trim
 
-    # Cinema print stock H&D curve: rich theater contrast (deep blacks, creamy shoulder)
-    contrast = 3.45 if print_dye_set == "print_3513" else 3.85
-    d_print = _print_hd_curve(log_e_print, contrast=contrast, dmax=2.75)  # [N, 3]
+    # Cinema print stock H&D curve: deep theater blacks (<0.01 sRGB) & creamy shoulder
+    contrast = 3.55 if print_dye_set == "print_3513" else 3.90
+    d_print = _print_hd_curve(log_e_print, contrast=contrast, dmax=3.20)
+    trans_print = torch.pow(10.0, -(d_print @ eps_print).clamp(0.0, 6.0))
 
-    # Beer-Lambert transmittance of print CMY dyes under theater Xenon/D65 projector
-    eps_print = _cmy_dye_absorption(print_dye_set, wl)  # [3, 71]
-    trans_print = torch.pow(10.0, -(d_print @ eps_print).clamp(0.0, 6.0))  # [N, 71]
-
-    # Anchor neutral mid-gray projection transmittance to exact 0.18 linear
-    d_print_ref = _print_hd_curve(torch.zeros_like(d_ref), contrast=contrast, dmax=2.75)
+    d_print_ref = _print_hd_curve(torch.zeros_like(d_ref), contrast=contrast, dmax=3.20)
     trans_print_ref = torch.pow(10.0, -(d_print_ref @ eps_print).clamp(0.0, 6.0))
 
-    w_obs = _observer_weights(wl)  # [3, 71]
     proj_raw = (trans_print @ w_obs.t()).clamp(min=1e-7)
     proj_ref = (trans_print_ref @ w_obs.t()).clamp(min=1e-7)
     out = (proj_raw / proj_ref) * 0.18
-    return out.clamp(0.0, 2.5)
+
+    # Zero-anchor at u=0 for crisp theatrical blacks before stock black_lift
+    trans_neg0 = torch.pow(10.0, -(d_min_t @ eps_neg).clamp(0.0, 6.0))
+    log_e_p0 = torch.log10(((trans_neg0 @ w_print.t()).clamp(min=1e-7)) / e_print_ref)
+    if abs(warmth) > 1e-5:
+        log_e_p0 = log_e_p0 + u.new_tensor([-0.045 * warmth, 0.0, 0.045 * warmth]).view(1, 3)
+    d_p0 = _print_hd_curve(log_e_p0, contrast=contrast, dmax=3.20)
+    trans_p0 = torch.pow(10.0, -(d_p0 @ eps_print).clamp(0.0, 6.0))
+    out0 = ((trans_p0 @ w_obs.t()).clamp(min=1e-7) / proj_ref) * 0.18
+    out = _apply_shadow_zero_anchor(out, out0, u)
+    return out.clamp(min=0.0)
 
 
 @lru_cache(maxsize=64)

@@ -141,7 +141,7 @@ def render_preview_tensor(
         p = params or {}
         input_space = str(p.get("input_space", "sRGB"))
         film_format = str(p.get("film_format", "35mm 4-Perf"))
-        grain_radius = float(p.get("grain_radius", 0.11))
+        grain_radius = float(p.get("grain_radius", 0.16))
         if film_format == "Custom (Pixels)":
             grain_radius = max(0.005, grain_radius * rad_scale)
 
@@ -162,26 +162,26 @@ def render_preview_tensor(
                 grain_mode=str(p.get("grain_mode", "dye_clouds")),
                 grain_radius=grain_radius,
                 grain_dev=float(p.get("grain_dev", 0.22)),
-                sigma_filter=float(p.get("sigma_filter", 0.45)),
-                grain_strength=float(p.get("grain_strength", 0.85)),
+                sigma_filter=float(p.get("sigma_filter", 0.55)),
+                grain_strength=float(p.get("grain_strength", 0.65)),
                 cloud_softness=float(p.get("cloud_softness", 1.0)),
-                color_correlation=float(p.get("color_correlation", 0.35)),
-                highlight_expansion=float(p.get("highlight_expansion", 0.80)),
-                halation_strength=float(p.get("halation_strength", 0.35)),
+                color_correlation=float(p.get("color_correlation", 0.45)),
+                highlight_expansion=float(p.get("highlight_expansion", 0.65)),
+                halation_strength=float(p.get("halation_strength", 0.28)),
                 halation_radius=max(2.0, float(p.get("halation_radius", 28.0))),
-                halation_threshold=float(p.get("halation_threshold", 0.55)),
-                bloom_strength=float(p.get("bloom_strength", 0.10)),
-                turbidity_strength=float(p.get("turbidity_strength", 1.0)),
-                veiling_glare=float(p.get("veiling_glare", 1.0)),
+                halation_threshold=float(p.get("halation_threshold", 0.62)),
+                bloom_strength=float(p.get("bloom_strength", 0.06)),
+                turbidity_strength=float(p.get("turbidity_strength", 0.75)),
+                veiling_glare=float(p.get("veiling_glare", 0.60)),
                 pre_mtf_blur=float(p.get("pre_mtf_blur", 0.0)),
                 gate_weave=0.0,
-                dir_strength=float(p.get("dir_strength", 1.0)),
-                color_strength=float(p.get("color_strength", 1.0)),
+                dir_strength=float(p.get("dir_strength", 0.85)),
+                color_strength=float(p.get("color_strength", 0.85)),
                 warmth=float(p.get("warmth", 0.0)),
                 subtractive_sat_offset=float(p.get("subtractive_sat_offset", 0.0)),
                 shadow_toe_offset=float(p.get("shadow_toe_offset", 0.0)),
                 black_lift_offset=float(p.get("black_lift_offset", 0.0)),
-                scanner_acutance=float(p.get("scanner_acutance", 0.15)),
+                scanner_acutance=float(p.get("scanner_acutance", 0.12)),
                 dither="Off",
                 seed=seed,
                 temporal_seed="fixed",

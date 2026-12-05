@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from .optics import _separable_gaussian_blur
@@ -16,10 +18,11 @@ def exposure_to_normalized_density(
     """Map linear emulsion exposure [B, 3, H, W] to normalized optical density u in [0, 1].
 
     Uses a dual-sublayer (Fast + Slow emulsion) H&D characteristic curve anchored
-    analytically so 18% neutral mid-gray (E = 0.18) maps identically to u = 0.50.
+    analytically so 18% neutral mid-gray (E = 0.18) maps identically to u = 0.50
+    and E = 0.0 maps cleanly to u = 0.0 without washing out shadows.
     """
-    x = exposure_bchw.clamp(min=1e-5)
-    log_h = torch.log10(x / 0.18)  # 0.0 at 18% gray, ~+0.74 at 1.0 diffuse white
+    x = exposure_bchw.clamp(min=0.0)
+    log_h = torch.log10((x + 1e-5) / 0.18)  # 0.0 at 18% gray, ~+0.74 at 1.0 diffuse white
 
     gamma_t = x.new_tensor(stock.hd_gamma).view(1, 3, 1, 1)
     # Fast sublayer governs toe/shadows, slow sublayer governs extended highlight shoulder
@@ -29,10 +32,20 @@ def exposure_to_normalized_density(
     sublayer_split = 0.75  # Latitude separation between fast & slow emulsion sublayers
 
     # Exact identity at log_h = 0: 0.5*sigmoid(+s) + 0.5*sigmoid(-s) == 0.5
-    u_fast = torch.sigmoid(k_fast * log_h + sublayer_split)
-    u_slow = torch.sigmoid(k_slow * log_h - sublayer_split)
-    u = 0.5 * (u_fast + u_slow)
-    return u.clamp(1e-5, 1.0 - 1e-5)
+    u_raw = 0.5 * (
+        torch.sigmoid(k_fast * log_h + sublayer_split)
+        + torch.sigmoid(k_slow * log_h - sublayer_split)
+    )
+
+    # Subtract zero-exposure base smoothly in shadows only (leaves u(0.18) == 0.50 untouched)
+    log_h0 = math.log10(1e-5 / 0.18)
+    u0 = 0.5 * (
+        torch.sigmoid(k_fast * log_h0 + sublayer_split)
+        + torch.sigmoid(k_slow * log_h0 - sublayer_split)
+    )
+    shadow_w = ((1.0 - 2.0 * u_raw) / (1.0 - 2.0 * u0).clamp(min=0.1)).clamp(min=0.0)
+    u = u_raw - u0 * shadow_w
+    return u.clamp(0.0, 1.0 - 1e-5)
 
 
 def apply_dir_couplers_and_adjacency(
