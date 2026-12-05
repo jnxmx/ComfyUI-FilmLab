@@ -1,0 +1,106 @@
+"""Tests for live Fit & 1:1 100%-Crop preview engine across all 4 ComfyUI nodes."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from __init__ import NODE_CLASS_MAPPINGS, WEB_DIRECTORY
+from newson_grain.preview_api import render_preview_tensor
+
+
+def test_web_directory_exported():
+    assert WEB_DIRECTORY == "./web"
+
+
+@pytest.mark.parametrize("node_name", list(NODE_CLASS_MAPPINGS.keys()))
+def test_preview_fit_and_crop_all_nodes(node_name: str):
+    gen = torch.Generator().manual_seed(555)
+    img = torch.rand((1, 360, 640, 3), generator=gen, dtype=torch.float32)
+
+    params = {
+        "film_stock": "Kodak Vision3 500T",
+        "film_format": "35mm 4-Perf",
+        "quality": "draft",
+        "grain_mode": "dye_clouds",
+        "grain_radius": 0.14,
+        "grain_dev": 0.20,
+        "grain_strength": 0.85,
+        "halation_strength": 0.25,
+        "color_strength": 0.65,
+        "seed": 42,
+        "backend": "pytorch",
+    }
+
+    fit_out, orig_hw, fit_box = render_preview_tensor(
+        img,
+        node_class=node_name,
+        params=params,
+        mode="fit",
+        max_fit_size=320,
+        backend="pytorch",
+    )
+    assert orig_hw == (360, 640)
+    assert fit_box == (0, 0, 640, 360)
+    assert fit_out.shape == (1, 180, 320, 3)
+    assert torch.isfinite(fit_out).all()
+
+    crop_out, orig_hw_c, (x0, y0, x1, y1) = render_preview_tensor(
+        img,
+        node_class=node_name,
+        params=params,
+        mode="crop",
+        cx=0.25,
+        cy=0.75,
+        crop_size=128,
+        backend="pytorch",
+    )
+    assert orig_hw_c == (360, 640)
+    assert (x1 - x0, y1 - y0) == (128, 128)
+    assert crop_out.shape == (1, 128, 128, 3)
+    assert torch.isfinite(crop_out).all()
+
+
+def test_preview_bypass_matches_exact_crop():
+    gen = torch.Generator().manual_seed(77)
+    img = torch.rand((1, 256, 320, 3), generator=gen, dtype=torch.float32)
+
+    raw_crop, _, (x0, y0, x1, y1) = render_preview_tensor(
+        img,
+        node_class="NewsonFilmEmulation",
+        params={},
+        mode="crop",
+        cx=0.5,
+        cy=0.5,
+        crop_size=96,
+        bypass=True,
+    )
+    expected = img[:, y0:y1, x0:x1, :]
+    assert (raw_crop - expected).abs().max().item() < 1e-6
+
+
+def test_crop_uses_original_frame_width_for_grain_scaling():
+    """Verify 100% crop on a wide frame keeps full-res format grain scaling, not crop width."""
+    img = torch.full((1, 200, 1920, 3), 0.5, dtype=torch.float32)
+    params = {
+        "film_format": "35mm 4-Perf",
+        "quality": "fast",
+        "grain_mode": "luminance",
+        "grain_radius": 0.25,
+        "grain_dev": 0.0,
+        "sigma_filter": 0.0,
+        "grain_strength": 1.0,
+        "seed": 11,
+        "backend": "pytorch",
+    }
+    crop_out, _, _ = render_preview_tensor(
+        img,
+        node_class="NewsonGrain",
+        params=params,
+        mode="crop",
+        cx=0.5,
+        cy=0.5,
+        crop_size=128,
+    )
+    # With rad=0.25 at 1920px and box filter (sigma=0), spatial variance should reflect real grain
+    assert crop_out.std().item() > 0.15

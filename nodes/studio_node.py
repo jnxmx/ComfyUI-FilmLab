@@ -13,7 +13,7 @@ if __package__ and "." in __package__:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from ._common import make_progress_callback
+    from ._common import make_progress_callback, save_temp_preview_and_return
 else:
     from newson_grain.color_srgb import DITHER_MODES, INPUT_COLOR_SPACES
     from newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
@@ -23,7 +23,7 @@ else:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from nodes._common import make_progress_callback
+    from nodes._common import make_progress_callback, save_temp_preview_and_return
 
 
 class NewsonFilmEmulation:
@@ -236,4 +236,4 @@ class NewsonFilmEmulation:
             backend=backend,
             progress_callback=progress_cb,
         )
-        return (out,)
+        return save_temp_preview_and_return(out)

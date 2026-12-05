@@ -23,7 +23,7 @@ if __package__ and "." in __package__:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from ._common import make_progress_callback, resolve_compute_device
+    from ._common import make_progress_callback, resolve_compute_device, save_temp_preview_and_return
 else:
     from newson_grain.color_srgb import (
         DITHER_MODES,
@@ -43,7 +43,7 @@ else:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from nodes._common import make_progress_callback, resolve_compute_device
+    from nodes._common import make_progress_callback, resolve_compute_device, save_temp_preview_and_return
 
 
 class NewsonGrain:
@@ -108,7 +108,7 @@ class NewsonGrain:
         chunk_size: int = 8,
     ):
         if grain_strength <= 1e-6:
-            return (images,)
+            return save_temp_preview_and_return(images)
 
         b, _, _, c = images.shape
         orig_device = images.device
@@ -157,7 +157,7 @@ class NewsonGrain:
                 if pbar is not None:
                     pbar(end, b)
 
-        return (torch.cat(out_chunks, dim=0),)
+        return save_temp_preview_and_return(torch.cat(out_chunks, dim=0))
 
 
 class NewsonHalationWeave:
@@ -242,7 +242,7 @@ class NewsonHalationWeave:
                 if pbar is not None:
                     pbar(end, b)
 
-        return (torch.cat(out_chunks, dim=0),)
+        return save_temp_preview_and_return(torch.cat(out_chunks, dim=0))
 
 
 class NewsonFilmColorSRGB:
@@ -325,4 +325,4 @@ class NewsonFilmColorSRGB:
                 if pbar is not None:
                     pbar(end, b)
 
-        return (torch.cat(out_chunks, dim=0),)
+        return save_temp_preview_and_return(torch.cat(out_chunks, dim=0))

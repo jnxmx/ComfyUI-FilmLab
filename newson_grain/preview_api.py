@@ -1,0 +1,384 @@
+"""Fast backend preview renderer (Fit & true 1:1 100% Crop) + ComfyUI PromptServer route."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import logging
+import os
+import threading
+from collections import OrderedDict
+from typing import Any, Dict, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from .color_srgb import (
+    apply_film_stock_color,
+    compress_highlights,
+    expand_highlights,
+    from_linear,
+    to_linear,
+)
+from .dispatch import render_stochastic_grain, run_film_pipeline_streaming
+from .optics import apply_halation_and_bloom, apply_pre_mtf
+from .presets import FILM_STOCK_PRESETS
+
+logger = logging.getLogger("ComfyUI-NewsonGrain")
+
+_ROUTES_REGISTERED = False
+_CACHE_LOCK = threading.Lock()
+_SOURCE_CACHE: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+_MAX_CACHE_ITEMS = 8
+
+
+def _cache_put(key: str, tensor_bhwc: torch.Tensor) -> None:
+    with _CACHE_LOCK:
+        _SOURCE_CACHE[key] = tensor_bhwc
+        _SOURCE_CACHE.move_to_end(key)
+        while len(_SOURCE_CACHE) > _MAX_CACHE_ITEMS:
+            _SOURCE_CACHE.popitem(last=False)
+
+
+def _cache_get(key: str) -> Optional[torch.Tensor]:
+    with _CACHE_LOCK:
+        val = _SOURCE_CACHE.get(key)
+        if val is not None:
+            _SOURCE_CACHE.move_to_end(key)
+        return val
+
+
+def _cap_preview_quality(quality: str) -> str:
+    q = str(quality or "balanced")
+    if q in ("high", "ultra"):
+        return "balanced"
+    return q
+
+
+def _compute_crop_rect(
+    orig_h: int,
+    orig_w: int,
+    cx: float,
+    cy: float,
+    crop_size: int,
+) -> Tuple[int, int, int, int]:
+    cw = min(max(64, int(crop_size)), orig_w)
+    ch = min(max(64, int(crop_size)), orig_h)
+    center_x = min(max(float(cx), 0.0), 1.0) * orig_w
+    center_y = min(max(float(cy), 0.0), 1.0) * orig_h
+    x0 = int(round(center_x - cw * 0.5))
+    y0 = int(round(center_y - ch * 0.5))
+    x0 = max(0, min(orig_w - cw, x0))
+    y0 = max(0, min(orig_h - ch, y0))
+    return x0, y0, x0 + cw, y0 + ch
+
+
+def render_preview_tensor(
+    image_bhwc: torch.Tensor,
+    node_class: str,
+    params: Dict[str, Any],
+    *,
+    mode: str = "fit",
+    cx: float = 0.5,
+    cy: float = 0.5,
+    crop_size: int = 384,
+    max_fit_size: int = 512,
+    bypass: bool = False,
+    backend: str = "auto",
+) -> Tuple[torch.Tensor, Tuple[int, int], Tuple[int, int, int, int]]:
+    """Render a Fit or exact 1:1 100%-Crop preview tensor for any NewsonGrain node.
+
+    Returns (preview_bhwc [1, h, w, 3], (orig_h, orig_w), (x0, y0, x1, y1)).
+    """
+    if image_bhwc.dim() != 4 or image_bhwc.shape[0] < 1:
+        raise ValueError(f"Expected [B, H, W, C] tensor, got {tuple(image_bhwc.shape)}")
+
+    frame = image_bhwc[:1, ..., :3].float().clamp(0.0, 1.0)
+    _, orig_h, orig_w, _ = frame.shape
+
+    if mode == "crop":
+        x0, y0, x1, y1 = _compute_crop_rect(orig_h, orig_w, cx, cy, crop_size)
+        pad = 0 if bypass else 32
+        px0 = max(0, x0 - pad)
+        py0 = max(0, y0 - pad)
+        px1 = min(orig_w, x1 + pad)
+        py1 = min(orig_h, y1 + pad)
+        patch = frame[:, py0:py1, px0:px1, :].contiguous()
+        ref_w = orig_w
+        rad_scale = 1.0
+        opt_scale = 1.0
+    else:
+        x0, y0, x1, y1 = 0, 0, orig_w, orig_h
+        max_dim = max(orig_h, orig_w)
+        if max_dim > max_fit_size:
+            scale = float(max_fit_size) / float(max_dim)
+            fh = max(16, int(round(orig_h * scale)))
+            fw = max(16, int(round(orig_w * scale)))
+            patch = (
+                F.interpolate(
+                    frame.permute(0, 3, 1, 2),
+                    size=(fh, fw),
+                    mode="area",
+                )
+                .permute(0, 2, 3, 1)
+                .contiguous()
+            )
+            rad_scale = float(fw) / float(orig_w)
+            opt_scale = rad_scale
+            ref_w = fw
+        else:
+            patch = frame
+            rad_scale = 1.0
+            opt_scale = 1.0
+            ref_w = orig_w
+        px0, py0 = 0, 0
+
+    if bypass:
+        out_patch = patch
+    else:
+        p = params or {}
+        input_space = str(p.get("input_space", "sRGB"))
+        film_format = str(p.get("film_format", "35mm 4-Perf"))
+        grain_radius = float(p.get("grain_radius", 0.11))
+        if film_format == "Custom (Pixels)":
+            grain_radius = max(0.005, grain_radius * rad_scale)
+
+        quality = _cap_preview_quality(str(p.get("quality", "balanced")))
+        seed = int(p.get("seed", 12345))
+        be = str(p.get("backend", backend))
+
+        if node_class == "NewsonFilmEmulation":
+            out_patch = run_film_pipeline_streaming(
+                patch,
+                film_stock=str(p.get("film_stock", "Kodak Vision3 500T")),
+                film_format=film_format,
+                quality=quality,
+                grain_mode=str(p.get("grain_mode", "dye_clouds")),
+                grain_radius=grain_radius,
+                grain_dev=float(p.get("grain_dev", 0.22)),
+                sigma_filter=float(p.get("sigma_filter", 0.45)),
+                grain_strength=float(p.get("grain_strength", 0.85)),
+                color_correlation=float(p.get("color_correlation", 0.35)),
+                highlight_expansion=float(p.get("highlight_expansion", 0.80)),
+                halation_strength=float(p.get("halation_strength", 0.25)),
+                halation_radius=max(2.0, float(p.get("halation_radius", 24.0)) * opt_scale),
+                halation_threshold=float(p.get("halation_threshold", 0.85)),
+                bloom_strength=float(p.get("bloom_strength", 0.08)),
+                pre_mtf_blur=float(p.get("pre_mtf_blur", 0.25)) * opt_scale,
+                gate_weave=0.0,
+                color_strength=float(p.get("color_strength", 0.65)),
+                scanner_acutance=float(p.get("scanner_acutance", 0.15)),
+                dither="Off",
+                seed=seed,
+                temporal_seed="fixed",
+                input_space=input_space,
+                chunk_size=1,
+                backend=be,
+                reference_frame_width=ref_w,
+            )
+        elif node_class == "NewsonGrain":
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            with torch.inference_mode():
+                x = to_linear(patch.to(device=device).permute(0, 3, 1, 2).contiguous(), input_space)
+                x = render_stochastic_grain(
+                    x,
+                    grain_radius=grain_radius,
+                    grain_dev=float(p.get("grain_dev", 0.22)),
+                    sigma_filter=float(p.get("sigma_filter", 0.45)),
+                    quality=quality,
+                    grain_mode=str(p.get("grain_mode", "dye_clouds")),
+                    grain_strength=float(p.get("grain_strength", 1.0)),
+                    color_correlation=float(p.get("color_correlation", 0.35)),
+                    film_format=film_format,
+                    seed=seed,
+                    constant_frame=True,
+                    constant_planes=bool(p.get("constant_planes", False)),
+                    backend=be,
+                    reference_frame_width=ref_w,
+                )
+                out_patch = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous().cpu()
+        elif node_class == "NewsonHalationWeave":
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            with torch.inference_mode():
+                x = to_linear(patch.to(device=device).permute(0, 3, 1, 2).contiguous(), input_space)
+                hi_exp = float(p.get("highlight_expansion", 0.80))
+                x = expand_highlights(x, hi_exp)
+                x = apply_pre_mtf(x, float(p.get("pre_mtf_blur", 0.25)) * opt_scale)
+                x = apply_halation_and_bloom(
+                    x,
+                    halation_strength=float(p.get("halation_strength", 0.30)),
+                    halation_radius=max(2.0, float(p.get("halation_radius", 24.0)) * opt_scale),
+                    halation_threshold=float(p.get("halation_threshold", 0.85)),
+                    halation_tint=(
+                        float(p.get("halation_red", 1.0)),
+                        float(p.get("halation_green", 0.25)),
+                        float(p.get("halation_blue", 0.04)),
+                    ),
+                    bloom_strength=float(p.get("bloom_strength", 0.08)),
+                )
+                x = compress_highlights(x, hi_exp)
+                out_patch = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous().cpu()
+        elif node_class == "NewsonFilmColorSRGB":
+            stock_name = str(p.get("film_stock", "Kodak Vision3 500T"))
+            stock = FILM_STOCK_PRESETS.get(stock_name, FILM_STOCK_PRESETS["Clean (Grain Only)"])
+            sub_sat = max(-0.5, stock.subtractive_sat + float(p.get("subtractive_sat_offset", 0.0)))
+            toe = max(0.0, stock.shadow_toe + float(p.get("shadow_toe_offset", 0.0)))
+            lift = max(0.0, stock.black_lift + float(p.get("black_lift_offset", 0.0)))
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            with torch.inference_mode():
+                x = to_linear(patch.to(device=device).permute(0, 3, 1, 2).contiguous(), input_space)
+                x = apply_film_stock_color(
+                    x,
+                    stock,
+                    color_strength=float(p.get("color_strength", 0.75)),
+                    subtractive_sat_override=sub_sat,
+                    black_lift_override=lift,
+                    shadow_toe_override=toe,
+                    warmth=float(p.get("warmth", 0.0)),
+                )
+                out_patch = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous().cpu()
+        else:
+            out_patch = patch
+
+    if mode == "crop":
+        tx0 = x0 - px0
+        ty0 = y0 - py0
+        tx1 = tx0 + (x1 - x0)
+        ty1 = ty0 + (y1 - y0)
+        out_patch = out_patch[:, ty0:ty1, tx0:tx1, :].contiguous()
+
+    return out_patch.clamp(0.0, 1.0), (orig_h, orig_w), (x0, y0, x1, y1)
+
+
+def _pil_to_tensor_bhwc(pil_img: Any) -> torch.Tensor:
+    rgb = pil_img.convert("RGB")
+    raw = bytearray(rgb.tobytes())
+    t = torch.frombuffer(raw, dtype=torch.uint8).view(rgb.height, rgb.width, 3).float() / 255.0
+    return t.unsqueeze(0).contiguous()
+
+
+def _tensor_to_png_bytes(tensor_bhwc: torch.Tensor) -> bytes:
+    from PIL import Image
+
+    arr = (tensor_bhwc[0].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().contiguous()
+    h, w, _ = arr.shape
+    try:
+        raw_bytes = arr.numpy().tobytes()
+    except Exception:
+        raw_bytes = bytes(arr.view(-1).tolist())
+    img = Image.frombytes("RGB", (w, h), raw_bytes)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
+    from PIL import Image, ImageOps
+
+    data_url = source.get("data_url")
+    if isinstance(data_url, str) and data_url.startswith("data:"):
+        key = "data:" + hashlib.sha1(data_url.encode("utf-8")).hexdigest()
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
+        _, b64 = data_url.split(",", 1)
+        raw_bytes = base64.b64decode(b64)
+        pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes)))
+        tensor = _pil_to_tensor_bhwc(pil_img)
+        _cache_put(key, tensor)
+        return tensor
+
+    import folder_paths  # type: ignore
+
+    filename = str(source.get("filename", "")).strip()
+    subfolder = str(source.get("subfolder", "")).strip()
+    img_type = str(source.get("type", "input")).strip() or "input"
+    if not filename:
+        raise ValueError("Missing source filename")
+
+    base_dir = folder_paths.get_directory_by_type(img_type)
+    if base_dir is None:
+        raise ValueError(f"Unknown folder type: {img_type}")
+
+    base_real = os.path.realpath(base_dir)
+    candidate = os.path.realpath(os.path.join(base_real, subfolder, filename))
+    if not (candidate == base_real or candidate.startswith(base_real + os.sep)):
+        raise ValueError("Invalid source path outside ComfyUI directory")
+    if not os.path.isfile(candidate):
+        raise FileNotFoundError(f"Image not found: {filename}")
+
+    mtime = os.path.getmtime(candidate)
+    key = f"file:{candidate}:{mtime}"
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    pil_img = ImageOps.exif_transpose(Image.open(candidate))
+    tensor = _pil_to_tensor_bhwc(pil_img)
+    _cache_put(key, tensor)
+    return tensor
+
+
+def register_preview_routes() -> None:
+    """Register POST /newson_grain/preview on ComfyUI's PromptServer if running inside ComfyUI."""
+    global _ROUTES_REGISTERED
+    if _ROUTES_REGISTERED:
+        return
+
+    try:
+        from aiohttp import web  # type: ignore
+        import server  # type: ignore
+
+        if getattr(server, "PromptServer", None) is None or server.PromptServer.instance is None:
+            return
+
+        @server.PromptServer.instance.routes.post("/newson_grain/preview")
+        async def newson_grain_preview_handler(request):
+            try:
+                payload = await request.json()
+                source = payload.get("source") or {}
+                node_class = str(payload.get("node_class", "NewsonFilmEmulation"))
+                params = payload.get("params") or {}
+                mode = str(payload.get("mode", "fit"))
+                cx = float(payload.get("cx", 0.5))
+                cy = float(payload.get("cy", 0.5))
+                crop_size = int(payload.get("crop_size", 384))
+                max_fit_size = int(payload.get("max_fit_size", 512))
+                bypass = bool(payload.get("bypass", False))
+
+                def _work() -> Tuple[bytes, Tuple[int, int], Tuple[int, int, int, int]]:
+                    src_tensor = _load_source_image(source)
+                    prev_tensor, orig_hw, crop_box = render_preview_tensor(
+                        src_tensor,
+                        node_class=node_class,
+                        params=params,
+                        mode=mode,
+                        cx=cx,
+                        cy=cy,
+                        crop_size=crop_size,
+                        max_fit_size=max_fit_size,
+                        bypass=bypass,
+                    )
+                    return _tensor_to_png_bytes(prev_tensor), orig_hw, crop_box
+
+                png_bytes, (oh, ow), (x0, y0, x1, y1) = await asyncio.to_thread(_work)
+                return web.Response(
+                    body=png_bytes,
+                    content_type="image/png",
+                    headers={
+                        "X-Newson-Orig-Width": str(ow),
+                        "X-Newson-Orig-Height": str(oh),
+                        "X-Newson-Crop-Box": f"{x0},{y0},{x1},{y1}",
+                        "Cache-Control": "no-store",
+                    },
+                )
+            except Exception as exc:
+                logger.debug("Preview request failed: %s", exc)
+                return web.json_response({"error": str(exc)}, status=400)
+
+        _ROUTES_REGISTERED = True
+        logger.info("Registered ComfyUI live preview route /newson_grain/preview")
+    except Exception:
+        pass

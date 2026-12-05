@@ -254,6 +254,7 @@ def render_stochastic_grain(
     constant_frame: bool = False,
     constant_planes: bool = False,
     backend: str = "auto",
+    reference_frame_width: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply stochastic Newson/ChickenDream film grain in linear light [B, C, H, W]."""
     strength = min(max(float(grain_strength), 0.0), 1.0)
@@ -267,7 +268,8 @@ def render_stochastic_grain(
         if q_preset.filter_override is not None
         else float(sigma_filter)
     )
-    eff_rad = resolve_grain_radius(grain_radius, film_format, w)
+    ref_w = int(reference_frame_width) if reference_frame_width is not None else w
+    eff_rad = resolve_grain_radius(grain_radius, film_format, ref_w)
 
     # Preserve HDR specular energy above 1.0 while running Boolean coverage on [0, 1]
     u_base = linear_bchw.clamp(0.0, 1.0)
@@ -425,6 +427,7 @@ def run_film_pipeline_streaming(
     chunk_size: int = 8,
     backend: str = "auto",
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    reference_frame_width: Optional[int] = None,
 ) -> torch.Tensor:
     """Execute the full sRGB-ready cinema film emulation pipeline in VRAM-safe chunks."""
     if images_bhwc.dim() != 4:
@@ -516,6 +519,7 @@ def run_film_pipeline_streaming(
                 constant_frame=constant_frame,
                 constant_planes=constant_planes,
                 backend=backend,
+                reference_frame_width=reference_frame_width,
             )
 
             # Stage 6: Scanner PSF Acutance, Re-Tonemap, Display Transfer, TPDF Dither
