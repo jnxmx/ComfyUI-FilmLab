@@ -84,6 +84,9 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
     img = torch.full((1, 200, 1920, 3), 0.5, dtype=torch.float32)
     params = {
         "film_format": "35mm 4-Perf",
+        "enable_grain": True,
+        "enable_halation_gate": False,
+        "enable_film_color": False,
         "quality": "fast",
         "grain_mode": "luminance",
         "grain_radius": 0.25,
@@ -95,7 +98,7 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
     }
     crop_out, _, _ = render_preview_tensor(
         img,
-        node_class="NewsonGrain",
+        node_class="NewsonFilmEmulation",
         params=params,
         mode="crop",
         cx=0.5,

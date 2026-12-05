@@ -125,14 +125,14 @@ def apply_pre_mtf(x_bchw: torch.Tensor, blur_sigma: float) -> torch.Tensor:
 def _multi_scale_scatter(src: torch.Tensor, radius: float) -> torch.Tensor:
     """O(HW) 4-octave dual-exponential pyramid scatter (independent of radius up to 120+ px)."""
     _, _, h, w = src.shape
-    weights = (0.42, 0.28, 0.19, 0.11)
+    weights = (0.22, 0.28, 0.28, 0.22)
     accum = torch.zeros_like(src)
     cur = src
 
-    base_sigma = max(0.7, float(radius) / 8.0)
+    base_sigma = max(0.8, float(radius) / 5.0)
 
     for lvl, wt in enumerate(weights):
-        sigma_lvl = min(max(base_sigma / (1.0 + 0.35 * lvl), 0.7), 6.0)
+        sigma_lvl = min(max(base_sigma / (1.0 + 0.35 * lvl), 0.7), 8.0)
         blurred = _separable_gaussian_blur(cur, sigma_lvl)
         if lvl > 0:
             blurred = F.interpolate(
@@ -155,7 +155,7 @@ def apply_halation_and_bloom(
     linear_bchw: torch.Tensor,
     halation_strength: float = 0.25,
     halation_radius: float = 24.0,
-    halation_threshold: float = 0.85,
+    halation_threshold: float = 0.55,
     halation_tint: Tuple[float, float, float] = (1.0, 0.25, 0.04),
     bloom_strength: float = 0.0,
     bloom_radius: float = 28.0,
@@ -166,23 +166,26 @@ def apply_halation_and_bloom(
     if hal_s <= 1e-5 and blm_s <= 1e-5:
         return linear_bchw
 
+    t = float(halation_threshold)
+    t_lin = (max(t, 0.0) ** 2.2) if t <= 1.0 else t
+
     out = linear_bchw
 
     if hal_s > 1e-5:
-        # Smooth softplus excess above threshold; weighted toward R/G specular light
+        # Smooth softplus excess above perceptual-to-linear threshold; weighted toward R/G specular light
         luma = (
             0.35 * linear_bchw[:, 0:1]
             + 0.55 * linear_bchw[:, 1:2]
             + 0.10 * linear_bchw[:, 2:3]
         )
-        excess = F.softplus((luma - float(halation_threshold)) * 12.0) / 12.0
+        excess = F.softplus((luma - t_lin) * 10.0) / 10.0
         scatter = _multi_scale_scatter(excess, float(halation_radius))
         tint = linear_bchw.new_tensor(halation_tint).view(1, 3, 1, 1)
         out = out + hal_s * scatter * tint
 
     if blm_s > 1e-5:
-        excess_rgb = F.softplus((linear_bchw - float(halation_threshold) * 0.9) * 10.0) / 10.0
-        bloom = _multi_scale_scatter(excess_rgb, float(bloom_radius))
+        excess_rgb = F.softplus((linear_bchw - t_lin * 0.85) * 10.0) / 10.0
+        bloom = _multi_scale_scatter(excess_rgb, max(12.0, float(halation_radius) * 1.25))
         out = out + blm_s * bloom
 
     return out.clamp(min=0.0)

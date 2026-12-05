@@ -1,4 +1,4 @@
-"""All-in-One ComfyUI studio node for physically-based sRGB cinema film emulation."""
+"""Unified ComfyUI studio node for physically-based sRGB cinema film emulation."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ else:
 
 
 class NewsonFilmEmulation:
-    """All-in-one sRGB cinema film emulation combining Newson/ChickenDream grain, halation, and dye color."""
+    """All-in-one sRGB cinema film emulation combining Grain, Halation & Gate, and Film Color."""
 
     CATEGORY = "image/film"
     RETURN_TYPES = ("IMAGE",)
@@ -38,9 +38,22 @@ class NewsonFilmEmulation:
     def INPUT_TYPES(cls):
         return {
             "required": {
+                # Core / Media
                 "images": ("IMAGE",),
-                "film_stock": (list(FILM_STOCK_PRESETS.keys()), {"default": "Kodak Vision3 500T"}),
                 "film_format": (list(FILM_FORMATS.keys()), {"default": "35mm 4-Perf"}),
+                "seed": ("INT", {"default": 12345, "min": 0, "max": 0x7FFFFFFF}),
+                "input_space": (list(INPUT_COLOR_SPACES), {"default": "sRGB"}),
+                "chunk_size": ("INT", {"default": 8, "min": 1, "max": 32}),
+                # Section 1: Grain
+                "enable_grain": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "Grain: ON",
+                        "label_off": "Grain: OFF",
+                        "tooltip": "Enable or disable stochastic film grain synthesis.",
+                    },
+                ),
                 "quality": (list(QUALITY_PRESETS.keys()), {"default": "balanced"}),
                 "grain_mode": (list(GRAIN_MODES), {"default": "dye_clouds"}),
                 "grain_radius": (
@@ -63,31 +76,6 @@ class NewsonFilmEmulation:
                         "tooltip": "Blend strength of stochastic film grain.",
                     },
                 ),
-                "halation_strength": (
-                    "FLOAT",
-                    {
-                        "default": 0.25,
-                        "min": 0.0,
-                        "max": 2.0,
-                        "step": 0.02,
-                        "tooltip": "Intensity of red-orange emulsion backscatter around bright highlights.",
-                    },
-                ),
-                "color_strength": (
-                    "FLOAT",
-                    {
-                        "default": 0.65,
-                        "min": 0.0,
-                        "max": 1.5,
-                        "step": 0.02,
-                        "tooltip": "Intensity of sRGB-safe film stock colorimetry and subtractive saturation.",
-                    },
-                ),
-                "seed": ("INT", {"default": 12345, "min": 0, "max": 0x7FFFFFFF}),
-                "backend": (list(BACKENDS), {"default": "auto"}),
-            },
-            "optional": {
-                "mask": ("MASK",),
                 "grain_dev": (
                     "FLOAT",
                     {
@@ -118,6 +106,51 @@ class NewsonFilmEmulation:
                         "tooltip": "Couples R/G/B dye clouds toward luminance grain (0 = pure chromatic, 1 = pure luminance).",
                     },
                 ),
+                "augment_radius_jitter": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 0.50,
+                        "step": 0.01,
+                        "tooltip": "Per-frame stochastic jitter of grain radius for temporal/data augmentation.",
+                    },
+                ),
+                "temporal_seed": (["per_frame", "fixed"], {"default": "per_frame"}),
+                "constant_planes": ("BOOLEAN", {"default": False}),
+                "backend": (list(BACKENDS), {"default": "auto"}),
+                # Section 2: Halation & Gate
+                "enable_halation_gate": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "Halation & Gate: ON",
+                        "label_off": "Halation & Gate: OFF",
+                        "tooltip": "Enable or disable halation, bloom, pre-MTF optics, gate weave, and scanner acutance.",
+                    },
+                ),
+                "halation_strength": (
+                    "FLOAT",
+                    {
+                        "default": 0.35,
+                        "min": 0.0,
+                        "max": 2.0,
+                        "step": 0.02,
+                        "tooltip": "Intensity of red-orange emulsion backscatter around bright highlights.",
+                    },
+                ),
+                "halation_radius": (
+                    "FLOAT",
+                    {"default": 28.0, "min": 2.0, "max": 120.0, "step": 1.0},
+                ),
+                "halation_threshold": (
+                    "FLOAT",
+                    {"default": 0.55, "min": 0.05, "max": 1.50, "step": 0.02},
+                ),
+                "bloom_strength": (
+                    "FLOAT",
+                    {"default": 0.10, "min": 0.0, "max": 1.0, "step": 0.02},
+                ),
                 "highlight_expansion": (
                     "FLOAT",
                     {
@@ -127,18 +160,6 @@ class NewsonFilmEmulation:
                         "step": 0.05,
                         "tooltip": "Reversible highlight recovery above knee=0.75 for realistic sRGB halation.",
                     },
-                ),
-                "halation_radius": (
-                    "FLOAT",
-                    {"default": 24.0, "min": 2.0, "max": 120.0, "step": 1.0},
-                ),
-                "halation_threshold": (
-                    "FLOAT",
-                    {"default": 0.85, "min": 0.30, "max": 1.50, "step": 0.02},
-                ),
-                "bloom_strength": (
-                    "FLOAT",
-                    {"default": 0.08, "min": 0.0, "max": 1.0, "step": 0.02},
                 ),
                 "pre_mtf_blur": (
                     "FLOAT",
@@ -170,46 +191,83 @@ class NewsonFilmEmulation:
                         "tooltip": "Post-grain optical scanner micro-contrast.",
                     },
                 ),
+                # Section 3: Film Color
+                "enable_film_color": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "Film Color: ON",
+                        "label_off": "Film Color: OFF",
+                        "tooltip": "Enable or disable film stock colorimetry, subtractive saturation, tone curve, and dithering.",
+                    },
+                ),
+                "film_stock": (list(FILM_STOCK_PRESETS.keys()), {"default": "Kodak Vision3 500T"}),
+                "color_strength": (
+                    "FLOAT",
+                    {
+                        "default": 0.65,
+                        "min": 0.0,
+                        "max": 1.5,
+                        "step": 0.02,
+                        "tooltip": "Intensity of sRGB-safe film stock colorimetry and subtractive saturation.",
+                    },
+                ),
+                "warmth": ("FLOAT", {"default": 0.0, "min": -1.0, "max": 1.0, "step": 0.02}),
+                "subtractive_sat_offset": ("FLOAT", {"default": 0.0, "min": -0.5, "max": 0.8, "step": 0.02}),
+                "shadow_toe_offset": ("FLOAT", {"default": 0.0, "min": -0.3, "max": 0.5, "step": 0.02}),
+                "black_lift_offset": ("FLOAT", {"default": 0.0, "min": -0.02, "max": 0.05, "step": 0.002}),
                 "dither": (list(DITHER_MODES), {"default": "8-bit"}),
-                "temporal_seed": (["per_frame", "fixed"], {"default": "per_frame"}),
-                "chunk_size": ("INT", {"default": 8, "min": 1, "max": 32}),
-                "input_space": (list(INPUT_COLOR_SPACES), {"default": "sRGB"}),
+            },
+            "optional": {
+                "mask": ("MASK",),
             },
         }
 
     def emulate_film(
         self,
         images: torch.Tensor,
-        film_stock: str = "Kodak Vision3 500T",
         film_format: str = "35mm 4-Perf",
+        seed: int = 12345,
+        input_space: str = "sRGB",
+        chunk_size: int = 8,
+        enable_grain: bool = True,
         quality: str = "balanced",
         grain_mode: str = "dye_clouds",
         grain_radius: float = 0.11,
         grain_strength: float = 0.85,
-        halation_strength: float = 0.25,
-        color_strength: float = 0.65,
-        seed: int = 12345,
-        backend: str = "auto",
-        mask: torch.Tensor | None = None,
         grain_dev: float = 0.22,
         sigma_filter: float = 0.45,
         color_correlation: float = 0.35,
+        augment_radius_jitter: float = 0.0,
+        temporal_seed: str = "per_frame",
+        constant_planes: bool = False,
+        backend: str = "auto",
+        enable_halation_gate: bool = True,
+        halation_strength: float = 0.35,
+        halation_radius: float = 28.0,
+        halation_threshold: float = 0.55,
+        bloom_strength: float = 0.10,
         highlight_expansion: float = 0.80,
-        halation_radius: float = 24.0,
-        halation_threshold: float = 0.85,
-        bloom_strength: float = 0.08,
         pre_mtf_blur: float = 0.25,
         gate_weave: float = 0.15,
         scanner_acutance: float = 0.15,
+        enable_film_color: bool = True,
+        film_stock: str = "Kodak Vision3 500T",
+        color_strength: float = 0.65,
+        warmth: float = 0.0,
+        subtractive_sat_offset: float = 0.0,
+        shadow_toe_offset: float = 0.0,
+        black_lift_offset: float = 0.0,
         dither: str = "8-bit",
-        temporal_seed: str = "per_frame",
-        chunk_size: int = 8,
-        input_space: str = "sRGB",
+        mask: torch.Tensor | None = None,
     ):
         progress_cb = make_progress_callback(images.shape[0])
         out = run_film_pipeline_streaming(
             images,
             mask=mask,
+            enable_grain=enable_grain,
+            enable_halation_gate=enable_halation_gate,
+            enable_film_color=enable_film_color,
             film_stock=film_stock,
             film_format=film_format,
             quality=quality,
@@ -227,10 +285,16 @@ class NewsonFilmEmulation:
             pre_mtf_blur=pre_mtf_blur,
             gate_weave=gate_weave,
             color_strength=color_strength,
+            warmth=warmth,
+            subtractive_sat_offset=subtractive_sat_offset,
+            shadow_toe_offset=shadow_toe_offset,
+            black_lift_offset=black_lift_offset,
             scanner_acutance=scanner_acutance,
             dither=dither,
             seed=seed,
             temporal_seed=temporal_seed,
+            constant_planes=constant_planes,
+            augment_radius_jitter=augment_radius_jitter,
             input_space=input_space,
             chunk_size=chunk_size,
             backend=backend,

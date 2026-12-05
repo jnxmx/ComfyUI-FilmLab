@@ -14,12 +14,7 @@ from newson_grain.color_srgb import (
 )
 from newson_grain.dispatch import render_stochastic_grain, run_film_pipeline_streaming
 from newson_grain.presets import FILM_STOCK_PRESETS, GRAIN_MODES
-from nodes import (
-    NewsonFilmColorSRGB,
-    NewsonFilmEmulation,
-    NewsonGrain,
-    NewsonHalationWeave,
-)
+from nodes import NewsonFilmEmulation
 
 
 def test_transfer_roundtrip_exact():
@@ -99,9 +94,9 @@ def test_zero_strength_identity():
     gen = torch.Generator().manual_seed(7)
     images = torch.rand((2, 64, 64, 3), generator=gen, dtype=torch.float32)
 
-    node_grain = NewsonGrain()
-    (out_g,) = node_grain.apply_grain(images, grain_strength=0.0, backend="pytorch")
-    assert (out_g - images).abs().max().item() < 1e-6
+    x_bchw = images.permute(0, 3, 1, 2).contiguous()
+    out_g = render_stochastic_grain(x_bchw, grain_strength=0.0, backend="pytorch")
+    assert (out_g - x_bchw).abs().max().item() < 1e-6
 
     node_studio = NewsonFilmEmulation()
     (out_s,) = node_studio.emulate_film(
@@ -119,6 +114,15 @@ def test_zero_strength_identity():
         backend="pytorch",
     )
     assert (out_s - images).abs().max().item() < 1e-5
+
+    (out_off,) = node_studio.emulate_film(
+        images,
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        backend="pytorch",
+    )
+    assert (out_off - images).abs().max().item() < 1e-6
 
 
 def test_video_chunking_equivalence():
@@ -172,12 +176,7 @@ def test_alpha_and_mask_preservation():
 
 
 def test_all_nodes_smoke_and_presets():
-    assert set(NODE_CLASS_MAPPINGS.keys()) == {
-        "NewsonFilmEmulation",
-        "NewsonGrain",
-        "NewsonHalationWeave",
-        "NewsonFilmColorSRGB",
-    }
+    assert set(NODE_CLASS_MAPPINGS.keys()) == {"NewsonFilmEmulation"}
     assert set(NODE_DISPLAY_NAME_MAPPINGS.keys()) == set(NODE_CLASS_MAPPINGS.keys())
 
     for cls in NODE_CLASS_MAPPINGS.values():
@@ -202,24 +201,48 @@ def test_all_nodes_smoke_and_presets():
         assert torch.isfinite(res).all()
         assert res.min().item() >= 0.0 and res.max().item() <= 1.0
 
-    grain_node = NewsonGrain()
     for mode in GRAIN_MODES:
-        (res,) = grain_node.apply_grain(
+        (res,) = studio.emulate_film(
             images,
             quality="draft",
             grain_mode=mode,
             augment_radius_jitter=0.1,
+            enable_halation_gate=False,
+            enable_film_color=False,
             backend="pytorch",
         )
         assert res.shape == images.shape
         assert torch.isfinite(res).all()
 
-    hal_node = NewsonHalationWeave()
-    (res_h,) = hal_node.apply_optics(images)
-    assert res_h.shape == images.shape
-    assert torch.isfinite(res_h).all()
 
-    col_node = NewsonFilmColorSRGB()
-    (res_c,) = col_node.apply_color(images)
-    assert res_c.shape == images.shape
-    assert torch.isfinite(res_c).all()
+def test_calibrated_halation_visible_halo_on_srgb_highlights():
+    """Calibrated perceptual halation threshold (0.55) creates visible red-orange halo around 0.85 sRGB highlights."""
+    img = torch.full((1, 96, 96, 3), 0.05, dtype=torch.float32)
+    img[:, 36:60, 36:60, :] = 0.85  # Bright sRGB square (linear ~0.69)
+
+    studio = NewsonFilmEmulation()
+    (no_hal,) = studio.emulate_film(
+        img,
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        backend="pytorch",
+    )
+    (with_hal,) = studio.emulate_film(
+        img,
+        enable_grain=False,
+        enable_halation_gate=True,
+        enable_film_color=False,
+        halation_strength=0.60,
+        halation_radius=28.0,
+        halation_threshold=0.55,
+        bloom_strength=0.0,
+        pre_mtf_blur=0.0,
+        gate_weave=0.0,
+        scanner_acutance=0.0,
+        backend="pytorch",
+    )
+    # Sample adjacent ring outside bright square (rows 28:35, cols 36:60)
+    ring_diff = (with_hal[:, 28:35, 36:60, :] - no_hal[:, 28:35, 36:60, :]).mean(dim=(0, 1, 2))
+    assert ring_diff[0].item() > 0.02, f"Expected visible red halo bleed, got {ring_diff[0].item():.4f}"
+    assert ring_diff[0].item() > ring_diff[2].item() * 3.0

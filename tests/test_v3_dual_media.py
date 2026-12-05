@@ -217,7 +217,7 @@ def test_v3_nodes_schema_and_dual_media_execution(monkeypatch: pytest.MonkeyPatc
     sys.modules.pop("nodes.v3_nodes", None)
     v3_mod = importlib.import_module("nodes.v3_nodes")
     try:
-        assert len(v3_mod.V3_NODES) == 4
+        assert len(v3_mod.V3_NODES) == 1
 
         gen = torch.Generator().manual_seed(101)
         frames = torch.rand((2, 32, 48, 3), generator=gen, dtype=torch.float32)
@@ -227,11 +227,18 @@ def test_v3_nodes_schema_and_dual_media_execution(monkeypatch: pytest.MonkeyPatc
 
         for node_cls in v3_mod.V3_NODES:
             schema = node_cls.define_schema()
+            assert schema.node_id == "NewsonFilmEmulation"
             assert schema.inputs[0]["kind"] == "MatchType"
             assert schema.inputs[0]["id"] == "images"
             assert schema.inputs[0]["template"].allowed_types == [latest.io.Image, latest.io.Video]
             assert schema.outputs[0]["kind"] == "MatchTypeOutput"
             assert schema.outputs[0]["template"] is schema.inputs[0]["template"]
+
+            input_ids = [inp["id"] for inp in schema.inputs]
+            assert "enable_grain" in input_ids
+            assert "enable_halation_gate" in input_ids
+            assert "enable_film_color" in input_ids
+            assert "augment_radius_jitter" in input_ids
 
             # Run with IMAGE input
             res_img = node_cls.execute(images=frames)
