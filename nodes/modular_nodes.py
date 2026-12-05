@@ -23,7 +23,11 @@ if __package__ and "." in __package__:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from ._common import make_progress_callback, resolve_compute_device, save_temp_preview_and_return
+    from ._common import (
+        make_progress_callback,
+        resolve_compute_device,
+        save_temp_preview_and_return,
+    )
 else:
     from newson_grain.color_srgb import (
         DITHER_MODES,
@@ -43,7 +47,194 @@ else:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from nodes._common import make_progress_callback, resolve_compute_device, save_temp_preview_and_return
+    from nodes._common import (
+        make_progress_callback,
+        resolve_compute_device,
+        save_temp_preview_and_return,
+    )
+
+
+def process_grain_tensor(
+    images: torch.Tensor,
+    *,
+    film_format: str = "35mm 4-Perf",
+    quality: str = "balanced",
+    grain_mode: str = "dye_clouds",
+    grain_radius: float = 0.11,
+    grain_dev: float = 0.22,
+    sigma_filter: float = 0.45,
+    grain_strength: float = 1.0,
+    seed: int = 12345,
+    backend: str = "auto",
+    color_correlation: float = 0.35,
+    temporal_seed: str = "per_frame",
+    constant_planes: bool = False,
+    augment_radius_jitter: float = 0.0,
+    input_space: str = "sRGB",
+    chunk_size: int = 8,
+    reference_frame_width: int | None = None,
+) -> torch.Tensor:
+    if grain_strength <= 1e-6:
+        return images
+
+    b, _, _, c = images.shape
+    orig_device = images.device
+    orig_dtype = images.dtype
+    compute_device = resolve_compute_device(orig_device)
+    safe_chunk = 1 if augment_radius_jitter > 1e-5 else max(1, int(chunk_size))
+    constant_frame = temporal_seed == "fixed"
+    pbar = make_progress_callback(b)
+
+    out_chunks = []
+    with torch.inference_mode():
+        for start in range(0, b, safe_chunk):
+            end = min(b, start + safe_chunk)
+            chunk = images[start:end].to(device=compute_device, dtype=torch.float32)
+            alpha = chunk[..., 3:4] if c == 4 else None
+            rgb = chunk[..., :3]
+            x = to_linear(rgb.permute(0, 3, 1, 2).contiguous(), input_space)
+
+            eff_rad = grain_radius
+            if augment_radius_jitter > 1e-5:
+                gen = torch.Generator(device="cpu")
+                gen.manual_seed((int(seed) + start) & 0x7FFFFFFF)
+                j = (torch.rand((1,), generator=gen).item() * 2.0 - 1.0) * float(augment_radius_jitter)
+                eff_rad = max(0.005, float(grain_radius) * (1.0 + j))
+
+            x = render_stochastic_grain(
+                x,
+                grain_radius=eff_rad,
+                grain_dev=grain_dev,
+                sigma_filter=sigma_filter,
+                quality=quality,
+                grain_mode=grain_mode,
+                grain_strength=grain_strength,
+                color_correlation=color_correlation,
+                film_format=film_format,
+                seed=seed,
+                frame_offset=start,
+                constant_frame=constant_frame,
+                constant_planes=constant_planes,
+                backend=backend,
+                reference_frame_width=reference_frame_width,
+            )
+
+            rgb_out = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous()
+            res = torch.cat([rgb_out, alpha], dim=-1) if alpha is not None else rgb_out
+            out_chunks.append(res.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
+            if pbar is not None:
+                pbar(end, b)
+
+    return torch.cat(out_chunks, dim=0)
+
+
+def process_halation_weave_tensor(
+    images: torch.Tensor,
+    *,
+    halation_strength: float = 0.30,
+    halation_radius: float = 24.0,
+    halation_threshold: float = 0.85,
+    bloom_strength: float = 0.08,
+    pre_mtf_blur: float = 0.25,
+    gate_weave: float = 0.15,
+    seed: int = 12345,
+    highlight_expansion: float = 0.80,
+    halation_red: float = 1.0,
+    halation_green: float = 0.25,
+    halation_blue: float = 0.04,
+    input_space: str = "sRGB",
+    chunk_size: int = 8,
+) -> torch.Tensor:
+    b, _, _, c = images.shape
+    orig_device = images.device
+    orig_dtype = images.dtype
+    compute_device = resolve_compute_device(orig_device)
+    safe_chunk = max(1, int(chunk_size))
+    pbar = make_progress_callback(b)
+
+    out_chunks = []
+    with torch.inference_mode():
+        for start in range(0, b, safe_chunk):
+            end = min(b, start + safe_chunk)
+            chunk = images[start:end].to(device=compute_device, dtype=torch.float32)
+            alpha = chunk[..., 3:4] if c == 4 else None
+            rgb = chunk[..., :3]
+
+            x = to_linear(rgb.permute(0, 3, 1, 2).contiguous(), input_space)
+            x = expand_highlights(x, highlight_expansion)
+            x = apply_gate_weave(x, gate_weave, seed=seed, frame_offset=start)
+            x = apply_pre_mtf(x, pre_mtf_blur)
+            x = apply_halation_and_bloom(
+                x,
+                halation_strength=halation_strength,
+                halation_radius=halation_radius,
+                halation_threshold=halation_threshold,
+                halation_tint=(halation_red, halation_green, halation_blue),
+                bloom_strength=bloom_strength,
+            )
+            x = compress_highlights(x, highlight_expansion)
+            rgb_out = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous()
+            res = torch.cat([rgb_out, alpha], dim=-1) if alpha is not None else rgb_out
+            out_chunks.append(res.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
+            if pbar is not None:
+                pbar(end, b)
+
+    return torch.cat(out_chunks, dim=0)
+
+
+def process_color_srgb_tensor(
+    images: torch.Tensor,
+    *,
+    film_stock: str = "Kodak Vision3 500T",
+    color_strength: float = 0.75,
+    dither: str = "8-bit",
+    seed: int = 12345,
+    subtractive_sat_offset: float = 0.0,
+    shadow_toe_offset: float = 0.0,
+    black_lift_offset: float = 0.0,
+    warmth: float = 0.0,
+    input_space: str = "sRGB",
+    chunk_size: int = 8,
+) -> torch.Tensor:
+    b, _, _, c = images.shape
+    orig_device = images.device
+    orig_dtype = images.dtype
+    compute_device = resolve_compute_device(orig_device)
+    safe_chunk = max(1, int(chunk_size))
+    stock = FILM_STOCK_PRESETS.get(film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"])
+    pbar = make_progress_callback(b)
+
+    sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
+    toe = max(0.0, stock.shadow_toe + float(shadow_toe_offset))
+    lift = max(0.0, stock.black_lift + float(black_lift_offset))
+
+    out_chunks = []
+    with torch.inference_mode():
+        for start in range(0, b, safe_chunk):
+            end = min(b, start + safe_chunk)
+            chunk = images[start:end].to(device=compute_device, dtype=torch.float32)
+            alpha = chunk[..., 3:4] if c == 4 else None
+            rgb = chunk[..., :3]
+
+            x = to_linear(rgb.permute(0, 3, 1, 2).contiguous(), input_space)
+            x = apply_film_stock_color(
+                x,
+                stock,
+                color_strength=color_strength,
+                subtractive_sat_override=sub_sat,
+                black_lift_override=lift,
+                shadow_toe_override=toe,
+                warmth=warmth,
+            )
+            x = from_linear(x, input_space)
+            x = apply_tpdf_dither(x, mode=dither, seed=seed, frame_offset=start)
+            rgb_out = x.permute(0, 2, 3, 1).contiguous()
+            res = torch.cat([rgb_out, alpha], dim=-1) if alpha is not None else rgb_out
+            out_chunks.append(res.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
+            if pbar is not None:
+                pbar(end, b)
+
+    return torch.cat(out_chunks, dim=0)
 
 
 class NewsonGrain:
@@ -107,57 +298,25 @@ class NewsonGrain:
         input_space: str = "sRGB",
         chunk_size: int = 8,
     ):
-        if grain_strength <= 1e-6:
-            return save_temp_preview_and_return(images)
-
-        b, _, _, c = images.shape
-        orig_device = images.device
-        orig_dtype = images.dtype
-        compute_device = resolve_compute_device(orig_device)
-        safe_chunk = 1 if augment_radius_jitter > 1e-5 else max(1, int(chunk_size))
-        constant_frame = temporal_seed == "fixed"
-        pbar = make_progress_callback(b)
-
-        out_chunks = []
-        with torch.inference_mode():
-            for start in range(0, b, safe_chunk):
-                end = min(b, start + safe_chunk)
-                chunk = images[start:end].to(device=compute_device, dtype=torch.float32)
-                alpha = chunk[..., 3:4] if c == 4 else None
-                rgb = chunk[..., :3]
-                x = to_linear(rgb.permute(0, 3, 1, 2).contiguous(), input_space)
-
-                eff_rad = grain_radius
-                if augment_radius_jitter > 1e-5:
-                    gen = torch.Generator(device="cpu")
-                    gen.manual_seed((int(seed) + start) & 0x7FFFFFFF)
-                    j = (torch.rand((1,), generator=gen).item() * 2.0 - 1.0) * float(augment_radius_jitter)
-                    eff_rad = max(0.005, float(grain_radius) * (1.0 + j))
-
-                x = render_stochastic_grain(
-                    x,
-                    grain_radius=eff_rad,
-                    grain_dev=grain_dev,
-                    sigma_filter=sigma_filter,
-                    quality=quality,
-                    grain_mode=grain_mode,
-                    grain_strength=grain_strength,
-                    color_correlation=color_correlation,
-                    film_format=film_format,
-                    seed=seed,
-                    frame_offset=start,
-                    constant_frame=constant_frame,
-                    constant_planes=constant_planes,
-                    backend=backend,
-                )
-
-                rgb_out = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous()
-                res = torch.cat([rgb_out, alpha], dim=-1) if alpha is not None else rgb_out
-                out_chunks.append(res.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
-                if pbar is not None:
-                    pbar(end, b)
-
-        return save_temp_preview_and_return(torch.cat(out_chunks, dim=0))
+        out = process_grain_tensor(
+            images,
+            film_format=film_format,
+            quality=quality,
+            grain_mode=grain_mode,
+            grain_radius=grain_radius,
+            grain_dev=grain_dev,
+            sigma_filter=sigma_filter,
+            grain_strength=grain_strength,
+            seed=seed,
+            backend=backend,
+            color_correlation=color_correlation,
+            temporal_seed=temporal_seed,
+            constant_planes=constant_planes,
+            augment_radius_jitter=augment_radius_jitter,
+            input_space=input_space,
+            chunk_size=chunk_size,
+        )
+        return save_temp_preview_and_return(out)
 
 
 class NewsonHalationWeave:
@@ -208,41 +367,23 @@ class NewsonHalationWeave:
         input_space: str = "sRGB",
         chunk_size: int = 8,
     ):
-        b, _, _, c = images.shape
-        orig_device = images.device
-        orig_dtype = images.dtype
-        compute_device = resolve_compute_device(orig_device)
-        safe_chunk = max(1, int(chunk_size))
-        pbar = make_progress_callback(b)
-
-        out_chunks = []
-        with torch.inference_mode():
-            for start in range(0, b, safe_chunk):
-                end = min(b, start + safe_chunk)
-                chunk = images[start:end].to(device=compute_device, dtype=torch.float32)
-                alpha = chunk[..., 3:4] if c == 4 else None
-                rgb = chunk[..., :3]
-
-                x = to_linear(rgb.permute(0, 3, 1, 2).contiguous(), input_space)
-                x = expand_highlights(x, highlight_expansion)
-                x = apply_gate_weave(x, gate_weave, seed=seed, frame_offset=start)
-                x = apply_pre_mtf(x, pre_mtf_blur)
-                x = apply_halation_and_bloom(
-                    x,
-                    halation_strength=halation_strength,
-                    halation_radius=halation_radius,
-                    halation_threshold=halation_threshold,
-                    halation_tint=(halation_red, halation_green, halation_blue),
-                    bloom_strength=bloom_strength,
-                )
-                x = compress_highlights(x, highlight_expansion)
-                rgb_out = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous()
-                res = torch.cat([rgb_out, alpha], dim=-1) if alpha is not None else rgb_out
-                out_chunks.append(res.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
-                if pbar is not None:
-                    pbar(end, b)
-
-        return save_temp_preview_and_return(torch.cat(out_chunks, dim=0))
+        out = process_halation_weave_tensor(
+            images,
+            halation_strength=halation_strength,
+            halation_radius=halation_radius,
+            halation_threshold=halation_threshold,
+            bloom_strength=bloom_strength,
+            pre_mtf_blur=pre_mtf_blur,
+            gate_weave=gate_weave,
+            seed=seed,
+            highlight_expansion=highlight_expansion,
+            halation_red=halation_red,
+            halation_green=halation_green,
+            halation_blue=halation_blue,
+            input_space=input_space,
+            chunk_size=chunk_size,
+        )
+        return save_temp_preview_and_return(out)
 
 
 class NewsonFilmColorSRGB:
@@ -287,42 +428,17 @@ class NewsonFilmColorSRGB:
         input_space: str = "sRGB",
         chunk_size: int = 8,
     ):
-        b, _, _, c = images.shape
-        orig_device = images.device
-        orig_dtype = images.dtype
-        compute_device = resolve_compute_device(orig_device)
-        safe_chunk = max(1, int(chunk_size))
-        stock = FILM_STOCK_PRESETS.get(film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"])
-        pbar = make_progress_callback(b)
-
-        sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
-        toe = max(0.0, stock.shadow_toe + float(shadow_toe_offset))
-        lift = max(0.0, stock.black_lift + float(black_lift_offset))
-
-        out_chunks = []
-        with torch.inference_mode():
-            for start in range(0, b, safe_chunk):
-                end = min(b, start + safe_chunk)
-                chunk = images[start:end].to(device=compute_device, dtype=torch.float32)
-                alpha = chunk[..., 3:4] if c == 4 else None
-                rgb = chunk[..., :3]
-
-                x = to_linear(rgb.permute(0, 3, 1, 2).contiguous(), input_space)
-                x = apply_film_stock_color(
-                    x,
-                    stock,
-                    color_strength=color_strength,
-                    subtractive_sat_override=sub_sat,
-                    black_lift_override=lift,
-                    shadow_toe_override=toe,
-                    warmth=warmth,
-                )
-                x = from_linear(x, input_space)
-                x = apply_tpdf_dither(x, mode=dither, seed=seed, frame_offset=start)
-                rgb_out = x.permute(0, 2, 3, 1).contiguous()
-                res = torch.cat([rgb_out, alpha], dim=-1) if alpha is not None else rgb_out
-                out_chunks.append(res.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
-                if pbar is not None:
-                    pbar(end, b)
-
-        return save_temp_preview_and_return(torch.cat(out_chunks, dim=0))
+        out = process_color_srgb_tensor(
+            images,
+            film_stock=film_stock,
+            color_strength=color_strength,
+            dither=dither,
+            seed=seed,
+            subtractive_sat_offset=subtractive_sat_offset,
+            shadow_toe_offset=shadow_toe_offset,
+            black_lift_offset=black_lift_offset,
+            warmth=warmth,
+            input_space=input_space,
+            chunk_size=chunk_size,
+        )
+        return save_temp_preview_and_return(out)

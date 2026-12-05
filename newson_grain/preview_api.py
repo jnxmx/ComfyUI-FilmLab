@@ -274,6 +274,41 @@ def _tensor_to_png_bytes(tensor_bhwc: torch.Tensor) -> bytes:
     return buf.getvalue()
 
 
+_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+
+def _load_first_video_frame_pil(path: str) -> Any:
+    """Decode the first frame of a video file as a PIL Image using PyAV or OpenCV."""
+    from PIL import Image
+
+    try:
+        import av  # type: ignore
+
+        with av.open(path) as container:
+            for frame in container.decode(video=0):
+                return frame.to_image()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    try:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(path)
+        try:
+            ok, bgr = cap.read()
+        finally:
+            cap.release()
+        if ok and bgr is not None:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            return Image.fromarray(rgb)
+    except ImportError:
+        pass
+
+    raise RuntimeError(f"Unable to decode first video frame from: {os.path.basename(path)}")
+
+
 def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
     from PIL import Image, ImageOps
 
@@ -315,7 +350,11 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
     if cached is not None:
         return cached
 
-    pil_img = ImageOps.exif_transpose(Image.open(candidate))
+    ext = os.path.splitext(candidate)[1].lower()
+    if ext in _VIDEO_EXTENSIONS:
+        pil_img = _load_first_video_frame_pil(candidate)
+    else:
+        pil_img = ImageOps.exif_transpose(Image.open(candidate))
     tensor = _pil_to_tensor_bhwc(pil_img)
     _cache_put(key, tensor)
     return tensor

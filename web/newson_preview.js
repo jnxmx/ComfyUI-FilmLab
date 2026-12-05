@@ -8,11 +8,7 @@ const TARGET_NODES = new Set([
     "NewsonFilmColorSRGB",
 ]);
 
-const PASSTHROUGH_TYPES = new Set([
-    "Reroute",
-    "PrimitiveNode",
-    "GetNode",
-]);
+const WIDGET_HEIGHT = 244;
 
 function parseAnnotatedPath(rawValue) {
     if (typeof rawValue !== "string" || !rawValue.trim()) return null;
@@ -59,89 +55,169 @@ function parseViewUrl(src) {
     return null;
 }
 
-function imageElementToDataUrl(imgEl) {
-    if (!imgEl || !imgEl.complete || !imgEl.naturalWidth || !imgEl.naturalHeight) {
-        return null;
-    }
+function mediaElementToDataUrl(el) {
+    if (!el) return null;
     try {
-        const canvas = document.createElement("canvas");
-        canvas.width = imgEl.naturalWidth;
-        canvas.height = imgEl.naturalHeight;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(imgEl, 0, 0);
-        return canvas.toDataURL("image/png");
+        if (el.tagName === "VIDEO") {
+            if (el.readyState < 2 || !el.videoWidth || !el.videoHeight) return null;
+            const canvas = document.createElement("canvas");
+            canvas.width = el.videoWidth;
+            canvas.height = el.videoHeight;
+            canvas.getContext("2d").drawImage(el, 0, 0);
+            return canvas.toDataURL("image/png");
+        }
+        if (el.tagName === "IMG") {
+            if (!el.complete || !el.naturalWidth || !el.naturalHeight) return null;
+            const canvas = document.createElement("canvas");
+            canvas.width = el.naturalWidth;
+            canvas.height = el.naturalHeight;
+            canvas.getContext("2d").drawImage(el, 0, 0);
+            return canvas.toDataURL("image/png");
+        }
     } catch (_) {
         return null;
     }
+    return null;
 }
 
-function resolveUpstreamSource(node) {
-    if (!node || !node.inputs || !node.inputs.length || !app.graph) {
-        return null;
+function extractMediaFromNode(upNode, onAsyncReady) {
+    // 1. Execution output cache (Newson*, PreviewImage, SaveImage, VHS, etc.)
+    const nodeOut = app.nodeOutputs?.[String(upNode.id)];
+    for (const key of ["newson_preview", "images", "gifs", "videos"]) {
+        if (nodeOut?.[key]?.length) {
+            const meta = nodeOut[key][0];
+            if (meta?.filename) {
+                return {
+                    filename: meta.filename,
+                    subfolder: meta.subfolder || "",
+                    type: meta.type || "temp",
+                };
+            }
+        }
     }
-    const visited = new Set();
-    let cur = node;
 
-    for (let depth = 0; depth < 8; depth++) {
-        const imgInput = cur.inputs?.find((inp) => inp.type === "IMAGE") || cur.inputs?.[0];
-        if (!imgInput || imgInput.link == null) return null;
+    // 2. Native node.imgs cache
+    if (upNode.imgs?.length) {
+        const imgEl = upNode.imgs[0];
+        const parsed = parseViewUrl(imgEl?.src);
+        if (parsed) return parsed;
+        const dataUrl = mediaElementToDataUrl(imgEl);
+        if (dataUrl) return { data_url: dataUrl };
+    }
 
-        const link = app.graph.links?.[imgInput.link];
-        if (!link) return null;
+    // 3. DOM <video> / <img> elements inside node widgets (e.g. core Load Video, Trim Video, VHS)
+    if (upNode.widgets?.length) {
+        for (const w of upNode.widgets) {
+            const candidateEls = [];
+            if (w?.videoEl) candidateEls.push(w.videoEl);
+            if (w?.imgEl) candidateEls.push(w.imgEl);
+            if (w?.element instanceof HTMLElement) {
+                if (w.element.tagName === "VIDEO" || w.element.tagName === "IMG") {
+                    candidateEls.push(w.element);
+                } else {
+                    const nested = w.element.querySelectorAll?.("video, img");
+                    if (nested) candidateEls.push(...nested);
+                }
+            }
 
-        const upNode = app.graph.getNodeById?.(link.origin_id);
-        if (!upNode || visited.has(upNode.id)) return null;
-        visited.add(upNode.id);
-
-        // 1. Check ComfyUI execution outputs cache (PreviewImage, SaveImage, VHS, Newson*, etc.)
-        const nodeOut = app.nodeOutputs?.[String(upNode.id)];
-        if (nodeOut?.images?.length) {
-            const meta = nodeOut.images[0];
-            if (meta?.filename) {
-                return {
-                    filename: meta.filename,
-                    subfolder: meta.subfolder || "",
-                    type: meta.type || "temp",
-                };
+            for (const el of candidateEls) {
+                if (el.tagName === "VIDEO") {
+                    const dataUrl = mediaElementToDataUrl(el);
+                    if (dataUrl) return { data_url: dataUrl };
+                    const parsed = parseViewUrl(el.currentSrc || el.src);
+                    if (parsed) return parsed;
+                    if (onAsyncReady && !el._newsonListening) {
+                        el._newsonListening = true;
+                        el.addEventListener("loadeddata", () => onAsyncReady(), { once: true });
+                    }
+                } else if (el.tagName === "IMG") {
+                    const parsed = parseViewUrl(el.currentSrc || el.src);
+                    if (parsed) return parsed;
+                    const dataUrl = mediaElementToDataUrl(el);
+                    if (dataUrl) return { data_url: dataUrl };
+                }
             }
         }
-        if (nodeOut?.gifs?.length) {
-            const meta = nodeOut.gifs[0];
-            if (meta?.filename) {
-                return {
-                    filename: meta.filename,
-                    subfolder: meta.subfolder || "",
-                    type: meta.type || "temp",
-                };
+
+        // 4. Filename widgets ("image", "file", "video") on LoadImage / LoadVideo / VHS
+        for (const wName of ["image", "file", "video"]) {
+            const w = upNode.widgets.find(
+                (item) => item?.name === wName && typeof item.value === "string" && item.value.trim()
+            );
+            if (w) {
+                const parsed = parseAnnotatedPath(w.value);
+                if (parsed) return parsed;
             }
         }
+    }
 
-        // 2. Check DOM imgs cached on the upstream node
-        if (upNode.imgs?.length) {
-            const imgEl = upNode.imgs[0];
-            const parsed = parseViewUrl(imgEl?.src);
-            if (parsed) return parsed;
-            const dataUrl = imageElementToDataUrl(imgEl);
-            if (dataUrl) return { data_url: dataUrl };
-        }
+    return null;
+}
 
-        // 3. Check loader widget (e.g. LoadImage / LoadImageMask)
-        const imgWidget = upNode.widgets?.find(
-            (w) => w.name === "image" && typeof w.value === "string" && w.value.trim()
-        );
-        if (imgWidget) {
-            const parsed = parseAnnotatedPath(imgWidget.value);
-            if (parsed) return parsed;
-        }
+function getMediaInputLinks(node) {
+    if (!node?.inputs?.length || !app.graph?.links) return [];
+    const links = [];
+    for (const inp of node.inputs) {
+        if (!inp || inp.link == null) continue;
+        // Prefer IMAGE/VIDEO/any-matched media slots, ignore MASK unless it's the only slot
+        if (inp.name === "mask" || inp.type === "MASK") continue;
+        const link = app.graph.links[inp.link];
+        if (link) links.push(link);
+    }
+    return links;
+}
 
-        // 4. Walk through passthrough / reroute nodes if needed
-        if (PASSTHROUGH_TYPES.has(upNode.type) || PASSTHROUGH_TYPES.has(upNode.comfyClass)) {
-            cur = upNode;
-            continue;
+function resolveUpstreamSource(node, onAsyncReady) {
+    if (!node || !app.graph) return null;
+    const visited = new Set([node.id]);
+    const queue = [];
+
+    for (const link of getMediaInputLinks(node)) {
+        queue.push(link.origin_id);
+    }
+
+    let hops = 0;
+    while (queue.length > 0 && hops < 16) {
+        const upId = queue.shift();
+        if (visited.has(upId)) continue;
+        visited.add(upId);
+        hops++;
+
+        const upNode = app.graph.getNodeById?.(upId);
+        if (!upNode) continue;
+
+        const found = extractMediaFromNode(upNode, onAsyncReady);
+        if (found) return found;
+
+        // Walk further upstream through GetVideoComponents, TrimVideo, Reroute, ImageScale, etc.
+        for (const upLink of getMediaInputLinks(upNode)) {
+            if (!visited.has(upLink.origin_id)) {
+                queue.push(upLink.origin_id);
+            }
         }
-        return null;
     }
     return null;
+}
+
+function collectUpstreamNodeIds(node) {
+    const ids = new Set();
+    if (!node || !app.graph) return ids;
+    const queue = [];
+    for (const link of getMediaInputLinks(node)) {
+        queue.push(link.origin_id);
+    }
+    while (queue.length > 0 && ids.size < 24) {
+        const upId = queue.shift();
+        if (ids.has(upId) || upId === node.id) continue;
+        ids.add(upId);
+        const upNode = app.graph.getNodeById?.(upId);
+        if (upNode) {
+            for (const upLink of getMediaInputLinks(upNode)) {
+                queue.push(upLink.origin_id);
+            }
+        }
+    }
+    return ids;
 }
 
 function collectNodeParams(node) {
@@ -160,7 +236,6 @@ function computeImageClickNormalized(imgEl, clientX, clientY) {
     const nh = imgEl.naturalHeight || 1;
     if (rect.width <= 0 || rect.height <= 0) return { cx: 0.5, cy: 0.5 };
 
-    // Account for object-fit: contain letterboxing inside <img> box
     const boxAspect = rect.width / rect.height;
     const imgAspect = nw / nh;
 
@@ -202,13 +277,16 @@ function attachPreviewWidget(node) {
         origHeight: 0,
     };
 
-    // Build compact dark studio widget DOM
     const root = document.createElement("div");
     root.style.cssText = [
         "display:flex",
         "flex-direction:column",
         "width:100%",
-        "height:230px",
+        `height:${WIDGET_HEIGHT}px`,
+        `min-height:${WIDGET_HEIGHT}px`,
+        `max-height:${WIDGET_HEIGHT}px`,
+        "flex-shrink:0",
+        "margin-top:4px",
         "background:#141416",
         "border:1px solid #2b2b30",
         "border-radius:6px",
@@ -289,7 +367,7 @@ function attachPreviewWidget(node) {
     ].join(";");
 
     const placeholder = document.createElement("div");
-    placeholder.textContent = "Connect IMAGE for live preview\n(click to toggle 100% zoom crop)";
+    placeholder.textContent = "Connect IMAGE or VIDEO for live preview\n(click to toggle 100% zoom crop)";
     placeholder.style.cssText = [
         "white-space:pre-line",
         "text-align:center",
@@ -368,7 +446,7 @@ function attachPreviewWidget(node) {
     }
 
     async function refreshPreview() {
-        const upstreamSrc = resolveUpstreamSource(node);
+        const upstreamSrc = resolveUpstreamSource(node, () => scheduleRefresh(40));
         const usingOwnOutput = !upstreamSrc && Boolean(state.ownOutput);
         const source = upstreamSrc || state.ownOutput;
 
@@ -433,14 +511,8 @@ function attachPreviewWidget(node) {
             updateHeaderVisuals(cropBox);
         } catch (err) {
             if (err?.name === "AbortError") return;
-            // Fallback: show raw upstream file directly via /view if server preview is unavailable
-            if (source.filename) {
-                const qs = new URLSearchParams({
-                    filename: source.filename,
-                    subfolder: source.subfolder || "",
-                    type: source.type || "input",
-                });
-                img.src = api.apiURL(`/view?${qs.toString()}`);
+            if (source.data_url) {
+                img.src = source.data_url;
                 img.style.display = "block";
                 placeholder.style.display = "none";
                 updateHeaderVisuals();
@@ -487,17 +559,22 @@ function attachPreviewWidget(node) {
         scheduleRefresh(0);
     });
 
-    // Attach DOM widget to node
     const domWidget = node.addDOMWidget("newson_preview", "preview", root, {
         serialize: false,
         hideOnZoom: false,
-        getMinHeight: () => 230,
+        getMinHeight: () => WIDGET_HEIGHT + 8,
+        getHeight: () => WIDGET_HEIGHT + 8,
     });
     if (domWidget) {
-        domWidget.computeSize = (width) => [Math.max(220, width || 260), 234];
+        domWidget.computeSize = (width) => [Math.max(240, width || 280), WIDGET_HEIGHT + 8];
     }
 
-    // Hook widget callbacks so tweaking sliders live-updates the preview
+    // Ensure node height expands cleanly to avoid overlapping adjacent widgets
+    const sz = node.computeSize?.();
+    if (sz && node.size) {
+        node.setSize?.([Math.max(node.size[0], sz[0]), Math.max(node.size[1], sz[1])]);
+    }
+
     if (node.widgets) {
         for (const w of node.widgets) {
             if (!w || w === domWidget || w.name === "newson_preview") continue;
@@ -510,7 +587,6 @@ function attachPreviewWidget(node) {
         }
     }
 
-    // Hook connection changes so connecting immediately shows preview
     const origConn = node.onConnectionsChange;
     node.onConnectionsChange = function (side, slot, connect, linkInfo, output) {
         const res = origConn?.apply(this, arguments);
@@ -524,12 +600,12 @@ function attachPreviewWidget(node) {
         return res;
     };
 
-    // Hook node execution output (handles VAEDecode or batch outputs)
     const origOnExecuted = node.onExecuted;
     node.onExecuted = function (message) {
         const res = origOnExecuted?.apply(this, arguments);
-        if (message?.images?.length) {
-            state.ownOutput = message.images[0];
+        const previewList = message?.newson_preview || message?.images;
+        if (previewList?.length) {
+            state.ownOutput = previewList[0];
             scheduleRefresh(20);
         }
         return res;
@@ -543,14 +619,12 @@ function attachPreviewWidget(node) {
 
     node._newsonScheduleRefresh = scheduleRefresh;
 
-    // Trigger initial check if loaded from saved workflow
-    setTimeout(() => scheduleRefresh(50), 150);
+    setTimeout(() => scheduleRefresh(60), 150);
 }
 
 app.registerExtension({
     name: "ComfyUI.NewsonGrain.LivePreview",
     async setup() {
-        // Refresh any connected Newson* nodes when an upstream node finishes executing
         api.addEventListener("executed", (event) => {
             const detail = event?.detail;
             const execId = detail?.node != null ? String(detail.node) : null;
@@ -559,10 +633,8 @@ app.registerExtension({
             for (const node of app.graph._nodes) {
                 if (!node || !TARGET_NODES.has(node.comfyClass || node.type)) continue;
                 if (typeof node._newsonScheduleRefresh !== "function") continue;
-                const imgInput = node.inputs?.find((inp) => inp.type === "IMAGE") || node.inputs?.[0];
-                if (!imgInput || imgInput.link == null) continue;
-                const link = app.graph.links?.[imgInput.link];
-                if (link && String(link.origin_id) === execId) {
+                const ancestors = collectUpstreamNodeIds(node);
+                if (ancestors.has(Number(execId)) || ancestors.has(execId)) {
                     node._newsonScheduleRefresh(40);
                 }
             }
