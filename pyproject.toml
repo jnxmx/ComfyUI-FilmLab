@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comfyui-newson-grain"
+version = "0.1.0"
+description = "GPU-accelerated physically-based Newson stochastic film grain and sRGB cinema film emulation for ComfyUI (CUDA 13.2 / Triton / PyTorch)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4.0"]
+
+[project.urls]
+Repository = "https://github.com/jnxmx/ComfyUI-NewsonGrain"
+
+[tool.comfy]
+PublisherId = "jnxmx"
+DisplayName = "ComfyUI-NewsonGrain"
+Icon = ""
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

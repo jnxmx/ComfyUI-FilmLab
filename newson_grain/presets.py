@@ -1,0 +1,368 @@
+"""Presets, resolution scaling, truncated log-normal moments, and Morton-sorted QMC offsets."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Dict, Optional, Tuple
+
+import torch
+
+
+@dataclass(frozen=True)
+class QualityPreset:
+    """Sampling configuration for stochastic Monte Carlo integration."""
+
+    name: str
+    n_samples: int
+    filter_override: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class FilmStockPreset:
+    """sRGB-safe film stock colorimetry, halation, and dye-cloud characteristics."""
+
+    name: str
+    bw: bool
+    bw_weights: Tuple[float, float, float]
+    matrix: Tuple[
+        Tuple[float, float, float],
+        Tuple[float, float, float],
+        Tuple[float, float, float],
+    ]
+    subtractive_sat: float
+    black_lift: float
+    shadow_toe: float
+    highlight_warmth: float
+    shadow_coolth: float
+    halation_strength: float
+    halation_radius: float
+    halation_tint: Tuple[float, float, float]
+    default_radius: float
+    default_dev: float
+    dye_channel_mult: Tuple[float, float, float]
+
+
+FILM_FORMATS: Dict[str, Optional[float]] = {
+    "35mm 4-Perf": 1.0,
+    "Super 16mm": 1.65,
+    "8mm": 2.6,
+    "65mm IMAX": 0.55,
+    "Custom (Pixels)": None,
+}
+
+GRAIN_MODES = ("dye_clouds", "luminance", "rgb")
+
+QUALITY_PRESETS: Dict[str, QualityPreset] = {
+    "balanced": QualityPreset(name="balanced", n_samples=32, filter_override=None),
+    "fast": QualityPreset(name="fast", n_samples=16, filter_override=None),
+    "high": QualityPreset(name="high", n_samples=64, filter_override=None),
+    "ultra": QualityPreset(name="ultra", n_samples=128, filter_override=None),
+    "draft": QualityPreset(name="draft", n_samples=8, filter_override=0.0),
+}
+
+FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
+    "Clean (Grain Only)": FilmStockPreset(
+        name="Clean (Grain Only)",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ),
+        subtractive_sat=0.0,
+        black_lift=0.0,
+        shadow_toe=0.0,
+        highlight_warmth=0.0,
+        shadow_coolth=0.0,
+        halation_strength=0.0,
+        halation_radius=20.0,
+        halation_tint=(1.0, 0.25, 0.04),
+        default_radius=0.10,
+        default_dev=0.20,
+        dye_channel_mult=(1.0, 1.0, 1.0),
+    ),
+    "Kodak Vision3 500T": FilmStockPreset(
+        name="Kodak Vision3 500T",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (1.03, -0.02, -0.01),
+            (-0.02, 1.02, 0.00),
+            (-0.02, 0.03, 0.99),
+        ),
+        subtractive_sat=0.22,
+        black_lift=0.008,
+        shadow_toe=0.15,
+        highlight_warmth=0.04,
+        shadow_coolth=0.06,
+        halation_strength=0.35,
+        halation_radius=24.0,
+        halation_tint=(1.0, 0.24, 0.04),
+        default_radius=0.14,
+        default_dev=0.25,
+        dye_channel_mult=(1.02, 0.85, 1.28),
+    ),
+    "Kodak Vision3 250D": FilmStockPreset(
+        name="Kodak Vision3 250D",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (1.02, -0.01, -0.01),
+            (-0.01, 1.02, -0.01),
+            (-0.01, 0.01, 1.00),
+        ),
+        subtractive_sat=0.20,
+        black_lift=0.006,
+        shadow_toe=0.12,
+        highlight_warmth=0.03,
+        shadow_coolth=0.02,
+        halation_strength=0.25,
+        halation_radius=20.0,
+        halation_tint=(1.0, 0.25, 0.04),
+        default_radius=0.10,
+        default_dev=0.20,
+        dye_channel_mult=(1.00, 0.85, 1.20),
+    ),
+    "Kodak Portra 400": FilmStockPreset(
+        name="Kodak Portra 400",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (1.02, 0.01, -0.03),
+            (-0.01, 1.01, 0.00),
+            (-0.03, 0.02, 1.01),
+        ),
+        subtractive_sat=0.15,
+        black_lift=0.012,
+        shadow_toe=0.20,
+        highlight_warmth=0.06,
+        shadow_coolth=0.01,
+        halation_strength=0.18,
+        halation_radius=18.0,
+        halation_tint=(1.0, 0.28, 0.05),
+        default_radius=0.11,
+        default_dev=0.22,
+        dye_channel_mult=(1.00, 0.88, 1.18),
+    ),
+    "Fujifilm Eterna 250D": FilmStockPreset(
+        name="Fujifilm Eterna 250D",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (0.99, 0.01, 0.00),
+            (-0.02, 1.03, -0.01),
+            (-0.01, 0.03, 0.98),
+        ),
+        subtractive_sat=0.18,
+        black_lift=0.010,
+        shadow_toe=0.18,
+        highlight_warmth=0.01,
+        shadow_coolth=0.04,
+        halation_strength=0.22,
+        halation_radius=22.0,
+        halation_tint=(1.0, 0.24, 0.04),
+        default_radius=0.10,
+        default_dev=0.20,
+        dye_channel_mult=(0.98, 0.84, 1.22),
+    ),
+    "Kodak Ektachrome E100": FilmStockPreset(
+        name="Kodak Ektachrome E100",
+        bw=False,
+        bw_weights=(0.2126, 0.7152, 0.0722),
+        matrix=(
+            (1.04, -0.03, -0.01),
+            (-0.02, 1.03, -0.01),
+            (-0.02, -0.01, 1.03),
+        ),
+        subtractive_sat=0.32,
+        black_lift=0.002,
+        shadow_toe=0.08,
+        highlight_warmth=0.01,
+        shadow_coolth=0.05,
+        halation_strength=0.08,
+        halation_radius=12.0,
+        halation_tint=(1.0, 0.22, 0.03),
+        default_radius=0.07,
+        default_dev=0.15,
+        dye_channel_mult=(0.95, 0.85, 1.10),
+    ),
+    "Kodak Tri-X 400 (B&W)": FilmStockPreset(
+        name="Kodak Tri-X 400 (B&W)",
+        bw=True,
+        bw_weights=(0.30, 0.59, 0.11),
+        matrix=(
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ),
+        subtractive_sat=0.0,
+        black_lift=0.008,
+        shadow_toe=0.18,
+        highlight_warmth=0.0,
+        shadow_coolth=0.0,
+        halation_strength=0.12,
+        halation_radius=16.0,
+        halation_tint=(1.0, 1.0, 1.0),
+        default_radius=0.16,
+        default_dev=0.32,
+        dye_channel_mult=(1.0, 1.0, 1.0),
+    ),
+    "Ilford HP5 Plus (B&W)": FilmStockPreset(
+        name="Ilford HP5 Plus (B&W)",
+        bw=True,
+        bw_weights=(0.24, 0.64, 0.12),
+        matrix=(
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ),
+        subtractive_sat=0.0,
+        black_lift=0.012,
+        shadow_toe=0.22,
+        highlight_warmth=0.0,
+        shadow_coolth=0.0,
+        halation_strength=0.10,
+        halation_radius=14.0,
+        halation_tint=(1.0, 1.0, 1.0),
+        default_radius=0.14,
+        default_dev=0.28,
+        dye_channel_mult=(1.0, 1.0, 1.0),
+    ),
+}
+
+
+def resolve_grain_radius(
+    grain_radius: float,
+    film_format: str,
+    frame_width: int,
+    reference_width: float = 1920.0,
+) -> float:
+    """Scale grain radius proportionally to frame width unless Custom (Pixels) is chosen."""
+    rad = max(float(grain_radius), 1e-4)
+    scale = FILM_FORMATS.get(film_format, None)
+    if scale is None:
+        return rad
+    return max(rad * (float(frame_width) / reference_width) * scale, 1e-4)
+
+
+def _norm_cdf(z: float) -> float:
+    return 0.5 * math.erfc(-z / math.sqrt(2.0))
+
+
+def compute_lognormal_params(
+    rad: float,
+    dev: float,
+    z_trunc: float = 3.0,
+) -> Tuple[float, float, float, float]:
+    """Compute log-normal parameters and exact truncated E[min(R, r_max)^2].
+
+    Guarantees exact Boolean-model coverage E[out] == u without brightness drift
+    even when grain_dev > 0 and radii are clamped at exp(mu_ln + z_trunc * sigma_ln).
+    """
+    rad = max(float(rad), 1e-5)
+    dev = max(float(dev), 0.0)
+    if dev <= 1e-6:
+        return math.log(rad), 0.0, rad, rad * rad
+
+    sigma_ln_sq = math.log(1.0 + dev * dev)
+    sigma_ln = math.sqrt(sigma_ln_sq)
+    mu_ln = math.log(rad) - 0.5 * sigma_ln_sq
+    r_max = math.exp(mu_ln + z_trunc * sigma_ln)
+
+    # Exact second moment of min(R, r_max) for R ~ LogNormal(mu_ln, sigma_ln):
+    # E[R^2 * 1_{R <= r_max}] = exp(2*mu_ln + 2*sigma_ln^2) * Phi(z_trunc - 2*sigma_ln)
+    # plus r_max^2 * P(R > r_max).
+    untruncated_e_r2 = rad * rad * (1.0 + dev * dev)
+    tail_prob = 1.0 - _norm_cdf(z_trunc)
+    e_r2 = (
+        untruncated_e_r2 * _norm_cdf(z_trunc - 2.0 * sigma_ln)
+        + (r_max * r_max) * tail_prob
+    )
+    return mu_ln, sigma_ln, r_max, max(e_r2, 1e-12)
+
+
+def _part1by1(n: int) -> int:
+    n &= 0xFFFF
+    n = (n | (n << 8)) & 0x00FF00FF
+    n = (n | (n << 4)) & 0x0F0F0F0F
+    n = (n | (n << 2)) & 0x33333333
+    n = (n | (n << 1)) & 0x55555555
+    return n
+
+
+def _morton2d(x: int, y: int) -> int:
+    return _part1by1(x) | (_part1by1(y) << 1)
+
+
+@lru_cache(maxsize=64)
+def _cached_qmc_table(
+    n_samples: int,
+    sigma_filter_rounded: float,
+    n_variants: int,
+) -> torch.Tensor:
+    # 2D Roberts R2 quasirandom sequence constants
+    phi2 = 1.32471795724474602596
+    alpha1 = 1.0 / phi2
+    alpha2 = 1.0 / (phi2 * phi2)
+
+    # Cranley-Patterson shifts per variant using secondary irrational steps
+    beta1 = 0.6180339887498949
+    beta2 = 0.7548776662466927
+
+    z_trunc = 3.0
+    exp_neg_half_z2 = math.exp(-0.5 * z_trunc * z_trunc)
+    two_pi = 2.0 * math.pi
+
+    table = torch.empty((n_variants, n_samples, 2), dtype=torch.float32)
+
+    for v in range(n_variants):
+        shift_u = (0.5 + (v + 1) * beta1) % 1.0
+        shift_v = (0.5 + (v + 1) * beta2) % 1.0
+        pts = []
+        for i in range(n_samples):
+            u = (0.5 + i * alpha1 + shift_u) % 1.0
+            w = (0.5 + i * alpha2 + shift_v) % 1.0
+            if sigma_filter_rounded <= 0.0:
+                dx = u - 0.5
+                dy = w - 0.5
+            else:
+                # Truncated 2D Gaussian via radial inverse transform
+                u_trunc = exp_neg_half_z2 + (1.0 - exp_neg_half_z2) * u
+                r = sigma_filter_rounded * math.sqrt(max(-2.0 * math.log(u_trunc), 0.0))
+                theta = two_pi * w
+                dx = r * math.cos(theta)
+                dy = r * math.sin(theta)
+            pts.append((dx, dy))
+
+        # Sort points by 2D Morton Z-order for spatial cell-cache locality on GPU
+        bound = max(0.5, 3.0 * sigma_filter_rounded) if sigma_filter_rounded > 0.0 else 0.5
+        span = 2.0 * bound
+        indexed = []
+        for dx, dy in pts:
+            qx = min(65535, max(0, int(((dx + bound) / span) * 65535.0)))
+            qy = min(65535, max(0, int(((dy + bound) / span) * 65535.0)))
+            indexed.append((_morton2d(qx, qy), dx, dy))
+        indexed.sort(key=lambda item: item[0])
+
+        for i, (_, dx, dy) in enumerate(indexed):
+            table[v, i, 0] = dx
+            table[v, i, 1] = dy
+
+    return table
+
+
+def build_qmc_offset_table(
+    n_samples: int,
+    sigma_filter: float,
+    n_variants: int = 64,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Return a [n_variants, n_samples, 2] Morton-sorted QMC filter offset table."""
+    sigma_key = round(max(float(sigma_filter), 0.0), 4)
+    cpu_table = _cached_qmc_table(int(n_samples), sigma_key, int(n_variants))
+    if device is not None and device.type != "cpu":
+        return cpu_table.to(device=device, non_blocking=True)
+    return cpu_table

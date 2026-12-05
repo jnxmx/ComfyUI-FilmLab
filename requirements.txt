@@ -1,0 +1,4 @@
+torch>=2.1.0
+# Optional GPU accelerators (automatically detected at runtime):
+# - triton>=3.0.0 (Linux/Windows zero-compiler JIT GPU kernel)
+# - NVIDIA CUDA Toolkit 12.8-13.2 + C++ compiler (native sm_86/sm_89/sm_120 CUDA C++ kernel)
