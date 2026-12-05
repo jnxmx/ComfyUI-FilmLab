@@ -589,20 +589,21 @@ def run_film_pipeline_streaming(
                 if use_physical_color:
                     x_pre_color = x
                     e_emulsion = apply_spectral_capture(x, stock)
-                    u_dens = exposure_to_normalized_density(
+                    u_dens_clean = exposure_to_normalized_density(
                         e_emulsion, stock, shadow_toe_offset=shadow_toe_offset
                     )
-                    u_dens = apply_dir_couplers_and_adjacency(
-                        u_dens,
+                    u_dens_clean = apply_dir_couplers_and_adjacency(
+                        u_dens_clean,
                         stock,
                         px_per_um=px_per_um_local,
                         dir_strength=dir_strength,
                         edge_strength=dir_strength,
                     )
 
-                    if enable_grain and float(grain_strength) > 1e-6:
-                        u_dens = render_stochastic_grain(
-                            u_dens,
+                    has_grain = enable_grain and float(grain_strength) > 1e-6
+                    if has_grain:
+                        u_dens_grained = render_stochastic_grain(
+                            u_dens_clean,
                             grain_radius=eff_radius,
                             grain_dev=grain_dev,
                             sigma_filter=sigma_filter,
@@ -620,25 +621,56 @@ def run_film_pipeline_streaming(
                             reference_frame_width=ref_w,
                             cloud_kappa=eff_kappa,
                         )
+                    else:
+                        u_dens_grained = u_dens_clean
 
-                    x_film = apply_spectral_readout(
-                        u_dens,
-                        stock,
-                        readout_mode=readout_mode,
-                        warmth=warmth,
-                    )
+                    def _finalize_stock_readout(u_in: torch.Tensor) -> torch.Tensor:
+                        y = apply_spectral_readout(
+                            u_in,
+                            stock,
+                            readout_mode=readout_mode,
+                            warmth=warmth,
+                        )
+                        if not stock.bw:
+                            # Apply stock-specific dye matrix & subtractive optical density richness
+                            mat = y.new_tensor(stock.matrix)
+                            y = torch.einsum("ij,bjhw->bihw", mat, y).clamp(min=0.0)
+                            eff_sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
+                            if abs(eff_sub_sat) > 1e-5:
+                                y = apply_subtractive_saturation(y, eff_sub_sat)
+                            # Stock-specific highlight warmth & shadow coolth split-tone
+                            hi_w = stock.highlight_warmth
+                            sh_c = stock.shadow_coolth
+                            if abs(hi_w) > 1e-5 or abs(sh_c) > 1e-5:
+                                luma_y = (
+                                    0.2126 * y[:, 0:1] + 0.7152 * y[:, 1:2] + 0.0722 * y[:, 2:3]
+                                ).clamp(0.0, 1.0)
+                                hi_m = luma_y * luma_y
+                                sh_m = (1.0 - luma_y) * (1.0 - luma_y)
+                                sr = 1.0 + hi_w * hi_m - sh_c * sh_m
+                                sg = torch.ones_like(luma_y)
+                                sb = 1.0 - hi_w * hi_m + sh_c * sh_m
+                                y = (y * torch.cat([sr, sg, sb], dim=1)).clamp(min=0.0)
+                        eff_lift = stock.black_lift + float(black_lift_offset)
+                        if abs(eff_lift) > 1e-5:
+                            y = y * (1.0 - eff_lift) + eff_lift
+                        return y.clamp(min=0.0)
 
-                    if abs(float(subtractive_sat_offset)) > 1e-5 and not stock.bw:
-                        x_film = apply_subtractive_saturation(x_film, float(subtractive_sat_offset))
-
-                    eff_lift = stock.black_lift + float(black_lift_offset)
-                    if abs(eff_lift) > 1e-5:
-                        x_film = x_film * (1.0 - eff_lift) + eff_lift
+                    x_film_grained = _finalize_stock_readout(u_dens_grained)
 
                     if abs(float(color_strength) - 1.0) > 1e-5:
-                        x = (x_pre_color + float(color_strength) * (x_film - x_pre_color)).clamp(min=0.0)
+                        # Decouple color_strength from grain_strength: blend only the clean color grade,
+                        # then re-inject 100% of the physical density-domain grain delta!
+                        if has_grain:
+                            x_film_clean = _finalize_stock_readout(u_dens_clean)
+                            grain_delta = x_film_grained - x_film_clean
+                        else:
+                            x_film_clean = x_film_grained
+                            grain_delta = 0.0
+                        x_graded = x_pre_color + float(color_strength) * (x_film_clean - x_pre_color)
+                        x = (x_graded + grain_delta).clamp(min=0.0)
                     else:
-                        x = x_film
+                        x = x_film_grained
                 else:
                     if enable_grain and float(grain_strength) > 1e-6:
                         x = render_stochastic_grain(

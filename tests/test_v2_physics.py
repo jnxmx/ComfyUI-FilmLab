@@ -189,3 +189,96 @@ def test_cinestill_800t_remjet_off_stronger_halation_and_log_io():
     assert out_2383.shape == img.shape
     assert torch.isfinite(out_2383).all()
     assert out_2383.min().item() >= 0.0 and out_2383.max().item() <= 1.0
+
+
+def test_color_strength_does_not_mute_grain_strength():
+    """Lowering color_strength from 1.0 to 0.25 must NOT suppress grain_strength variance."""
+    img = torch.full((1, 64, 64, 3), 0.45, dtype=torch.float32)
+    common = dict(
+        film_stock="Kodak Vision3 500T",
+        readout_mode="Scanner (Direct)",
+        enable_halation_gate=False,
+        enable_film_color=True,
+        enable_grain=True,
+        grain_strength=1.0,
+        grain_radius=0.25,
+        quality="fast",
+        dither="Off",
+        seed=99,
+        backend="pytorch",
+    )
+    out_full = run_film_pipeline_streaming(img, color_strength=1.0, **common)
+    out_low = run_film_pipeline_streaming(img, color_strength=0.25, **common)
+    std_full = out_full.std().item()
+    std_low = out_low.std().item()
+    assert std_full > 0.03
+    assert std_low > 0.75 * std_full, f"color_strength=0.25 muted grain: {std_low:.4f} vs {std_full:.4f}"
+
+
+@pytest.mark.parametrize("readout_mode", READOUT_MODES)
+def test_readout_modes_preserve_rich_chroma_and_contrast(readout_mode: str):
+    """Readout modes must preserve rich saturation and full tonal contrast without washing out."""
+    img = torch.zeros((1, 32, 64, 3), dtype=torch.float32)
+    img[:, :, 0:16, :] = 0.08  # Shadow
+    img[:, :, 16:32, :] = 0.94  # Highlight
+    img[:, :, 32:48, 0] = 0.85  # Saturated red
+    img[:, :, 32:48, 1] = 0.20
+    img[:, :, 32:48, 2] = 0.15
+    img[:, :, 48:64, 0] = 0.15  # Saturated blue
+    img[:, :, 48:64, 1] = 0.30
+    img[:, :, 48:64, 2] = 0.85
+
+    out = run_film_pipeline_streaming(
+        img,
+        film_stock="Kodak Vision3 500T",
+        readout_mode=readout_mode,
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        color_strength=1.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    shadow_l = out[:, :, 2:14, :].mean().item()
+    hi_l = out[:, :, 18:30, :].mean().item()
+    assert (hi_l - shadow_l) > 0.65, f"{readout_mode}: washed-out contrast {shadow_l:.3f}..{hi_l:.3f}"
+
+    red_patch = out[:, :, 34:46, :].mean(dim=(0, 1, 2))
+    chroma_red = (red_patch.max() - red_patch.min()).item()
+    assert chroma_red > 0.45, f"{readout_mode}: washed-out red chroma {chroma_red:.3f}"
+
+
+def test_all_film_stocks_produce_distinct_colorimetry():
+    """Each film stock must produce a measurably distinct color/tonal signature."""
+    gen = torch.Generator().manual_seed(12)
+    img = torch.rand((1, 32, 32, 3), generator=gen, dtype=torch.float32) * 0.8 + 0.1
+    stocks = [
+        "Kodak Vision3 500T",
+        "Kodak Portra 400",
+        "Fujifilm Eterna 250D",
+        "Kodak Ektachrome E100",
+        "Kodak Tri-X 400 (B&W)",
+        "Ilford HP5 Plus (B&W)",
+    ]
+    outputs = {}
+    for s in stocks:
+        outputs[s] = run_film_pipeline_streaming(
+            img,
+            film_stock=s,
+            readout_mode="Scanner (Direct)",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=1.0,
+            dither="Off",
+            backend="pytorch",
+        )
+    # Pairwise difference between distinct color stocks should be clearly measurable
+    diff_v3_eterna = (outputs["Kodak Vision3 500T"] - outputs["Fujifilm Eterna 250D"]).abs().mean().item()
+    diff_v3_portra = (outputs["Kodak Vision3 500T"] - outputs["Kodak Portra 400"]).abs().mean().item()
+    diff_v3_e100 = (outputs["Kodak Vision3 500T"] - outputs["Kodak Ektachrome E100"]).abs().mean().item()
+    diff_bw = (outputs["Kodak Tri-X 400 (B&W)"] - outputs["Ilford HP5 Plus (B&W)"]).abs().mean().item()
+    assert diff_v3_eterna > 0.008
+    assert diff_v3_portra > 0.008
+    assert diff_v3_e100 > 0.02
+    assert diff_bw > 0.005

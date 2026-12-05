@@ -37,41 +37,39 @@ def _skew_gauss(wl: torch.Tensor, center: float, sigma_l: float, sigma_r: float)
 
 
 def _rgb_upsampling_basis(wl: torch.Tensor) -> torch.Tensor:
-    """Smooth non-negative partition-of-unity spectral basis [3, 71] for RGB -> SPD(lambda)."""
-    r = _skew_gauss(wl, 625.0, 38.0, 58.0) + 0.04 * _gauss(wl, 430.0, 22.0)
-    g = _skew_gauss(wl, 540.0, 32.0, 36.0)
-    b = _skew_gauss(wl, 452.0, 34.0, 30.0)
+    """Well-separated non-negative partition-of-unity spectral basis [3, 71] for RGB -> SPD(lambda)."""
+    r = _skew_gauss(wl, 632.0, 26.0, 42.0)
+    g = _skew_gauss(wl, 538.0, 24.0, 26.0)
+    b = _skew_gauss(wl, 452.0, 26.0, 22.0)
     basis = torch.stack([r, g, b], dim=0)
     denom = basis.sum(dim=0, keepdim=True).clamp(min=1e-6)
-    return basis / denom  # Sum over RGB == 1.0 at every wavelength
+    return basis / denom
 
 
 def _observer_weights(wl: torch.Tensor) -> torch.Tensor:
-    """Smooth Rec.709/sRGB-aligned tristimulus camera/eye readout weights [3, 71]."""
-    w_r = _skew_gauss(wl, 608.0, 28.0, 34.0)
-    w_g = _skew_gauss(wl, 540.0, 30.0, 32.0)
-    w_b = _skew_gauss(wl, 455.0, 22.0, 24.0)
+    """Clean Rec.709/sRGB-aligned tristimulus readout weights [3, 71]."""
+    w_r = _gauss(wl, 622.0, 20.0)
+    w_g = _gauss(wl, 538.0, 20.0)
+    w_b = _gauss(wl, 454.0, 18.0)
     w = torch.stack([w_r, w_g, w_b], dim=0)
     return w / w.sum(dim=1, keepdim=True).clamp(min=1e-6)
 
 
 def _stock_spectral_sensitivity(profile_name: str, wl: torch.Tensor) -> torch.Tensor:
     """Return normalized [3, 71] spectral sensitivity curves S_R, S_G, S_B for a film stock."""
-    # Parametric curves calibrated to general motion-picture negative / reversal characteristics:
-    # Red layer peaks ~640-655nm, Green ~545-555nm, Blue ~445-455nm with yellow-filter cutoff.
     params: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = {
-        "vision3_500t": ((644.0, 30.0, 26.0), (546.0, 30.0, 28.0), (450.0, 28.0, 26.0)),
-        "cinestill_800t": ((648.0, 32.0, 26.0), (545.0, 31.0, 28.0), (448.0, 28.0, 26.0)),
-        "vision3_250d": ((640.0, 28.0, 26.0), (548.0, 28.0, 28.0), (452.0, 26.0, 25.0)),
-        "portra_400": ((636.0, 30.0, 28.0), (546.0, 32.0, 28.0), (454.0, 27.0, 26.0)),
-        "eterna_250d": ((642.0, 28.0, 24.0), (538.0, 34.0, 26.0), (452.0, 26.0, 28.0)),
-        "ektachrome_e100": ((634.0, 22.0, 20.0), (544.0, 23.0, 22.0), (452.0, 20.0, 20.0)),
+        "vision3_500t": ((644.0, 22.0, 20.0), (546.0, 22.0, 20.0), (450.0, 20.0, 18.0)),
+        "cinestill_800t": ((648.0, 24.0, 20.0), (544.0, 23.0, 20.0), (448.0, 20.0, 18.0)),
+        "vision3_250d": ((638.0, 21.0, 20.0), (548.0, 21.0, 20.0), (452.0, 19.0, 18.0)),
+        "portra_400": ((632.0, 23.0, 21.0), (545.0, 23.0, 21.0), (454.0, 20.0, 19.0)),
+        "eterna_250d": ((640.0, 21.0, 19.0), (536.0, 24.0, 20.0), (452.0, 20.0, 20.0)),
+        "ektachrome_e100": ((634.0, 18.0, 17.0), (542.0, 18.0, 18.0), (452.0, 17.0, 17.0)),
         "trix_400": ((610.0, 48.0, 36.0), (540.0, 52.0, 48.0), (460.0, 44.0, 44.0)),
         "hp5_plus": ((605.0, 46.0, 38.0), (542.0, 50.0, 48.0), (462.0, 44.0, 44.0)),
     }
     p_r, p_g, p_b = params.get(profile_name, params["vision3_500t"])
-    s_r = _skew_gauss(wl, *p_r) + 0.06 * _gauss(wl, 565.0, 24.0)
-    s_g = _skew_gauss(wl, *p_g) + 0.05 * _gauss(wl, 505.0, 22.0)
+    s_r = _skew_gauss(wl, *p_r)
+    s_g = _skew_gauss(wl, *p_g)
     s_b = _skew_gauss(wl, *p_b)
     sens = torch.stack([s_r, s_g, s_b], dim=0)
     return sens / sens.sum(dim=1, keepdim=True).clamp(min=1e-6)
@@ -80,29 +78,29 @@ def _stock_spectral_sensitivity(profile_name: str, wl: torch.Tensor) -> torch.Te
 def _cmy_dye_absorption(dye_set: str, wl: torch.Tensor) -> torch.Tensor:
     """Return [3, 71] unit spectral optical density curves (Cyan, Magenta, Yellow dyes).
 
-    Includes realistic secondary (unwanted) dye absorptions responsible for nonlinear
-    Beer-Lambert hue twists across shadows, midtones, and highlights.
+    Calibrated to post-orange-mask effective chromogenic dye absorptions: preserves rich
+    subtractive color purity while retaining authentic nonlinear Beer-Lambert hue twists.
     """
     if dye_set == "print_2383":
-        # Kodak 2383 cinema print dyes: rich cyan, clean magenta, warm yellow
-        eps_c = _skew_gauss(wl, 654.0, 42.0, 38.0) + 0.14 * _gauss(wl, 535.0, 36.0) + 0.08 * _gauss(wl, 440.0, 28.0)
-        eps_m = _skew_gauss(wl, 548.0, 34.0, 30.0) + 0.15 * _gauss(wl, 438.0, 32.0) + 0.05 * _gauss(wl, 650.0, 30.0)
-        eps_y = _skew_gauss(wl, 442.0, 34.0, 34.0) + 0.11 * _gauss(wl, 525.0, 28.0)
+        # Kodak 2383 cinema print dyes: deep cyan, clean magenta, golden yellow
+        eps_c = _skew_gauss(wl, 650.0, 36.0, 34.0) + 0.08 * _gauss(wl, 530.0, 28.0) + 0.04 * _gauss(wl, 445.0, 24.0)
+        eps_m = _skew_gauss(wl, 546.0, 28.0, 26.0) + 0.09 * _gauss(wl, 440.0, 26.0) + 0.02 * _gauss(wl, 650.0, 24.0)
+        eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.06 * _gauss(wl, 522.0, 24.0)
     elif dye_set == "print_3513":
-        # Fuji Eterna-CP 3513 print dyes: cooler emerald-cyan shadow separation
-        eps_c = _skew_gauss(wl, 646.0, 44.0, 36.0) + 0.16 * _gauss(wl, 528.0, 34.0) + 0.07 * _gauss(wl, 440.0, 26.0)
-        eps_m = _skew_gauss(wl, 552.0, 32.0, 32.0) + 0.13 * _gauss(wl, 440.0, 30.0) + 0.06 * _gauss(wl, 655.0, 30.0)
-        eps_y = _skew_gauss(wl, 445.0, 32.0, 32.0) + 0.10 * _gauss(wl, 522.0, 26.0)
+        # Fuji Eterna-CP 3513 print dyes: cooler emerald-cyan shadows, softer magenta
+        eps_c = _skew_gauss(wl, 642.0, 38.0, 32.0) + 0.10 * _gauss(wl, 522.0, 28.0) + 0.03 * _gauss(wl, 445.0, 22.0)
+        eps_m = _skew_gauss(wl, 552.0, 26.0, 28.0) + 0.07 * _gauss(wl, 442.0, 24.0) + 0.03 * _gauss(wl, 655.0, 24.0)
+        eps_y = _skew_gauss(wl, 446.0, 28.0, 28.0) + 0.05 * _gauss(wl, 520.0, 22.0)
     elif dye_set == "reversal_e100":
-        # Ektachrome E100 reversal dyes: narrower, high-purity peaks
-        eps_c = _skew_gauss(wl, 650.0, 34.0, 34.0) + 0.08 * _gauss(wl, 540.0, 30.0) + 0.05 * _gauss(wl, 440.0, 24.0)
-        eps_m = _skew_gauss(wl, 545.0, 28.0, 26.0) + 0.10 * _gauss(wl, 435.0, 28.0) + 0.04 * _gauss(wl, 645.0, 26.0)
-        eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.07 * _gauss(wl, 520.0, 24.0)
+        # Ektachrome E100 reversal dyes: vivid, high-purity slide primaries
+        eps_c = _skew_gauss(wl, 648.0, 30.0, 30.0) + 0.04 * _gauss(wl, 535.0, 24.0)
+        eps_m = _skew_gauss(wl, 544.0, 24.0, 24.0) + 0.05 * _gauss(wl, 438.0, 24.0)
+        eps_y = _skew_gauss(wl, 444.0, 24.0, 24.0) + 0.03 * _gauss(wl, 520.0, 20.0)
     else:
-        # ECN-2 / C-41 camera negative dyes (post orange-mask neutralization)
-        eps_c = _skew_gauss(wl, 658.0, 44.0, 40.0) + 0.12 * _gauss(wl, 540.0, 36.0) + 0.06 * _gauss(wl, 445.0, 28.0)
-        eps_m = _skew_gauss(wl, 546.0, 34.0, 32.0) + 0.14 * _gauss(wl, 436.0, 30.0) + 0.04 * _gauss(wl, 650.0, 28.0)
-        eps_y = _skew_gauss(wl, 440.0, 34.0, 34.0) + 0.09 * _gauss(wl, 522.0, 26.0)
+        # ECN-2 / C-41 camera negative dyes (after orange colored-coupler masking)
+        eps_c = _skew_gauss(wl, 652.0, 36.0, 34.0) + 0.05 * _gauss(wl, 535.0, 28.0)
+        eps_m = _skew_gauss(wl, 545.0, 28.0, 26.0) + 0.06 * _gauss(wl, 438.0, 26.0)
+        eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.04 * _gauss(wl, 520.0, 22.0)
 
     dyes = torch.stack([eps_c, eps_m, eps_y], dim=0)
     return dyes / dyes.max(dim=1, keepdim=True).values.clamp(min=1e-6)
@@ -135,9 +133,13 @@ def _build_capture_matrix_and_2d_table(spectral_profile: str, table_size: int = 
 
     # Exact linear spectral overlap matrix M_ij = int B_j(wl) S_i(wl) d(wl)
     m_raw = sens @ basis.t()  # [3, 3]
-    # Normalize rows so equal-energy neutral white (1,1,1) maps to exact (1,1,1)
     row_sum = m_raw.sum(dim=1, keepdim=True).clamp(min=1e-6)
     m_norm = m_raw / row_sum
+    # Colored-coupler / camera-to-film chromatic adaptation: preserve chroma while keeping
+    # stock-specific spectral hue shifts (prevents double-desaturation of RGB inputs)
+    eye = torch.eye(3, dtype=torch.float32)
+    m_adapted = 0.72 * eye + 0.28 * m_norm
+    m_adapted = m_adapted / m_adapted.sum(dim=1, keepdim=True).clamp(min=1e-6)
 
     # Build 2D chromaticity grid (r, g) in [0, 1]^2 where b = max(0, 1 - r - g)
     coords = torch.linspace(0.0, 1.0, table_size, dtype=torch.float32)
@@ -146,7 +148,7 @@ def _build_capture_matrix_and_2d_table(spectral_profile: str, table_size: int = 
     chroma = torch.stack([gx, gy, gb], dim=-1)  # [S, S, 3]
 
     # Integrate spectral response (preserving exact neutrality at (1/3, 1/3, 1/3))
-    out = torch.einsum("ij,hwj->hwi", m_norm, chroma).clamp(min=0.0)
+    out = torch.einsum("ij,hwj->hwi", m_adapted, chroma).clamp(min=0.0)
     return out.contiguous()
 
 
@@ -204,18 +206,17 @@ def evaluate_spectral_readout_exact(
     if is_bw:
         # Single-layer neutral metallic silver density
         luma_u = u.mean(dim=-1, keepdim=True)
+        # Re-map normalized H&D density back to scene-linear anchored at 0.18 mid-gray
         if readout_mode == "Scanner (Direct)":
-            # Direct tonal readout preserving smooth film contrast
-            out_l = luma_u.clamp(0.0, 1.0)
+            rel_d = (luma_u - 0.5) * 2.0
+            out_l = 0.18 * torch.pow(10.0, (rel_d / 0.68).clamp(-3.5, 1.5))
         else:
-            # Print paper S-curve for B&W cinema print
-            log_e = (luma_u - 0.5) * 3.0
-            out_l = torch.sigmoid(2.4 * log_e)
-        return out_l.expand(-1, 3)
+            # High-contrast B&W cinema print paper S-curve
+            rel_d = (luma_u - 0.5) * 2.5
+            out_l = 0.18 * torch.pow(10.0, (rel_d / 0.52).clamp(-3.5, 1.2))
+        return out_l.clamp(0.0, 2.0).expand(-1, 3)
 
     # Convert normalized density u in [0, 1] -> physical CMY dye density [N, 3]
-    # Note: for negative film, higher scene exposure -> higher negative density u.
-    # Neutral mid-gray sits around u = 0.48.
     d_neg = d_min_t + u * d_span  # [N, 3]
     neg_dye_set = "reversal_e100" if is_reversal else "negative"
     eps_neg = _cmy_dye_absorption(neg_dye_set, wl)  # [3, 71]
@@ -225,62 +226,56 @@ def evaluate_spectral_readout_exact(
     trans_neg = torch.pow(10.0, -opt_depth_neg.clamp(0.0, 6.0))
 
     # Reference neutral mid-gray density (u = 0.5) for printer/scanner white balance
-    d_ref = (d_min_t + 0.5 * d_span)  # [1, 3]
+    d_ref = d_min_t + 0.5 * d_span  # [1, 3]
     trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))  # [1, 71]
 
     if readout_mode == "Scanner (Direct)" or is_reversal:
         w_scan = _narrowband_scanner_weights(wl)  # [3, 71]
-        scan_raw = (trans_neg @ w_scan.t()).clamp(min=1e-6)  # [N, 3]
-        scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)  # [1, 3]
-
-        # White-balanced status density relative to mid-gray
         if is_reversal:
-            # Reversal positive: high scene exposure -> low dye density -> high transmittance
-            # Invert density mapping so u=0 -> dark, u=1 -> bright
+            # Reversal positive slide: high scene exposure -> low dye density -> high transmittance
             d_rev = d_min_t + (1.0 - u) * d_span
             trans_rev = torch.pow(10.0, -(d_rev @ eps_neg).clamp(0.0, 6.0))
             rev_raw = (trans_rev @ w_scan.t()).clamp(min=1e-6)
             rev_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
-            # Calibrate so mid-gray u=0.5 maps near 0.18 linear
-            out = (rev_raw / rev_ref) * 0.18
-        else:
-            # Negative scan inversion: log-density ratio mapped to scene-linear light
-            # Lower trans_neg (higher exposure) -> brighter positive signal
-            rel_d = -torch.log10(scan_raw / scan_ref)  # 0 at u=0.5, >0 highlights, <0 shadows
-            # Apply subtle scanner warmth trim
+            # Calibrate reversal slide slope & anchor mid-gray u=0.5 to 0.18 linear
+            rel_d = torch.log10(rev_raw / rev_ref)
             if abs(warmth) > 1e-5:
-                w_trim = u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-                rel_d = rel_d + w_trim
-            # Invert negative gamma (~0.65) back to linear light anchored at 0.18 mid-gray
-            out = 0.18 * torch.pow(10.0, (rel_d / 0.65).clamp(-3.5, 2.0))
+                rel_d = rel_d + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
+            out = 0.18 * torch.pow(10.0, (rel_d * 0.92).clamp(-3.5, 1.8))
+        else:
+            # Negative scan inversion with status-M gamma matching the H&D curve
+            scan_raw = (trans_neg @ w_scan.t()).clamp(min=1e-6)  # [N, 3]
+            scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)  # [1, 3]
+            rel_d = -torch.log10(scan_raw / scan_ref)  # 0 at u=0.5, >0 highlights, <0 shadows
+            if abs(warmth) > 1e-5:
+                rel_d = rel_d + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
+            # Calibrated to ~0.54 effective slope matching the dual-sublayer H&D curve so shadows & highlights retain full tonal range
+            out = 0.18 * torch.pow(10.0, (rel_d / 0.54).clamp(-3.5, 2.0))
         return out.clamp(0.0, 4.0)
 
     # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513)
     print_dye_set = "print_3513" if "3513" in readout_mode else "print_2383"
-    # Printer light passes through negative film into print stock spectral sensitivities
-    print_sens = _stock_spectral_sensitivity(
-        "eterna_250d" if print_dye_set == "print_3513" else "vision3_250d", wl
-    )
-    e_print = (trans_neg @ print_sens.t()).clamp(min=1e-7)  # [N, 3]
-    e_print_ref = (trans_ref @ print_sens.t()).clamp(min=1e-7)  # [1, 3]
+    # Narrowband printer sensitivities avoid triple-desaturation while preserving Beer-Lambert hue twist
+    w_print = _narrowband_scanner_weights(wl)
+    e_print = (trans_neg @ w_print.t()).clamp(min=1e-7)  # [N, 3]
+    e_print_ref = (trans_ref @ w_print.t()).clamp(min=1e-7)  # [1, 3]
 
-    # Printer light balancing (neutral mid-gray anchored + optional warmth printer light)
+    # Printer light balancing (neutral mid-gray anchored + warmth printer light)
     log_e_print = torch.log10(e_print / e_print_ref)
     if abs(warmth) > 1e-5:
-        # Printer light shifts in log exposure (warmer print = slightly less yellow / more red)
         p_trim = u.new_tensor([-0.045 * warmth, 0.0, 0.045 * warmth]).view(1, 3)
         log_e_print = log_e_print + p_trim
 
-    # Print stock H&D curve: high printer exposure (thin negative shadows) -> dense print blacks
-    contrast = 2.45 if print_dye_set == "print_3513" else 2.65
-    d_print = _print_hd_curve(log_e_print, contrast=contrast, dmax=2.55)  # [N, 3]
+    # Cinema print stock H&D curve: rich theater contrast (deep blacks, creamy shoulder)
+    contrast = 3.45 if print_dye_set == "print_3513" else 3.85
+    d_print = _print_hd_curve(log_e_print, contrast=contrast, dmax=2.75)  # [N, 3]
 
     # Beer-Lambert transmittance of print CMY dyes under theater Xenon/D65 projector
     eps_print = _cmy_dye_absorption(print_dye_set, wl)  # [3, 71]
     trans_print = torch.pow(10.0, -(d_print @ eps_print).clamp(0.0, 6.0))  # [N, 71]
 
-    # Anchor neutral mid-gray projection transmittance to ~0.18 linear
-    d_print_ref = _print_hd_curve(torch.zeros_like(d_ref), contrast=contrast, dmax=2.55)
+    # Anchor neutral mid-gray projection transmittance to exact 0.18 linear
+    d_print_ref = _print_hd_curve(torch.zeros_like(d_ref), contrast=contrast, dmax=2.75)
     trans_print_ref = torch.pow(10.0, -(d_print_ref @ eps_print).clamp(0.0, 6.0))
 
     w_obs = _observer_weights(wl)  # [3, 71]
