@@ -145,9 +145,9 @@ def apply_frieser_turbidity(
 ) -> torch.Tensor:
     """Heinz Frieser multi-layer emulsion turbidity PSF in linear exposure [B, 3, H, W].
 
-    Each emulsion layer (Red deepest > Green middle > Blue top) preserves a sharp
-    unscattered Dirac core plus an exponential-tail 3-scale scatter halo, matching
-    Frieser's Lorentzian MTF without digital Gaussian mush.
+    Calibrated to real motion-picture emulsion MTF (~35-45 cy/mm at 50% response):
+    each layer (Red deepest > Green middle > Blue top) retains a sharp unscattered
+    Dirac core plus a 3-scale exponential-tail scatter halo without digital Gaussian mush.
     """
     s = max(float(strength), 0.0)
     if s <= 1e-5 or linear_bchw.shape[1] != 3:
@@ -155,23 +155,24 @@ def apply_frieser_turbidity(
 
     out_channels = []
     # 3-scale exponential/Bessel-K0 approximation ratios & weights
-    scale_mults = (0.45, 1.35, 3.20)
-    scale_wts = (0.46, 0.34, 0.20)
+    scale_mults = (0.55, 1.65, 4.00)
+    scale_wts = (0.42, 0.36, 0.22)
 
     for ci in range(3):
         ch = linear_bchw[:, ci : ci + 1]
-        ell_px = float(turbidity_um[ci]) * float(px_per_um) * s
-        if ell_px <= 0.08:
+        # 2.2x physical emulsion+gate MTF calibration so 50% MTF matches ~35-45 cy/mm datasheets
+        ell_px = float(turbidity_um[ci]) * 2.2 * float(px_per_um) * s
+        if ell_px <= 0.02:
             out_channels.append(ch)
             continue
 
-        # Effective scattered weight scales smoothly with strength
-        base_scatter = 1.0 - min(max(float(unscattered_frac[ci]), 0.1), 0.98)
-        w_scat = min(base_scatter * min(s, 1.5), 0.88)
+        # Smooth physical scattering weight: 0 at s=0, base_scatter at s=1.0, up to 0.92 at high s
+        unscat = min(max(float(unscattered_frac[ci]), 0.15), 0.95)
+        w_scat = min(1.0 - (unscat ** (1.35 * s)), 0.92)
 
         halo = torch.zeros_like(ch)
         for mult, wt in zip(scale_mults, scale_wts):
-            sigma = min(max(ell_px * mult, 0.35), 10.0)
+            sigma = min(max(ell_px * mult, 0.35), 14.0)
             halo = halo + wt * _separable_gaussian_blur(ch, sigma)
 
         out_channels.append((1.0 - w_scat) * ch + w_scat * halo)

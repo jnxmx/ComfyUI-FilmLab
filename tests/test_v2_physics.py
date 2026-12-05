@@ -108,7 +108,7 @@ def test_spectral_3d_lut_matches_direct_71_wavelength_integral(readout_mode: str
 
 
 def test_frieser_layer_turbidity_red_wider_than_blue():
-    """Frieser emulsion turbidity scatters deepest Red layer wider than top Blue layer."""
+    """Frieser emulsion turbidity scatters deepest Red layer wider (larger RMS PSF radius) than Green & Blue."""
     impulse = torch.zeros((1, 3, 65, 65), dtype=torch.float32)
     impulse[:, :, 32, 32] = 1.0
     stock = FILM_STOCK_PRESETS["Kodak Vision3 500T"]
@@ -120,11 +120,14 @@ def test_frieser_layer_turbidity_red_wider_than_blue():
         px_per_um=px_per_um,
         strength=1.0,
     )
-    # Energy spread 3px away from center should be strictly R > G > B
-    r_halo = out[0, 0, 32, 35].item()
-    g_halo = out[0, 1, 32, 35].item()
-    b_halo = out[0, 2, 32, 35].item()
-    assert r_halo > g_halo > b_halo > 0.0, f"Expected R > G > B scatter, got {(r_halo, g_halo, b_halo)}"
+    coords = torch.arange(65, dtype=torch.float32) - 32.0
+    gy, gx = torch.meshgrid(coords, coords, indexing="ij")
+    r2 = gx * gx + gy * gy
+    rms = [
+        torch.sqrt((out[0, c] * r2).sum() / out[0, c].sum().clamp(min=1e-8)).item()
+        for c in range(3)
+    ]
+    assert rms[0] > rms[1] > rms[2] > 0.5, f"Expected RMS radius R > G > B, got {rms}"
 
 
 def test_dir_couplers_eberhard_edge_and_neutral_gray():
