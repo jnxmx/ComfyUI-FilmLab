@@ -179,9 +179,20 @@ def render_preview_tensor(
         be = str(p.get("backend", backend))
 
         if node_class == "FilmLabEmulation":
-            opt_cfg = OPTICS_PRESETS.get(str(p.get("optics_preset", "Custom (Manual)")), {})
+            preset_name = str(p.get("optics_preset", "Custom (Manual)"))
+            opt_cfg = OPTICS_PRESETS.get(preset_name, {})
+            opt_def = OPTICS_PRESETS["Modern Cinema (Clean)"]
+
             def _opt(key: str, default: Any) -> Any:
-                return p[key] if key in p else opt_cfg.get(key, default)
+                if key not in p:
+                    return opt_cfg.get(key, default)
+                cur_val = p[key]
+                if not opt_cfg or preset_name == "Modern Cinema (Clean)":
+                    return cur_val
+                def_val = opt_def.get(key, default)
+                if isinstance(def_val, str):
+                    return opt_cfg[key] if cur_val == def_val else cur_val
+                return opt_cfg[key] if abs(float(cur_val) - float(def_val)) < 1e-6 else cur_val
 
             out_patch = run_film_pipeline_streaming(
                 patch,

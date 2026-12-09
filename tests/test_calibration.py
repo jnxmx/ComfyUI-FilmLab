@@ -8,10 +8,11 @@ import pytest
 import torch
 
 from film_lab.chemistry import exposure_to_normalized_density
-from film_lab.color_srgb import from_linear, to_linear
+from film_lab.color_srgb import apply_subtractive_saturation, from_linear, to_linear
 from film_lab.dispatch import run_film_pipeline_streaming
 from film_lab.optics import OPTICS_PRESET_NAMES, OPTICS_PRESETS
 from film_lab.presets import FILM_FORMAT_SPECS, FILM_STOCK_PRESETS, get_film_format_spec
+from film_lab.preview_api import render_preview_tensor
 from film_lab.spectral import READOUT_MODES, evaluate_spectral_readout_exact
 
 
@@ -146,3 +147,51 @@ def test_all_optics_presets_execute_and_differentiate():
     corner_vintage = outputs["Vintage 1970s Prime"][:, 2, 2, :].mean().item()
     corner_modern = outputs["Modern Cinema (Clean)"][:, 2, 2, :].mean().item()
     assert corner_vintage < corner_modern - 0.01, f"Vintage vignette not darkening corner ({corner_vintage:.4f} vs {corner_modern:.4f})"
+
+
+def test_saturated_red_preserves_crimson_hue_without_orange_brown_shift():
+    """Saturated red flower tones keep pure crimson hue without Jakob-Hanika violet leak or subtractive blowout."""
+    red_srgb = torch.tensor([0.75, 0.02, 0.02], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 32, 32, 3).contiguous()
+    out = run_film_pipeline_streaming(
+        red_srgb,
+        film_stock="Kodak Vision3 500T",
+        readout_mode="Scanner (Direct)",
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        dither="Off",
+        backend="pytorch",
+    )
+    r, g, b = out[0, 16, 16].tolist()
+    assert r > 0.70, f"Red too dim/muddy: {[r, g, b]}"
+    assert g < 0.05, f"Red shifted orange-brown (G={g:.3f}): {[r, g, b]}"
+    assert b < 0.05, f"Red shifted magenta (B={b:.3f}): {[r, g, b]}"
+
+    # Direct subtractive saturation guard: zero minor channels never blow up dominant primary
+    lin_pure_r = torch.tensor([0.65, 0.0, 0.0], dtype=torch.float32).view(1, 3, 1, 1)
+    sat_out = apply_subtractive_saturation(lin_pure_r, 0.30)
+    assert sat_out[0, 0, 0, 0].item() <= 0.651, f"Subtractive sat blew up pure primary: {sat_out.flatten().tolist()}"
+
+
+def test_preview_respects_optics_preset_even_when_sliders_at_default():
+    """Preview API must apply Night Neon halation/diffusion even if UI sliders still carry default values."""
+    img = torch.full((1, 64, 64, 3), 0.15, dtype=torch.float32)
+    img[:, 24:40, 24:40, :] = 0.94
+
+    prev_modern, _, _ = render_preview_tensor(
+        img,
+        node_class="FilmLabEmulation",
+        params={"optics_preset": "Modern Cinema (Clean)", "enable_grain": False, "halation_strength": 0.28, "diffusion_strength": 0.0},
+        mode="fit",
+        backend="pytorch",
+    )
+    prev_neon, _, _ = render_preview_tensor(
+        img,
+        node_class="FilmLabEmulation",
+        params={"optics_preset": "Night Neon (Heavy Halation)", "enable_grain": False, "halation_strength": 0.28, "diffusion_strength": 0.0},
+        mode="fit",
+        backend="pytorch",
+    )
+    halo_modern = prev_modern[:, 14:20, 24:40, 0].mean().item()
+    halo_neon = prev_neon[:, 14:20, 24:40, 0].mean().item()
+    assert halo_neon > halo_modern + 0.05, f"Preview ignored optics_preset halation ({halo_neon:.4f} vs {halo_modern:.4f})"

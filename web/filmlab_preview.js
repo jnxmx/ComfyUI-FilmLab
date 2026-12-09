@@ -3,9 +3,11 @@ import { api } from "../../scripts/api.js";
 
 const TARGET_NODES = new Set(["FilmLabEmulation"]);
 
-const MIN_EMPTY_HEIGHT = 136;
-const MIN_MEDIA_HEIGHT = 176;
-const DEFAULT_MEDIA_HEIGHT = 244;
+const DEFAULT_NODE_WIDTH = 420;
+const MIN_EMPTY_HEIGHT = 120;
+const MIN_MEDIA_HEIGHT = 160;
+const DEFAULT_MEDIA_HEIGHT = 220;
+const MAX_MEDIA_HEIGHT = 300;
 
 const SECTION_CHILDREN = {
     enable_grain: [
@@ -821,18 +823,15 @@ function attachPreviewWidget(node) {
     }
 
     function computeVisibleWidgetsHeight(domWidget, curW) {
-        const rawAuto = node.computeSize?.([curW, 0]);
-        if (Array.isArray(rawAuto) && rawAuto[1] > 0) {
-            return Math.max(80, rawAuto[1] - state.previewHeight);
-        }
-        let sum = 76; // node header + input/output slots + container padding
+        let sum = 82; // node header + input/output slots + advanced toggle footer
         if (!Array.isArray(node.widgets)) return sum;
-        const nodeW = curW || node.size?.[0] || 320;
+        const nodeW = curW || node.size?.[0] || DEFAULT_NODE_WIDTH;
+        const showAdv = Boolean(node.showAdvanced);
         for (const w of node.widgets) {
             if (!w || w === domWidget || w.hidden || w.options?.hidden) continue;
             if (w.type === "hidden") continue;
-            if (w.options?.advanced && !node.showAdvanced) continue;
-            let h = 28;
+            if (w.options?.advanced && !showAdv) continue;
+            let h = 24;
             if (typeof w.computeSize === "function") {
                 const sz = w.computeSize(nodeW);
                 if (Array.isArray(sz)) {
@@ -842,7 +841,7 @@ function attachPreviewWidget(node) {
             } else if (typeof w.computedHeight === "number" && w.computedHeight > 0) {
                 h = w.computedHeight;
             }
-            sum += h + 6;
+            sum += h + 5;
         }
         return sum;
     }
@@ -850,8 +849,11 @@ function attachPreviewWidget(node) {
     let domWidget = null;
 
     function applyPreviewHeight(targetH) {
-        const clamped = Math.max(MIN_EMPTY_HEIGHT, Math.min(640, Math.round(targetH)));
+        const clamped = Math.max(MIN_EMPTY_HEIGHT, Math.min(520, Math.round(targetH)));
         state.previewHeight = clamped;
+        root.style.height = `${clamped}px`;
+        root.style.maxHeight = `${clamped}px`;
+        root.style.minHeight = `${clamped}px`;
         if (domWidget) {
             domWidget.computedHeight = clamped;
         }
@@ -859,18 +861,19 @@ function attachPreviewWidget(node) {
 
     function computePreferredMediaHeight(curW) {
         const minH = MIN_MEDIA_HEIGHT;
-        const maxH = Math.min(420, Math.round(curW * 0.95));
+        const maxH = Math.min(MAX_MEDIA_HEIGHT, Math.round(curW * 0.72));
         if (state.origWidth > 0 && state.origHeight > 0) {
             const aspect = state.origWidth / state.origHeight;
-            const fitH = Math.round((curW - 16) / Math.max(aspect, 0.25)) + 26;
+            const fitH = Math.round((curW - 16) / Math.max(aspect, 0.35)) + 26;
             return Math.max(minH, Math.min(maxH, fitH));
         }
         return Math.max(minH, Math.min(maxH, DEFAULT_MEDIA_HEIGHT));
     }
 
-    function relayoutNodeSize(preferMediaHeight = false) {
+    function relayoutNodeSize(preferMediaHeight = false, ensureMinWidth = false) {
         if (!domWidget) return;
-        const curW = Math.max(300, node.size?.[0] || 340);
+        const baseW = node.size?.[0] || DEFAULT_NODE_WIDTH;
+        const curW = Math.max(ensureMinWidth ? DEFAULT_NODE_WIDTH : 320, baseW);
         const minH = state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT;
         const otherH = computeVisibleWidgetsHeight(domWidget, curW);
 
@@ -880,12 +883,11 @@ function attachPreviewWidget(node) {
                 ? computePreferredMediaHeight(curW)
                 : MIN_EMPTY_HEIGHT;
         } else {
-            nextPreviewH = Math.max(minH, state.previewHeight);
+            nextPreviewH = Math.max(minH, Math.min(MAX_MEDIA_HEIGHT, state.previewHeight));
         }
         applyPreviewHeight(nextPreviewH);
 
-        const autoSz = node.computeSize?.([curW, 0]);
-        const targetH = Math.max(otherH + state.previewHeight + 8, autoSz?.[1] || 0);
+        const targetH = Math.max(260, otherH + state.previewHeight + 12);
         node.setSize?.([curW, targetH]);
         app.graph?.setDirtyCanvas?.(true, true);
     }
@@ -1424,6 +1426,7 @@ function attachPreviewWidget(node) {
                 }
             }
             state.bypass = false;
+            snapshotOpticsWidgets();
             syncSectionVisibility(true);
             updateHeaderVisuals();
         } finally {
@@ -1439,8 +1442,69 @@ function attachPreviewWidget(node) {
         getHeight: () => state.previewHeight,
     });
 
+        function snapshotOpticsWidgets() {
+            const pw = node.widgets?.find((cw) => cw?.name === "optics_preset");
+            state.lastOpticsPreset = pw ? pw.value : "Modern Cinema (Clean)";
+            state.lastOpticsSnapshot = {};
+            for (const field of OPTICS_PRESET_FIELDS) {
+                const fw = node.widgets?.find((cw) => cw?.name === field);
+                if (fw) state.lastOpticsSnapshot[field] = fw.value;
+            }
+        }
+        snapshotOpticsWidgets();
+
+        function syncOpticsPresetWidgets(newPresetName) {
+            const presetCfg = OPTICS_PRESETS[newPresetName];
+            state.lastOpticsPreset = newPresetName;
+            if (!presetCfg || Object.keys(presetCfg).length === 0) return false;
+            state.bulkUpdating = true;
+            try {
+                for (const [k, v] of Object.entries(presetCfg)) {
+                    const targetW = node.widgets.find((cw) => cw?.name === k);
+                    if (targetW) {
+                        targetW.value = v;
+                        state.lastOpticsSnapshot[k] = v;
+                    }
+                }
+                node.setDirtyCanvas?.(true, true);
+                app.graph?.setDirtyCanvas?.(true, true);
+            } finally {
+                state.bulkUpdating = false;
+            }
+            return true;
+        }
+
+        function pollVueWidgetSync() {
+            if (state.bulkUpdating || !Array.isArray(node.widgets)) return;
+            const pw = node.widgets.find((cw) => cw?.name === "optics_preset");
+            if (pw && pw.value !== state.lastOpticsPreset) {
+                const changed = syncOpticsPresetWidgets(pw.value);
+                scheduleRefresh(changed ? 20 : 80);
+                return;
+            }
+            for (const field of OPTICS_PRESET_FIELDS) {
+                const fw = node.widgets.find((cw) => cw?.name === field);
+                if (fw && state.lastOpticsSnapshot[field] !== undefined && fw.value !== state.lastOpticsSnapshot[field]) {
+                    state.lastOpticsSnapshot[field] = fw.value;
+                    if (pw && pw.value !== "Custom (Manual)") {
+                        state.bulkUpdating = true;
+                        try {
+                            pw.value = "Custom (Manual)";
+                            state.lastOpticsPreset = "Custom (Manual)";
+                            node.setDirtyCanvas?.(true, true);
+                            app.graph?.setDirtyCanvas?.(true, true);
+                        } finally {
+                            state.bulkUpdating = false;
+                        }
+                    }
+                    scheduleRefresh(110);
+                    break;
+                }
+            }
+        }
+
     if (domWidget) {
-        domWidget.computeSize = (width) => [Math.max(260, width || 340), state.previewHeight];
+        domWidget.computeSize = (width) => [Math.max(DEFAULT_NODE_WIDTH, width || DEFAULT_NODE_WIDTH), state.previewHeight];
     }
 
     // Move preview widget to top (right below node title & input/output sockets)
@@ -1482,29 +1546,18 @@ function attachPreviewWidget(node) {
                 const res = origCb?.apply(this, args);
                 if (!state.bulkUpdating) {
                     if (w.name === "optics_preset") {
-                        const presetCfg = OPTICS_PRESETS[w.value];
-                        if (presetCfg && Object.keys(presetCfg).length > 0) {
-                            state.bulkUpdating = true;
-                            try {
-                                for (const [k, v] of Object.entries(presetCfg)) {
-                                    const targetW = node.widgets.find((cw) => cw?.name === k);
-                                    if (targetW) {
-                                        targetW.value = v;
-                                    }
-                                }
-                                app.graph?.setDirtyCanvas?.(true, true);
-                            } finally {
-                                state.bulkUpdating = false;
-                            }
-                            scheduleRefresh(20);
-                            return res;
-                        }
+                        syncOpticsPresetWidgets(w.value);
+                        scheduleRefresh(20);
+                        return res;
                     } else if (OPTICS_PRESET_FIELDS.has(w.name)) {
+                        state.lastOpticsSnapshot[w.name] = w.value;
                         const presetW = node.widgets.find((cw) => cw?.name === "optics_preset");
                         if (presetW && presetW.value !== "Custom (Manual)") {
                             state.bulkUpdating = true;
                             try {
                                 presetW.value = "Custom (Manual)";
+                                state.lastOpticsPreset = "Custom (Manual)";
+                                node.setDirtyCanvas?.(true, true);
                                 app.graph?.setDirtyCanvas?.(true, true);
                             } finally {
                                 state.bulkUpdating = false;
@@ -1521,14 +1574,20 @@ function attachPreviewWidget(node) {
         }
     }
 
+    const origDrawFg = node.onDrawForeground;
+    node.onDrawForeground = function () {
+        pollVueWidgetSync();
+        return origDrawFg?.apply(this, arguments);
+    };
+
     const origOnResize = node.onResize;
     node.onResize = function (size) {
         const res = origOnResize?.apply(this, arguments);
         if (Array.isArray(size) && domWidget) {
-            const curW = Math.max(300, size[0] || node.size?.[0] || 340);
+            const curW = Math.max(DEFAULT_NODE_WIDTH, size[0] || node.size?.[0] || DEFAULT_NODE_WIDTH);
             const minH = state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT;
             const otherH = computeVisibleWidgetsHeight(domWidget, curW);
-            const avail = Math.max(minH, Math.min(size[1] - otherH - 8, 640));
+            const avail = Math.max(minH, Math.min(size[1] - otherH - 12, 520));
             applyPreviewHeight(avail);
         }
         return res;
@@ -1538,6 +1597,7 @@ function attachPreviewWidget(node) {
     node.onConfigure = function () {
         const res = origOnConfigure?.apply(this, arguments);
         setTimeout(() => {
+            snapshotOpticsWidgets();
             syncSectionVisibility(true);
             scheduleRefresh(60);
         }, 20);
@@ -1558,15 +1618,19 @@ function attachPreviewWidget(node) {
         return res;
     };
 
-    const origOnExecuted = node.onExecuted;
-    node.onExecuted = function (message) {
-        const res = origOnExecuted?.apply(this, arguments);
-        const previewList = message?.filmlab_preview || message?.images;
+    function applyExecutedOutput(output) {
+        const previewList = output?.filmlab_preview || output?.images;
         if (previewList?.length) {
             state.ownOutput = previewList[0];
             state.inputCacheId = previewList[0]?.input_cache_id || null;
             scheduleRefresh(20);
         }
+    }
+
+    const origOnExecuted = node.onExecuted;
+    node.onExecuted = function (message) {
+        const res = origOnExecuted?.apply(this, arguments);
+        applyExecutedOutput(message);
         return res;
     };
 
@@ -1585,11 +1649,13 @@ function attachPreviewWidget(node) {
     };
 
     node._filmlabScheduleRefresh = scheduleRefresh;
+    node._filmlabOnExecutedOutput = applyExecutedOutput;
     node._filmlabInvalidateInputCache = () => {
         state.inputCacheId = null;
     };
 
-    // Initial layout pass + initial preview resolve
+    // Initial layout pass + initial preview resolve (ensure clean 420px studio width on fresh node)
+    relayoutNodeSize(false, true);
     syncSectionVisibility(true);
     setTimeout(() => {
         syncSectionVisibility(false);
@@ -1607,6 +1673,10 @@ app.registerExtension({
 
             for (const node of app.graph._nodes) {
                 if (!node || !TARGET_NODES.has(node.comfyClass || node.type)) continue;
+                if (execId === String(node.id)) {
+                    node._filmlabOnExecutedOutput?.(detail?.output);
+                    continue;
+                }
                 if (typeof node._filmlabScheduleRefresh !== "function") continue;
                 const ancestors = collectUpstreamNodeIds(node);
                 if (ancestors.has(Number(execId)) || ancestors.has(execId)) {

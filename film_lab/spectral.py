@@ -107,32 +107,35 @@ def _wratten_filter_transmittance(illuminant_filter: str, native_kelvin: float, 
 
 @lru_cache(maxsize=4)
 def _solve_jakob_hanika_reflectance_grid(table_size: int = 64) -> torch.Tensor:
-    """Solve 3-parameter sigmoid spectra R(lambda) in (0, 1) across 64x64 CIE (x, y) grid.
+    """Solve 3-parameter smooth reflectance spectra R(lambda) in (0, 1) across 64x64 CIE (x, y) grid.
 
-    Uses the 80 nm spectral basis (Jakob & Hanika 2019) over 24 damped Gauss-Newton steps so
-    saturated greens/blues/reds yield authentic narrow-band physical reflectances while
-    neutral D65 white remains flat R(lambda) == 0.5 with zero color cast.
+    Uses a monotonic red-blue tilt + green bandpass/magenta-notched spectral basis solved via
+    48 damped Gauss-Newton steps at target luminance 0.22 so saturated reds (Rec.709 Red
+    (0.64, 0.33)), greens, and blues converge cleanly without parabolic violet leakage while
+    D65 white remains flat R(lambda) == 1.0 after normalization.
     """
     wl = _WL
     cmf_d65 = _cie_xyz_cmf_d65(wl)  # [3, 71]
-    z = (wl - 550.0) / 80.0
-    z_mat = torch.stack([z * z, z, torch.ones_like(z)], dim=0)  # [3, 71]
+    b0 = torch.tanh((wl - 568.0) / 30.0)
+    b1 = torch.exp(-0.5 * ((wl - 538.0) / 36.0) ** 2) * 2.0 - 1.0
+    b2 = torch.ones_like(wl)
+    z_mat = torch.stack([b0, b1, b2], dim=0)  # [3, 71]
 
     coords = torch.linspace(0.0, 0.85, table_size, dtype=torch.float32)
     gy, gx = torch.meshgrid(coords, coords, indexing="ij")  # gy=y_cie, gx=x_cie
     tx = gx.reshape(-1)
     ty = gy.reshape(-1)
     tz = (1.0 - tx - ty).clamp(min=0.01)
-    target_xyz = 0.48 * torch.stack([tx, ty, tz], dim=1)  # [N, 3]
+    target_xyz = 0.22 * torch.stack([tx, ty, tz], dim=1)  # [N, 3]
 
     c = torch.zeros((tx.numel(), 3), dtype=torch.float32)
     eye3 = torch.eye(3, dtype=torch.float32).unsqueeze(0)
-    for _ in range(24):
+    for _ in range(48):
         arg = (
             c[:, 0:1] * z_mat[0:1]
             + c[:, 1:2] * z_mat[1:2]
             + c[:, 2:3] * z_mat[2:3]
-        ).clamp(-12.0, 12.0)
+        ).clamp(-22.0, 22.0)
         refl = torch.sigmoid(arg)  # [N, 71]
         xyz = refl @ cmf_d65.t()  # [N, 3]
         err = target_xyz - xyz  # [N, 3]
@@ -142,16 +145,16 @@ def _solve_jakob_hanika_reflectance_grid(table_size: int = 64) -> torch.Tensor:
         j1 = (d_r * z_mat[1:2]) @ cmf_d65.t()
         j2 = (d_r * z_mat[2:3]) @ cmf_d65.t()
         jac = torch.stack([j0, j1, j2], dim=-1)  # [N, 3, 3]
-        jtj = torch.bmm(jac.transpose(1, 2), jac) + 3e-4 * eye3
+        jtj = torch.bmm(jac.transpose(1, 2), jac) + 1e-6 * eye3
         jte = torch.bmm(jac.transpose(1, 2), err.unsqueeze(-1))
         step = torch.linalg.solve(jtj, jte).squeeze(-1)
-        c = (c + 0.8 * step).clamp(-10.0, 10.0)
+        c = (c + 0.85 * step).clamp(-22.0, 22.0)
 
     arg_final = (
         c[:, 0:1] * z_mat[0:1]
         + c[:, 1:2] * z_mat[1:2]
         + c[:, 2:3] * z_mat[2:3]
-    ).clamp(-12.0, 12.0)
+    ).clamp(-22.0, 22.0)
     refl_grid = torch.sigmoid(arg_final)  # [N, 71]
     xyz_actual = refl_grid @ cmf_d65.t()
     norm_refl = refl_grid / xyz_actual.sum(dim=1, keepdim=True).clamp(min=1e-6)
@@ -564,16 +567,16 @@ def evaluate_spectral_readout_exact(
     # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513) or RA-4 Paper (Endura)
     if "3513" in readout_mode:
         print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.86, 2.84, 1.78
-        print_mat = ((0.98, 0.00, 0.02), (-0.03, 1.07, -0.04), (0.00, 0.03, 0.97))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.06, 0.04, 0.06), (-0.02, 0.01, 0.02), 0.0004
+        print_mat = ((0.96, 0.01, 0.03), (-0.03, 1.08, -0.05), (-0.01, 0.04, 0.97))
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.06, 0.04, 0.06), (-0.03, 0.015, 0.035), 0.0004
     elif "Endura" in readout_mode or "RA-4" in readout_mode:
         print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 2.82, 2.76, 2.15
         print_mat = ((1.03, 0.00, -0.03), (0.00, 1.01, -0.01), (-0.02, -0.01, 1.03))
         sh_tint_p, hi_tint_p, sh_lift_p = (0.01, 0.00, -0.01), (0.03, 0.01, -0.03), 0.0018
     else:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 2.98, 2.92, 1.82
+        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 3.06, 2.96, 1.82
         print_mat = ((1.05, -0.04, -0.01), (-0.02, 1.03, -0.01), (-0.04, -0.01, 1.05))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.05, 0.02, 0.06), (0.025, 0.005, -0.045), 0.0004
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.05, 0.02, 0.06), (0.04, 0.008, -0.055), 0.0004
 
     w_print = _narrowband_scanner_weights(wl, scanner_kind="Direct")
     w_obs = _observer_weights(wl)

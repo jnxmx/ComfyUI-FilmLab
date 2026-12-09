@@ -555,13 +555,18 @@ def compress_highlights(
 
 
 def apply_subtractive_saturation(linear: torch.Tensor, amount: float) -> torch.Tensor:
-    """Beer-Lambert optical density saturation: deepens rich colors instead of neon clipping."""
+    """Beer-Lambert optical density saturation: deepens minor dyes without blowing out dominant primaries."""
     if abs(amount) <= 1e-6:
         return linear
-    x_safe = linear.clamp(min=1e-6)
+    x_safe = linear.clamp(min=1e-4)
     density = -torch.log10(x_safe)
-    mean_d = density.mean(dim=1, keepdim=True)
-    density_out = mean_d + (1.0 + amount) * (density - mean_d)
+    if amount >= 0.0:
+        # Subtractive CMY deepening leaves brightest channel intact and adds density to weaker channels
+        d_ref = density.min(dim=1, keepdim=True).values
+        density_out = density + amount * (density - d_ref).clamp(max=3.0)
+    else:
+        mean_d = density.mean(dim=1, keepdim=True)
+        density_out = mean_d + max(1.0 + amount, 0.0) * (density - mean_d)
     out = torch.pow(10.0, (-density_out).clamp(min=-6.0, max=6.0))
     return torch.where(linear > 1e-6, out, linear)
 
