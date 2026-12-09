@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import threading
+import uuid
 from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple
 
@@ -18,8 +19,10 @@ import torch.nn.functional as F
 from .color_srgb import (
     apply_film_stock_color,
     compress_highlights,
+    detect_input_color_space,
     expand_highlights,
     from_linear,
+    to_display_srgb,
     to_linear,
 )
 from .dispatch import render_stochastic_grain, run_film_pipeline_streaming
@@ -31,7 +34,29 @@ logger = logging.getLogger("ComfyUI-NewsonGrain")
 _ROUTES_REGISTERED = False
 _CACHE_LOCK = threading.Lock()
 _SOURCE_CACHE: "OrderedDict[str, torch.Tensor]" = OrderedDict()
+_TENSOR_CACHE: "OrderedDict[str, torch.Tensor]" = OrderedDict()
 _MAX_CACHE_ITEMS = 8
+_MAX_TENSOR_ITEMS = 16
+
+
+def cache_input_tensor(tensor_bhwc: torch.Tensor) -> str:
+    """Cache frame 0 of an exact float32 input tensor so live preview matches HDR/Log/ACES nodes."""
+    key = f"tensor:{uuid.uuid4().hex[:16]}"
+    snap = tensor_bhwc[:1, ..., :3].detach().float().cpu().contiguous()
+    with _CACHE_LOCK:
+        _TENSOR_CACHE[key] = snap
+        _TENSOR_CACHE.move_to_end(key)
+        while len(_TENSOR_CACHE) > _MAX_TENSOR_ITEMS:
+            _TENSOR_CACHE.popitem(last=False)
+    return key
+
+
+def _tensor_cache_get(key: str) -> Optional[torch.Tensor]:
+    with _CACHE_LOCK:
+        val = _TENSOR_CACHE.get(key)
+        if val is not None:
+            _TENSOR_CACHE.move_to_end(key)
+        return val
 
 
 def _cache_put(key: str, tensor_bhwc: torch.Tensor) -> None:
@@ -95,7 +120,7 @@ def render_preview_tensor(
     if image_bhwc.dim() != 4 or image_bhwc.shape[0] < 1:
         raise ValueError(f"Expected [B, H, W, C] tensor, got {tuple(image_bhwc.shape)}")
 
-    frame = image_bhwc[:1, ..., :3].float().clamp(0.0, 1.0)
+    frame = image_bhwc[:1, ..., :3].float()
     _, orig_h, orig_w, _ = frame.shape
 
     if mode == "crop":
@@ -135,11 +160,15 @@ def render_preview_tensor(
             ref_w = orig_w
         px0, py0 = 0, 0
 
+    p = params or {}
+    input_space = str(p.get("input_space", "Auto (Detect)"))
+
     if bypass:
-        out_patch = patch
+        out_patch = to_display_srgb(patch, input_space)
     else:
-        p = params or {}
-        input_space = str(p.get("input_space", "sRGB"))
+        raw_out_space = str(p.get("output_space", "sRGB"))
+        eff_in_space = detect_input_color_space(patch) if input_space == "Auto (Detect)" else input_space
+        eff_out_space = eff_in_space if (not raw_out_space or raw_out_space == "Match Input") else raw_out_space
         film_format = str(p.get("film_format", "35mm 4-Perf"))
         grain_radius = float(p.get("grain_radius", 0.22))
         if film_format == "Custom (Pixels)":
@@ -205,11 +234,13 @@ def render_preview_tensor(
                 constant_planes=bool(p.get("constant_planes", False)),
                 augment_radius_jitter=float(p.get("augment_radius_jitter", 0.0)),
                 input_space=input_space,
-                output_space=str(p.get("output_space", "Match Input")),
+                output_space=raw_out_space,
                 chunk_size=1,
                 backend=be,
                 reference_frame_width=ref_w,
             )
+            if eff_out_space != "sRGB" or float(out_patch.max().item()) > 1.05 or float(out_patch.min().item()) < -0.01:
+                out_patch = to_display_srgb(out_patch, eff_out_space)
         elif node_class == "NewsonGrain":
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             with torch.inference_mode():
@@ -349,6 +380,13 @@ def _load_first_video_frame_pil(path: str) -> Any:
 
 def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
     from PIL import Image, ImageOps
+
+    cache_id = source.get("cache_id")
+    if isinstance(cache_id, str) and cache_id.startswith("tensor:"):
+        cached_t = _tensor_cache_get(cache_id)
+        if cached_t is None:
+            raise FileNotFoundError("Cached tensor expired")
+        return cached_t
 
     data_url = source.get("data_url")
     if isinstance(data_url, str) and data_url.startswith("data:"):

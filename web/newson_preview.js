@@ -67,7 +67,7 @@ const DEFAULT_PARAMS = {
     film_format: "35mm 4-Perf",
     input_space: "Auto (Detect)",
     seed: 12345,
-    output_space: "Match Input",
+    output_space: "sRGB",
     chunk_size: 8,
     enable_grain: true,
     grain_radius: 0.22,
@@ -283,12 +283,12 @@ function resolveUpstreamSource(node, onAsyncReady) {
     const queue = [];
 
     for (const link of getMediaInputLinks(node)) {
-        queue.push(link.origin_id);
+        queue.push({ id: link.origin_id, depth: 1 });
     }
 
     let hops = 0;
-    while (queue.length > 0 && hops < 16) {
-        const upId = queue.shift();
+    while (queue.length > 0 && hops < 20) {
+        const { id: upId, depth } = queue.shift();
         if (visited.has(upId)) continue;
         visited.add(upId);
         hops++;
@@ -297,11 +297,11 @@ function resolveUpstreamSource(node, onAsyncReady) {
         if (!upNode) continue;
 
         const found = extractMediaFromNode(upNode, onAsyncReady);
-        if (found) return found;
+        if (found) return { ...found, direct: depth === 1 };
 
         for (const upLink of getMediaInputLinks(upNode)) {
             if (!visited.has(upLink.origin_id)) {
-                queue.push(upLink.origin_id);
+                queue.push({ id: upLink.origin_id, depth: depth + 1 });
             }
         }
     }
@@ -439,6 +439,8 @@ function attachPreviewWidget(node) {
         scopeMode: "off", // "off" | "zones" | "parade"
         hasMedia: false,
         ownOutput: null,
+        inputCacheId: null,
+        proxyWarning: false,
         lastBlobUrl: null,
         rawBlobUrl: null,
         rawCacheKey: null,
@@ -962,11 +964,12 @@ function attachPreviewWidget(node) {
         }
 
         if (state.origWidth && state.origHeight) {
+            const suffix = state.proxyWarning ? " · SDR proxy (Run for HDR)" : "";
             if (state.mode === "crop" && cropBoxStr) {
                 const [x0, y0, x1, y1] = cropBoxStr.split(",");
-                infoLabel.textContent = `${Number(x1) - Number(x0)}×${Number(y1) - Number(y0)} @ ${x0},${y0} (${state.origWidth}×${state.origHeight})`;
+                infoLabel.textContent = `${Number(x1) - Number(x0)}×${Number(y1) - Number(y0)} @ ${x0},${y0} (${state.origWidth}×${state.origHeight})${suffix}`;
             } else {
-                infoLabel.textContent = `${state.origWidth}×${state.origHeight}`;
+                infoLabel.textContent = `${state.origWidth}×${state.origHeight}${suffix}`;
             }
         } else if (!state.hasMedia) {
             infoLabel.textContent = "Ready";
@@ -992,6 +995,7 @@ function attachPreviewWidget(node) {
             state.rawBlobUrl = null;
         }
         state.rawCacheKey = null;
+        state.proxyWarning = false;
         const wasMedia = state.hasMedia;
         state.hasMedia = false;
         img.style.display = "none";
@@ -1009,9 +1013,13 @@ function attachPreviewWidget(node) {
         }
     }
 
-    async function ensureRawSplitFrame(source, mode, cx, cy, cropSize, fitTargetSize) {
-        const srcKey = source.data_url ? `d:${source.data_url.slice(-48)}` : `${source.type}:${source.subfolder}/${source.filename}`;
-        const cacheKey = `${srcKey}|${mode}|${cx.toFixed(4)}|${cy.toFixed(4)}|${cropSize}|${fitTargetSize}`;
+    async function ensureRawSplitFrame(source, previewInputSpace, mode, cx, cy, cropSize, fitTargetSize) {
+        const srcKey = source.cache_id
+            ? `c:${source.cache_id}`
+            : source.data_url
+                ? `d:${source.data_url.slice(-48)}`
+                : `${source.type}:${source.subfolder}/${source.filename}`;
+        const cacheKey = `${srcKey}|${previewInputSpace}|${mode}|${cx.toFixed(4)}|${cy.toFixed(4)}|${cropSize}|${fitTargetSize}`;
         if (state.rawCacheKey === cacheKey && state.rawBlobUrl) {
             updateSplitOverlay();
             return;
@@ -1026,7 +1034,7 @@ function attachPreviewWidget(node) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     node_class: node.comfyClass || node.type,
-                    params: {},
+                    params: { input_space: previewInputSpace },
                     source,
                     mode,
                     cx,
@@ -1053,10 +1061,17 @@ function attachPreviewWidget(node) {
         }
     }
 
-    async function refreshPreview() {
+    async function refreshPreview(allowCacheRetry = true) {
         const upstreamSrc = resolveUpstreamSource(node, () => scheduleRefresh(40));
-        const usingOwnOutput = !upstreamSrc && Boolean(state.ownOutput);
-        const source = upstreamSrc || state.ownOutput;
+        const hasInputLinks = getMediaInputLinks(node).length > 0;
+        if (!hasInputLinks) {
+            state.inputCacheId = null;
+        }
+        const usingCacheId = hasInputLinks && Boolean(state.inputCacheId);
+        const source = usingCacheId
+            ? { cache_id: state.inputCacheId }
+            : upstreamSrc || (!hasInputLinks ? state.ownOutput : null) || state.ownOutput;
+        const usingOwnOutput = !usingCacheId && !upstreamSrc && Boolean(state.ownOutput);
 
         if (!source) {
             clearPreview();
@@ -1082,13 +1097,38 @@ function attachPreviewWidget(node) {
         const fitTargetSize = Math.min(1024, Math.max(384, Math.round(vpMax * dpr)));
         const cropSize = Math.min(512, Math.max(200, Math.round(vpMax)));
 
+        const previewParams = collectNodeParams(node);
+        // Before the graph executes, jumping across color-transform nodes lands on the raw LoadImage
+        // file (which is still sRGB). Avoid double-decoding it as LogC3/PQ/HLG until cache_id exists.
+        if (
+            !usingCacheId &&
+            upstreamSrc &&
+            upstreamSrc.direct === false &&
+            previewParams.input_space &&
+            previewParams.input_space !== "sRGB" &&
+            previewParams.input_space !== "Auto (Detect)"
+        ) {
+            previewParams.input_space = "sRGB";
+            state.proxyWarning = true;
+        } else {
+            state.proxyWarning = false;
+        }
+
         if (state.splitEnabled && !usingOwnOutput) {
-            ensureRawSplitFrame(source, state.mode, state.cx, state.cy, cropSize, fitTargetSize);
+            ensureRawSplitFrame(
+                source,
+                previewParams.input_space || "Auto (Detect)",
+                state.mode,
+                state.cx,
+                state.cy,
+                cropSize,
+                fitTargetSize
+            );
         }
 
         const body = {
             node_class: node.comfyClass || node.type,
-            params: collectNodeParams(node),
+            params: previewParams,
             source,
             mode: state.mode,
             cx: state.cx,
@@ -1106,6 +1146,10 @@ function attachPreviewWidget(node) {
                 signal: state.abortCtrl.signal,
             });
             if (!resp.ok) {
+                if (usingCacheId && allowCacheRetry) {
+                    state.inputCacheId = null;
+                    return refreshPreview(false);
+                }
                 throw new Error(`HTTP ${resp.status}`);
             }
 
@@ -1326,6 +1370,7 @@ function attachPreviewWidget(node) {
     node.onConnectionsChange = function (side, slot, connect, linkInfo, output) {
         const res = origConn?.apply(this, arguments);
         if (side === 1) {
+            state.inputCacheId = null;
             if (!connect) {
                 state.ownOutput = null;
                 state.mode = "fit";
@@ -1341,6 +1386,7 @@ function attachPreviewWidget(node) {
         const previewList = message?.newson_preview || message?.images;
         if (previewList?.length) {
             state.ownOutput = previewList[0];
+            state.inputCacheId = previewList[0]?.input_cache_id || null;
             scheduleRefresh(20);
         }
         return res;
@@ -1361,6 +1407,9 @@ function attachPreviewWidget(node) {
     };
 
     node._newsonScheduleRefresh = scheduleRefresh;
+    node._newsonInvalidateInputCache = () => {
+        state.inputCacheId = null;
+    };
 
     // Initial layout pass + initial preview resolve
     syncSectionVisibility(true);
@@ -1383,6 +1432,7 @@ app.registerExtension({
                 if (typeof node._newsonScheduleRefresh !== "function") continue;
                 const ancestors = collectUpstreamNodeIds(node);
                 if (ancestors.has(Number(execId)) || ancestors.has(execId)) {
+                    node._newsonInvalidateInputCache?.();
                     node._newsonScheduleRefresh(40);
                 }
             }

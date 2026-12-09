@@ -10,9 +10,11 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import torch
 
 if __package__ and "." in __package__:
-    from ..newson_grain.color_srgb import from_linear
+    from ..newson_grain.color_srgb import detect_input_color_space, to_display_srgb
+    from ..newson_grain.preview_api import cache_input_tensor
 else:
-    from newson_grain.color_srgb import from_linear
+    from newson_grain.color_srgb import detect_input_color_space, to_display_srgb
+    from newson_grain.preview_api import cache_input_tensor
 
 
 def make_progress_callback(total: int) -> Optional[Callable[[int, int], None]]:
@@ -42,7 +44,11 @@ def resolve_compute_device(tensor_device: torch.device) -> torch.device:
     return tensor_device
 
 
-def save_temp_preview_ui(out_bhwc: torch.Tensor) -> Optional[Dict[str, Any]]:
+def save_temp_preview_ui(
+    out_bhwc: torch.Tensor,
+    output_space: str = "sRGB",
+    input_cache_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Save frame 0 to ComfyUI temp dir under custom `newson_preview` UI key.
 
     Using `newson_preview` (instead of `images`) prevents ComfyUI from spawning
@@ -57,11 +63,7 @@ def save_temp_preview_ui(out_bhwc: torch.Tensor) -> Optional[Dict[str, Any]]:
         fname = f"newson_grain_{uuid.uuid4().hex[:12]}.png"
         fpath = os.path.join(temp_dir, fname)
 
-        rgb0 = out_bhwc[0, ..., :3].float()
-        if rgb0.numel() > 0 and float(rgb0.max().item()) > 1.05:
-            tm = rgb0.clamp(min=0.0)
-            tm = tm / (1.0 + 0.35 * tm)
-            rgb0 = from_linear(tm, "sRGB")
+        rgb0 = to_display_srgb(out_bhwc[:1, ..., :3], output_space)[0]
 
         frame0 = (
             (rgb0.clamp(0.0, 1.0) * 255.0)
@@ -78,22 +80,29 @@ def save_temp_preview_ui(out_bhwc: torch.Tensor) -> Optional[Dict[str, Any]]:
         img = Image.frombytes("RGB", (w, h), raw_bytes)
         img.save(fpath, compress_level=1)
 
-        return {
-            "newson_preview": [
-                {
-                    "filename": fname,
-                    "subfolder": "",
-                    "type": "temp",
-                }
-            ]
+        entry: Dict[str, Any] = {
+            "filename": fname,
+            "subfolder": "",
+            "type": "temp",
         }
+        if input_cache_id is not None:
+            entry["input_cache_id"] = input_cache_id
+        return {"newson_preview": [entry]}
     except Exception:
         return None
 
 
-def save_temp_preview_and_return(out_bhwc: torch.Tensor) -> Any:
+def save_temp_preview_and_return(
+    out_bhwc: torch.Tensor,
+    output_space: str = "sRGB",
+    input_cache_id: Optional[str] = None,
+) -> Any:
     """Return V1 UI dict when inside ComfyUI, or plain `(out_bhwc,)` in standalone tests."""
-    ui_payload = save_temp_preview_ui(out_bhwc)
+    ui_payload = save_temp_preview_ui(
+        out_bhwc,
+        output_space=output_space,
+        input_cache_id=input_cache_id,
+    )
     if ui_payload is not None:
         return {"ui": ui_payload, "result": (out_bhwc,)}
     return (out_bhwc,)
@@ -124,6 +133,8 @@ def _wrap_video_output(orig_video: Any, out_frames: torch.Tensor, components: An
 def execute_on_media(
     media: Any,
     process_fn: Callable[..., torch.Tensor],
+    input_space: str = "sRGB",
+    output_space: str = "sRGB",
 ) -> Tuple[Any, Optional[Dict[str, Any]]]:
     """Process either an IMAGE tensor [B,H,W,C] or a ComfyUI VIDEO object, returning matching type."""
     sig = inspect.signature(process_fn)
@@ -131,16 +142,32 @@ def execute_on_media(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
 
+    def _eff_out(frames: torch.Tensor, vcs: Optional[str]) -> str:
+        eff_in = detect_input_color_space(frames, video_color_space=vcs) if input_space == "Auto (Detect)" else input_space
+        return eff_in if (not output_space or output_space == "Match Input") else output_space
+
     if isinstance(media, torch.Tensor):
+        cache_id = cache_input_tensor(media)
         out_frames = process_fn(media, video_color_space=None) if accepts_vcs else process_fn(media)
-        return out_frames, save_temp_preview_ui(out_frames)
+        ui = save_temp_preview_ui(
+            out_frames,
+            output_space=_eff_out(media, None),
+            input_cache_id=cache_id,
+        )
+        return out_frames, ui
 
     if hasattr(media, "get_components"):
         components = media.get_components()
         frames = components.images
+        cache_id = cache_input_tensor(frames)
         video_cs = media.get_color_space() if hasattr(media, "get_color_space") else None
         out_frames = process_fn(frames, video_color_space=video_cs) if accepts_vcs else process_fn(frames)
         out_video = _wrap_video_output(media, out_frames, components)
-        return out_video, save_temp_preview_ui(out_frames)
+        ui = save_temp_preview_ui(
+            out_frames,
+            output_space=_eff_out(frames, video_cs),
+            input_cache_id=cache_id,
+        )
+        return out_video, ui
 
     raise TypeError(f"Expected IMAGE tensor or ComfyUI VIDEO input, got {type(media)!r}")

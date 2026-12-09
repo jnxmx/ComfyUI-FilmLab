@@ -9,6 +9,7 @@ if __package__ and "." in __package__:
         DITHER_MODES,
         NODE_INPUT_COLOR_SPACES,
         OUTPUT_COLOR_SPACES,
+        detect_input_color_space,
     )
     from ..newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
     from ..newson_grain.optics import LENS_DIFFUSION_FILTERS
@@ -19,12 +20,13 @@ if __package__ and "." in __package__:
         QUALITY_PRESETS,
     )
     from ..newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-    from ._common import make_progress_callback, save_temp_preview_and_return
+    from ._common import cache_input_tensor, make_progress_callback, save_temp_preview_and_return
 else:
     from newson_grain.color_srgb import (
         DITHER_MODES,
         NODE_INPUT_COLOR_SPACES,
         OUTPUT_COLOR_SPACES,
+        detect_input_color_space,
     )
     from newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
     from newson_grain.optics import LENS_DIFFUSION_FILTERS
@@ -35,7 +37,7 @@ else:
         QUALITY_PRESETS,
     )
     from newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-    from nodes._common import make_progress_callback, save_temp_preview_and_return
+    from nodes._common import cache_input_tensor, make_progress_callback, save_temp_preview_and_return
 
 
 class NewsonFilmEmulation:
@@ -54,7 +56,7 @@ class NewsonFilmEmulation:
                 "film_format": (list(FILM_FORMATS.keys()), {"default": "35mm 4-Perf"}),
                 "input_space": (list(NODE_INPUT_COLOR_SPACES), {"default": "Auto (Detect)"}),
                 "seed": ("INT", {"default": 12345, "min": 0, "max": 0x7FFFFFFF}),
-                "output_space": (list(OUTPUT_COLOR_SPACES), {"default": "Match Input", "advanced": True}),
+                "output_space": (list(OUTPUT_COLOR_SPACES), {"default": "sRGB", "advanced": True}),
                 "chunk_size": ("INT", {"default": 8, "min": 1, "max": 32, "advanced": True}),
                 # Section 1: Grain
                 "enable_grain": ("BOOLEAN", {"default": True, "label_on": "Grain: ON", "label_off": "Grain: OFF"}),
@@ -121,7 +123,7 @@ class NewsonFilmEmulation:
         film_format: str = "35mm 4-Perf",
         input_space: str = "Auto (Detect)",
         seed: int = 12345,
-        output_space: str = "Match Input",
+        output_space: str = "sRGB",
         chunk_size: int = 8,
         enable_grain: bool = True,
         grain_radius: float = 0.22,
@@ -175,6 +177,7 @@ class NewsonFilmEmulation:
         dither: str = "8-bit",
         mask: torch.Tensor | None = None,
     ):
+        cache_id = cache_input_tensor(images)
         progress_cb = make_progress_callback(images.shape[0])
         out = run_film_pipeline_streaming(
             images,
@@ -237,4 +240,6 @@ class NewsonFilmEmulation:
             backend=backend,
             progress_callback=progress_cb,
         )
-        return save_temp_preview_and_return(out)
+        eff_in = detect_input_color_space(images) if input_space == "Auto (Detect)" else input_space
+        eff_out = eff_in if (not output_space or output_space == "Match Input") else output_space
+        return save_temp_preview_and_return(out, output_space=eff_out, input_cache_id=cache_id)

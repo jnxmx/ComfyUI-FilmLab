@@ -368,6 +368,8 @@ def test_selwyn_small_radius_monotonic_and_highlight_rolloff():
         seed=77,
         backend="pytorch",
     )
-    std_mid = run_film_pipeline_streaming(mid, **kw).std().item()
-    std_hi = run_film_pipeline_streaming(hi, **kw).std().item()
+    out_mid = run_film_pipeline_streaming(mid, **kw)
+    out_hi = run_film_pipeline_streaming(hi, **kw)
+    std_mid = (out_mid - out_mid.mean(dim=(1, 2), keepdim=True)).std().item()
+    std_hi = (out_hi - out_hi.mean(dim=(1, 2), keepdim=True)).std().item()
     assert std_hi < std_mid, f"Expected highlight slow-sublayer rolloff std_hi ({std_hi:.4f}) < std_mid ({std_mid:.4f})"

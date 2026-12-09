@@ -441,7 +441,7 @@ def render_stochastic_grain(
     if sublayer_rolloff:
         # Silver-halide latent-image shadow toe threshold + slow-sublayer highlight rolloff
         toe_env = u_base / (u_base + 0.065)
-        hi_env = (1.0 - 0.50 * (u_base ** 3)).clamp(min=0.35)
+        hi_env = (1.0 - 0.85 * (u_base.clamp(0.0, 1.0) ** 3)).clamp(min=0.20)
         grain_delta = grain_delta * toe_env * hi_env
 
     grained_full = (u_base + grain_delta).clamp(min=0.0) + specular_excess
@@ -758,8 +758,9 @@ def run_film_pipeline_streaming(
                                 luma_y = (
                                     0.2126 * y[:, 0:1] + 0.7152 * y[:, 1:2] + 0.0722 * y[:, 2:3]
                                 ).clamp(0.0, 1.0)
-                                hi_m = luma_y * luma_y
-                                sh_m = (1.0 - luma_y) * (1.0 - luma_y)
+                                p_y = luma_y.pow(0.45)
+                                hi_m = (2.0 * p_y - 1.0).clamp(min=0.0) ** 2
+                                sh_m = (1.0 - 2.0 * p_y).clamp(min=0.0) ** 2
                                 sr = 1.0 + hi_w * hi_m - sh_c * sh_m
                                 sg = torch.ones_like(luma_y)
                                 sb = 1.0 - hi_w * hi_m + sh_c * sh_m
@@ -823,7 +824,12 @@ def run_film_pipeline_streaming(
                         grain_delta = 0.0
 
                     if abs(float(color_strength) - 1.0) > 1e-5:
-                        x_graded = x_pre_color + float(color_strength) * (x_film_clean - x_pre_color)
+                        if stock.bw:
+                            bw_w = x_pre_color.new_tensor(stock.bw_weights).view(1, 3, 1, 1)
+                            x_base = (x_pre_color * bw_w).sum(dim=1, keepdim=True).expand_as(x_pre_color)
+                        else:
+                            x_base = x_pre_color
+                        x_graded = x_base + float(color_strength) * (x_film_clean - x_base)
                         x = (x_graded + grain_delta).clamp(min=0.0)
                     else:
                         x = (x_film_clean + grain_delta).clamp(min=0.0)

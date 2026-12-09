@@ -42,8 +42,17 @@ SCENE_REFERRED_SPACES = {
     "RED Log3G10",
     "Cineon",
 }
-UNBOUNDED_LINEAR_SPACES = {"Linear", "ACEScg", "HDR"}
+UNBOUNDED_LINEAR_SPACES = {"Linear", "ACEScg"}
 DITHER_MODES = ("8-bit", "10-bit", "Off")
+
+
+def _channel_dot(x: torch.Tensor, weights: tuple[float, float, float]) -> torch.Tensor:
+    """Compute channel-wise weighted sum supporting [B, 3, H, W] and [..., 3] tensors."""
+    if x.dim() == 4 and x.shape[1] == 3:
+        w = x.new_tensor(weights).view(1, 3, 1, 1)
+        return (x * w).sum(dim=1, keepdim=True)
+    w = x.new_tensor(weights)
+    return (x * w).sum(dim=-1, keepdim=True)
 
 
 def is_scene_referred(color_space: str) -> bool:
@@ -69,12 +78,12 @@ def detect_input_color_space(
             return "ARRI LogC4"
         if "logc" in s:
             return "HDR LogC3" if "hdr" in s else "ARRI LogC3"
-        if "pq" in s or "2084" in s or "bt2020" in s or "rec2020" in s:
+        if "pq" in s or "2084" in s:
             return "HDR PQ"
+        if "hlg" in s or "b67" in s or "bt2020" in s or "rec2020" in s or "hdr" in s:
+            return "HDR"
         if "linear" in s:
             return "Linear"
-        if "hdr" in s:
-            return "HDR"
         if "709" in s:
             return "Rec.709"
         if "srgb" in s:
@@ -85,7 +94,7 @@ def detect_input_color_space(
         max_val = float(rgb.max().item())
         min_val = float(rgb.min().item())
         if max_val > 1.05 or min_val < -0.01:
-            return "HDR"
+            return "Linear"
     return "sRGB"
 
 
@@ -157,10 +166,35 @@ class ACEScgTransferProfile(LinearTransferProfile):
     name = "ACEScg"
 
 
-class HDRLinearTransferProfile(LinearTransferProfile):
-    """ComfyUI unbounded extended linear Rec.709 / scRGB HDR pass-through."""
+class HDRHLGTransferProfile(ColorTransferProfile):
+    """ComfyUI HDR (ITU-R BT.2100 HLG OETF + OOTF) with 203-nit white and 1000-nit peak."""
 
     name = "HDR"
+    _A = 0.17883277
+    _B = 0.28466892
+    _C = 0.55991072928
+    _PEAK_NITS = 1000.0
+    _SDR_WHITE_NITS = 203.0
+    _GAMMA = 1.2
+    _REC2020_LUMA = (0.2627, 0.6780, 0.0593)
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        xd = x.to(torch.float64).clamp(min=0.0)
+        low = (xd * xd) / 3.0
+        high = (torch.exp((xd.clamp(min=0.5) - self._C) / self._A) + self._B) / 12.0
+        scene = torch.where(xd <= 0.5, low, high).clamp(min=0.0)
+        lum = _channel_dot(scene, self._REC2020_LUMA).clamp(min=0.0)
+        disp = scene * torch.pow(lum.clamp(min=1e-30), self._GAMMA - 1.0) * (self._PEAK_NITS / self._SDR_WHITE_NITS)
+        return torch.where(lum > 1e-30, disp, torch.zeros_like(disp)).to(x.dtype)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        d_norm = (x.to(torch.float64) * (self._SDR_WHITE_NITS / self._PEAK_NITS)).clamp(min=0.0)
+        lum = _channel_dot(d_norm, self._REC2020_LUMA).clamp(min=0.0)
+        scene = d_norm * torch.pow(lum.clamp(min=1e-30), 1.0 / self._GAMMA - 1.0)
+        scene = torch.where(lum > 1e-30, scene, torch.zeros_like(scene))
+        low = torch.sqrt((3.0 * scene).clamp(min=0.0))
+        high = self._A * torch.log((12.0 * scene.clamp(min=1.0 / 12.0) - self._B).clamp(min=1e-30)) + self._C
+        return torch.where(scene <= 1.0 / 12.0, low, high).to(x.dtype)
 
 
 class ACEScctTransferProfile(ColorTransferProfile):
@@ -185,7 +219,7 @@ class ACEScctTransferProfile(ColorTransferProfile):
 
 
 class HDRPQTransferProfile(ColorTransferProfile):
-    """SMPTE ST.2084 PQ EOTF/OETF normalized to 10,000 nits with 1.0 linear = 100 nits."""
+    """SMPTE ST.2084 PQ EOTF/OETF normalized to 10,000 nits with 1.0 linear = 203 nits (ComfyUI standard)."""
 
     name = "HDR PQ"
     _M1 = 2610.0 / 16384.0
@@ -193,7 +227,7 @@ class HDRPQTransferProfile(ColorTransferProfile):
     _C1 = 3424.0 / 4096.0
     _C2 = (2413.0 / 4096.0) * 32.0
     _C3 = (2392.0 / 4096.0) * 32.0
-    _REF_WHITE_NITS = 100.0
+    _REF_WHITE_NITS = 203.0
     _MAX_NITS = 10000.0
 
     def to_linear(self, x: torch.Tensor) -> torch.Tensor:
@@ -396,6 +430,7 @@ XYZ_TO_REC709 = _XYZ_TO_REC709_64.to(torch.float32)
 
 _GAMUT_SPECS = {
     "ACEScg": ((0.7130, 0.2930), (0.1650, 0.8300), (0.1280, 0.0440), (0.32168, 0.33767)),
+    "HDR": ((0.7080, 0.2920), (0.1700, 0.7970), (0.1310, 0.0460), (0.3127, 0.3290)),
     "HDR ACEScct": ((0.7130, 0.2930), (0.1650, 0.8300), (0.1280, 0.0440), (0.32168, 0.33767)),
     "HDR PQ": ((0.7080, 0.2920), (0.1700, 0.7970), (0.1310, 0.0460), (0.3127, 0.3290)),
     "ARRI LogC3": ((0.6840, 0.3130), (0.2210, 0.8480), (0.0861, -0.1020), (0.3127, 0.3290)),
@@ -428,7 +463,7 @@ COLOR_TRANSFER_PROFILES: Dict[str, ColorTransferProfile] = {
     "sRGB": SRGBTransferProfile(),
     "Rec.709": Rec709TransferProfile(),
     "Linear": LinearTransferProfile(),
-    "HDR": HDRLinearTransferProfile(),
+    "HDR": HDRHLGTransferProfile(),
     "HDR ACEScct": ACEScctTransferProfile(),
     "HDR LogC3": HDRLogC3TransferProfile(),
     "HDR PQ": HDRPQTransferProfile(),
@@ -460,6 +495,26 @@ def from_linear(x: torch.Tensor, color_space: str = "sRGB") -> torch.Tensor:
     if mat is not None:
         lin = _apply_3x3(lin, mat)
     return profile.from_linear(lin)
+
+
+def to_display_srgb(tensor_bhwc: torch.Tensor, source_space: str = "sRGB") -> torch.Tensor:
+    """Convert any tensor [B, H, W, 3] in `source_space` into tone-mapped display sRGB [0, 1] for previews."""
+    rgb = tensor_bhwc[..., :3].float()
+    eff_space = detect_input_color_space(rgb) if source_space == "Auto (Detect)" else str(source_space or "sRGB")
+    if eff_space == "sRGB":
+        if rgb.numel() == 0 or (float(rgb.max().item()) <= 1.05 and float(rgb.min().item()) >= -0.01):
+            return rgb.clamp(0.0, 1.0)
+        lin = to_linear(rgb, "sRGB").clamp(min=0.0)
+    else:
+        lin = to_linear(rgb, eff_space).clamp(min=0.0)
+
+    lum = _channel_dot(lin, (0.2126, 0.7152, 0.0722)).clamp(min=0.0)
+    peak = float(lum.max().item()) if lum.numel() > 0 else 1.0
+    if peak > 1.02:
+        p = max(peak, 1.05)
+        scale = (1.0 + lum / (p * p)) / (1.0 + lum)
+        lin = lin * scale
+    return from_linear(lin.clamp(0.0, 1.0), "sRGB").clamp(0.0, 1.0)
 
 
 def _expansion_alpha(strength: float) -> float:
@@ -503,12 +558,12 @@ def apply_subtractive_saturation(linear: torch.Tensor, amount: float) -> torch.T
     """Beer-Lambert optical density saturation: deepens rich colors instead of neon clipping."""
     if abs(amount) <= 1e-6:
         return linear
-    x_safe = linear.clamp(min=1e-4)
+    x_safe = linear.clamp(min=1e-6)
     density = -torch.log10(x_safe)
     mean_d = density.mean(dim=1, keepdim=True)
     density_out = mean_d + (1.0 + amount) * (density - mean_d)
-    out = torch.pow(10.0, (-density_out).clamp(min=-2.0, max=6.0))
-    return torch.where(linear > 1e-5, out, linear)
+    out = torch.pow(10.0, (-density_out).clamp(min=-6.0, max=6.0))
+    return torch.where(linear > 1e-6, out, linear)
 
 
 def apply_film_stock_color(

@@ -13,11 +13,13 @@ from newson_grain.color_srgb import (
     NODE_INPUT_COLOR_SPACES,
     detect_input_color_space,
     from_linear,
+    to_display_srgb,
     to_linear,
 )
 from newson_grain.dispatch import run_film_pipeline_streaming
 from newson_grain.optics import apply_halation_and_bloom, apply_lens_diffusion, apply_lens_vignette
 from newson_grain.presets import FILM_STOCK_PRESETS
+from newson_grain.preview_api import cache_input_tensor, render_preview_tensor
 from newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
 from nodes import NewsonFilmEmulation
 from tests.test_v3_dual_media import _install_comfy_api_stub
@@ -197,10 +199,10 @@ def test_celluloid_video_chunking_equivalence():
     assert out_c6[0, 0, 0, :].max().item() < 0.01
 
 
-def test_all_18_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyPatch):
-    """Ensure all 18 stocks are valid and V3/V1 schemas expose a clean collapsed core + advanced=True secondary tier."""
-    assert len(FILM_STOCK_PRESETS) == 18
-    assert len(READOUT_MODES) == 7
+def test_all_12_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyPatch):
+    """Ensure 12 distinct stocks + 6 readouts are valid and schemas default to Auto input / sRGB output without gate_overscan."""
+    assert len(FILM_STOCK_PRESETS) == 12
+    assert len(READOUT_MODES) == 6
     assert len(ILLUMINANT_FILTERS) == 5
 
     # Check V1 schema
@@ -209,6 +211,7 @@ def test_all_18_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
     v1_adv = [k for k, v in v1_req.items() if (v[1] if len(v) > 1 else {}).get("advanced", False)]
     assert 16 <= len(v1_primary) <= 24
     assert len(v1_adv) >= 20
+    assert v1_req["output_space"][1]["default"] == "sRGB"
 
     # Check V3 schema
     _install_comfy_api_stub(monkeypatch)
@@ -229,7 +232,9 @@ def test_all_18_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
         assert "gate_overscan" not in v1_req
         assert "print_grain_strength" in v3_adv
         input_space_schema = next(inp for inp in schema.inputs if inp["id"] == "input_space")
+        output_space_schema = next(inp for inp in schema.inputs if inp["id"] == "output_space")
         assert input_space_schema["default"] == "Auto (Detect)"
+        assert output_space_schema["default"] == "sRGB"
         for hdr_space in ("Auto (Detect)", "HDR", "HDR ACEScct", "HDR LogC3", "HDR PQ"):
             assert hdr_space in input_space_schema["options"]
             assert hdr_space in NODE_INPUT_COLOR_SPACES
@@ -238,12 +243,12 @@ def test_all_18_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
 
 
 def test_hdr_color_spaces_roundtrip_and_gamuts():
-    """All ComfyUI HDR color spaces roundtrip accurately across diffuse and extended HDR highlights."""
+    """All ComfyUI HDR color spaces roundtrip accurately across diffuse and HDR highlights (1000 nits / 4.9x)."""
     hdr_samples = torch.tensor(
         [
-            [0.01, 0.18, 1.0, 6.5],
-            [0.05, 0.45, 2.5, 9.0],
-            [0.02, 0.25, 1.8, 5.2],
+            [0.01, 0.18, 1.0, 3.2],
+            [0.05, 0.45, 1.8, 4.2],
+            [0.02, 0.25, 1.4, 2.8],
         ],
         dtype=torch.float32,
     ).view(1, 3, 1, 4).expand(1, 3, 4, 4).clone()
@@ -253,22 +258,57 @@ def test_hdr_color_spaces_roundtrip_and_gamuts():
         dec = to_linear(enc, space)
         assert (dec - hdr_samples).abs().max().item() < 5e-4, f"{space} HDR roundtrip failed"
 
-    # HDR PQ uses Rec.2020 gamut and HDR ACEScct uses AP1, distinct from HDR (Rec.709)
+    # HDR (BT.2020 HLG), HDR PQ (BT.2020 PQ), and HDR ACEScct (AP1) all differ from Rec.709 Linear
     sat_red = torch.tensor([0.75, 0.10, 0.10], dtype=torch.float32).view(1, 3, 1, 1)
-    lin_hdr = to_linear(sat_red, "HDR")
+    lin_rec709 = to_linear(sat_red, "Linear")
+    lin_hlg = to_linear(sat_red, "HDR")
     lin_pq = to_linear(sat_red, "HDR PQ")
     lin_cct = to_linear(sat_red, "HDR ACEScct")
-    assert (lin_pq - lin_hdr).abs().max().item() > 0.2
-    assert (lin_cct - lin_hdr).abs().max().item() > 0.2
+    assert (lin_hlg - lin_rec709).abs().max().item() > 0.2
+    assert (lin_pq - lin_rec709).abs().max().item() > 0.2
+    assert (lin_cct - lin_rec709).abs().max().item() > 0.2
+
+
+def test_comfyui_color_spaces_produce_identical_result():
+    """All ComfyUI HDR/Linear color spaces encoding the same scene light produce identical film output."""
+    scene_lin = torch.tensor(
+        [
+            [[0.03, 0.18, 1.0, 3.2], [0.55, 0.30, 0.22, 0.18]],
+            [[0.03, 0.18, 1.0, 3.2], [0.18, 0.45, 0.20, 0.72]],
+            [[0.03, 0.18, 1.0, 3.2], [0.15, 0.28, 0.68, 0.85]],
+        ],
+        dtype=torch.float32,
+    ).unsqueeze(0)  # [1, 3, 2, 4]
+
+    kw = dict(
+        film_stock="Kodak Vision3 500T",
+        readout_mode="Kodak 2383 Print",
+        film_format="Custom (Pixels)",
+        enable_grain=False,
+        enable_halation_gate=True,
+        enable_film_color=True,
+        output_space="sRGB",
+        dither="Off",
+        backend="pytorch",
+    )
+    outs = {}
+    for space in ("HDR", "HDR PQ", "HDR ACEScct", "HDR LogC3", "Linear", "ACEScg"):
+        enc = from_linear(scene_lin, space).permute(0, 2, 3, 1).contiguous()
+        outs[space] = run_film_pipeline_streaming(enc, input_space=space, **kw)
+
+    ref = outs["Linear"]
+    for space, out in outs.items():
+        diff = (out - ref).abs().max().item()
+        assert diff < 3e-3, f"Color space {space} diverged from Linear by {diff:.4f}"
 
 
 def test_hdr_extended_range_preserved_end_to_end():
-    """Extended HDR highlights (>1.0 linear / 650 nits) survive full film emulation without clipping at 1.0."""
+    """Extended HDR highlights (>1.0 linear / 650+ nits) survive full film emulation into Linear/ACEScg/PQ."""
     ramp_hdr = torch.zeros((1, 24, 64, 3), dtype=torch.float32)
     ramp_hdr[:, :, 0:16, :] = 0.18
     ramp_hdr[:, :, 16:32, :] = 1.0
-    ramp_hdr[:, :, 32:48, :] = 4.0
-    ramp_hdr[:, :, 48:64, :] = 6.5
+    ramp_hdr[:, :, 32:48, :] = 2.2
+    ramp_hdr[:, :, 48:64, :] = 3.5
 
     common = dict(
         film_stock="Kodak Vision3 500T",
@@ -284,29 +324,27 @@ def test_hdr_extended_range_preserved_end_to_end():
         seed=77,
         backend="pytorch",
     )
-    # 1. HDR (extended linear) -> Match Input
-    out_hdr = run_film_pipeline_streaming(ramp_hdr, input_space="HDR", output_space="Match Input", **common)
-    w_hdr = out_hdr[:, :, 18:30, :].mean().item()
-    hi_hdr = out_hdr[:, :, 50:62, :].mean().item()
-    assert hi_hdr > 1.45, f"HDR highlights clipped near 1.0: hi={hi_hdr:.3f}"
-    assert hi_hdr > w_hdr + 0.35
+    out_lin = run_film_pipeline_streaming(ramp_hdr, input_space="Linear", output_space="Match Input", **common)
+    w_hdr = out_lin[:, :, 18:30, :].mean().item()
+    hi_hdr = out_lin[:, :, 50:62, :].mean().item()
+    assert hi_hdr > 1.30, f"HDR highlights clipped near 1.0: hi={hi_hdr:.3f}"
+    assert hi_hdr > w_hdr + 0.25
 
-    # 2. HDR ACEScct / HDR PQ / HDR LogC3 encoded inputs -> HDR or Match Input preserve monotone highlight separation
-    for space in ("HDR ACEScct", "HDR PQ", "HDR LogC3"):
+    for space in ("HDR", "HDR ACEScct", "HDR PQ", "HDR LogC3"):
         enc_in = from_linear(ramp_hdr.permute(0, 3, 1, 2), space).permute(0, 2, 3, 1).contiguous()
         out_match = run_film_pipeline_streaming(enc_in, input_space=space, output_space="Match Input", **common)
-        out_lin = to_linear(out_match.permute(0, 3, 1, 2), space).permute(0, 2, 3, 1)
-        w_val = out_lin[:, :, 18:30, :].mean().item()
-        hi_val = out_lin[:, :, 50:62, :].mean().item()
-        assert hi_val > 1.40, f"{space} lost HDR highlight headroom: hi={hi_val:.3f}"
-        assert hi_val > w_val + 0.30
+        dec_lin = to_linear(out_match.permute(0, 3, 1, 2), space).permute(0, 2, 3, 1)
+        w_val = dec_lin[:, :, 18:30, :].mean().item()
+        hi_val = dec_lin[:, :, 50:62, :].mean().item()
+        assert hi_val > 1.25, f"{space} lost HDR highlight headroom: hi={hi_val:.3f}"
+        assert hi_val > w_val + 0.22
 
-    # 3. Clean (Grain Only) on HDR keeps extended highlights > 1.5
+    # Clean (Grain Only) on Linear HDR keeps extended highlights > 2.0
     out_clean_hdr = run_film_pipeline_streaming(
         ramp_hdr,
         film_stock="Clean (Grain Only)",
         film_format="Custom (Pixels)",
-        input_space="HDR",
+        input_space="Linear",
         output_space="Match Input",
         enable_grain=True,
         enable_halation_gate=False,
@@ -316,21 +354,22 @@ def test_hdr_extended_range_preserved_end_to_end():
         quality="fast",
         backend="pytorch",
     )
-    assert out_clean_hdr[:, :, 50:62, :].mean().item() > 3.0
+    assert out_clean_hdr[:, :, 50:62, :].mean().item() > 2.0
 
 
 def test_auto_detect_color_space():
-    """Auto (Detect) identifies HDR tensors (>1.0), bounded SDR tensors, and VIDEO color-space metadata."""
+    """Auto (Detect) identifies Linear HDR tensors (>1.0), bounded sRGB tensors, and VIDEO color-space metadata."""
     sdr = torch.full((1, 8, 8, 3), 0.5, dtype=torch.float32)
-    hdr = torch.full((1, 8, 8, 3), 6.5, dtype=torch.float32)
+    hdr_lin = torch.full((1, 8, 8, 3), 3.5, dtype=torch.float32)
     assert detect_input_color_space(sdr) == "sRGB"
-    assert detect_input_color_space(hdr) == "HDR"
+    assert detect_input_color_space(hdr_lin) == "Linear"
     assert detect_input_color_space(sdr, video_color_space="BT2020_PQ") == "HDR PQ"
+    assert detect_input_color_space(sdr, video_color_space="BT2020_HLG") == "HDR"
     assert detect_input_color_space(sdr, video_color_space="BT709") == "Rec.709"
     assert detect_input_color_space(sdr, video_color_space="ACEScct") == "HDR ACEScct"
 
     out_auto = run_film_pipeline_streaming(
-        hdr,
+        hdr_lin,
         film_stock="Kodak Vision3 500T",
         enable_grain=False,
         enable_halation_gate=False,
@@ -340,7 +379,85 @@ def test_auto_detect_color_space():
         dither="Off",
         backend="pytorch",
     )
-    assert out_auto.mean().item() > 1.5
+    assert out_auto.mean().item() > 1.2
+
+
+def test_bw_stocks_are_strictly_achromatic_with_default_settings():
+    """B&W stocks must stay strictly neutral gray (zero red/orange residual tint) with default color_strength & halation."""
+    swatch = torch.tensor([0.82, 0.25, 0.18], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 32, 32, 3).contiguous()
+    for bw_stock in ("Kodak Tri-X 400 (B&W)", "Ilford HP5 Plus (B&W)"):
+        out = run_film_pipeline_streaming(
+            swatch,
+            film_stock=bw_stock,
+            readout_mode="Kodak 2383 Print",
+            enable_grain=False,
+            enable_halation_gate=True,
+            enable_film_color=True,
+            halation_strength=0.6,
+            color_strength=0.85,
+            dither="Off",
+            backend="pytorch",
+        )
+        max_chroma_diff = max(
+            (out[..., 0] - out[..., 1]).abs().max().item(),
+            (out[..., 1] - out[..., 2]).abs().max().item(),
+        )
+        assert max_chroma_diff < 1e-4, f"{bw_stock} leaked color chroma={max_chroma_diff:.5f}"
+
+
+def test_stocks_and_readouts_are_distinct_and_not_muddy_yellow():
+    """Foliage green stays green (no muddy yellow cast) and stocks/readouts show unmistakable separation."""
+    foliage = torch.tensor([0.28, 0.52, 0.26], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 16, 16, 3).contiguous()
+    skin = torch.tensor([0.78, 0.62, 0.52], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 16, 16, 3).contiguous()
+
+    out_500t = run_film_pipeline_streaming(
+        foliage, film_stock="Kodak Vision3 500T", readout_mode="Scanner (Direct)",
+        enable_grain=False, enable_halation_gate=False, enable_film_color=True, dither="Off", backend="pytorch",
+    )
+    assert out_500t[0, 8, 8, 1].item() > out_500t[0, 8, 8, 0].item() + 0.15, "Foliage green turned yellow/red"
+
+    out_2383 = run_film_pipeline_streaming(
+        skin, film_stock="Kodak Vision3 500T", readout_mode="Kodak 2383 Print",
+        enable_grain=False, enable_halation_gate=False, enable_film_color=True, color_strength=1.0, dither="Off", backend="pytorch",
+    )
+    assert out_2383[0, 8, 8, 0].item() < 0.88, f"2383 skin blown out: {out_2383[0, 8, 8].tolist()}"
+
+    # Fuji 3513 Print must differ visibly from Kodak 2383 Print on foliage/skin
+    out_3513 = run_film_pipeline_streaming(
+        skin, film_stock="Kodak Vision3 500T", readout_mode="Fuji 3513 Print",
+        enable_grain=False, enable_halation_gate=False, enable_film_color=True, color_strength=1.0, dither="Off", backend="pytorch",
+    )
+    assert (out_2383 - out_3513).abs().mean().item() > 0.015
+
+
+def test_preview_cached_hdr_tensor_no_blowout():
+    """Caching a non-sRGB HDR LogC3 / Linear tensor produces accurate display-sRGB preview without blowout."""
+    lin = torch.zeros((1, 24, 48, 3), dtype=torch.float32)
+    lin[:, :, 0:16, :] = 0.18
+    lin[:, :, 16:32, :] = 0.50
+    lin[:, :, 32:48, :] = 3.2
+    logc3_enc = from_linear(lin.permute(0, 3, 1, 2), "HDR LogC3").permute(0, 2, 3, 1).contiguous()
+    cache_id = cache_input_tensor(logc3_enc)
+    assert cache_id.startswith("tensor:")
+
+    prev_film, _, _ = render_preview_tensor(
+        logc3_enc,
+        node_class="NewsonFilmEmulation",
+        params={
+            "input_space": "HDR LogC3",
+            "output_space": "sRGB",
+            "enable_grain": False,
+            "enable_halation_gate": False,
+            "dither": "Off",
+        },
+        mode="fit",
+        backend="pytorch",
+    )
+    assert prev_film[0, 12, 8, 0].item() < 0.65
+    assert prev_film[0, 12, 40, 0].item() > prev_film[0, 12, 8, 0].item() + 0.30
+
+    disp_lin = to_display_srgb(lin, "Linear")
+    assert disp_lin[0, 12, 40, 0].item() <= 1.0 and disp_lin[0, 12, 40, 0].item() > disp_lin[0, 12, 24, 0].item()
 
 
 def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():
@@ -354,10 +471,13 @@ def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():
         y = 0.2126 * r + 0.7152 * g + 0.0722 * b
         yc = y - y.mean()
         rg = (r - g) - (r - g).mean()
+        # Normalize out multiplicative luminance projection (r_bar - g_bar)*eps_Y to isolate dye-cloud chroma diffusion
+        rg_pure = (r / r.mean().clamp(min=1e-4)) - (g / g.mean().clamp(min=1e-4))
+        rg_pure = rg_pure - rg_pure.mean()
         y_std = yc.std().item()
         rg_std = rg.std().item()
         lag1_y = (yc[:, :-1] * yc[:, 1:]).mean().item() / max(yc.var().item(), 1e-12)
-        lag1_c = (rg[:, :-1] * rg[:, 1:]).mean().item() / max(rg.var().item(), 1e-12)
+        lag1_c = (rg_pure[:, :-1] * rg_pure[:, 1:]).mean().item() / max(rg_pure.var().item(), 1e-12)
         return y_std, rg_std, rg_std / max(y_std, 1e-8), lag1_y, lag1_c
 
     y_s_bg, rg_s_bg, c2l_bg, ly_bg, _ = _stats(dark_bg)

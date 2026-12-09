@@ -23,7 +23,6 @@ READOUT_MODES = (
     "Scanner (Frontier SP-3000)",
     "Scanner (Noritsu HS-1800)",
     "Kodak 2383 Print",
-    "Kodak 2393 Print",
     "Fuji 3513 Print",
     "Kodak Endura Paper (RA-4)",
 )
@@ -108,43 +107,51 @@ def _wratten_filter_transmittance(illuminant_filter: str, native_kelvin: float, 
 
 @lru_cache(maxsize=4)
 def _solve_jakob_hanika_reflectance_grid(table_size: int = 64) -> torch.Tensor:
-    """Solve smooth sigmoid spectra R(lambda) in (0, 1) across 64x64 CIE (x, y) grid.
+    """Solve 3-parameter sigmoid spectra R(lambda) in (0, 1) across 64x64 CIE (x, y) grid.
 
-    Cached once globally (~50 ms one-time setup). Guarantees neutral D65 white
-    corresponds to a flat uniform spectrum R(lambda) == 0.5 with zero color cast.
+    Uses the 80 nm spectral basis (Jakob & Hanika 2019) over 24 damped Gauss-Newton steps so
+    saturated greens/blues/reds yield authentic narrow-band physical reflectances while
+    neutral D65 white remains flat R(lambda) == 0.5 with zero color cast.
     """
     wl = _WL
     cmf_d65 = _cie_xyz_cmf_d65(wl)  # [3, 71]
-    z = (wl - 550.0) / 150.0
-    z_mat = torch.stack([z, z * z], dim=0)  # [2, 71]
+    z = (wl - 550.0) / 80.0
+    z_mat = torch.stack([z * z, z, torch.ones_like(z)], dim=0)  # [3, 71]
 
     coords = torch.linspace(0.0, 0.85, table_size, dtype=torch.float32)
     gy, gx = torch.meshgrid(coords, coords, indexing="ij")  # gy=y_cie, gx=x_cie
     tx = gx.reshape(-1)
     ty = gy.reshape(-1)
+    tz = (1.0 - tx - ty).clamp(min=0.01)
+    target_xyz = 0.48 * torch.stack([tx, ty, tz], dim=1)  # [N, 3]
 
-    c = torch.zeros((tx.numel(), 2), dtype=torch.float32)
-    eye2 = torch.eye(2, dtype=torch.float32).unsqueeze(0)
-    for _ in range(10):
-        arg = (c[:, 0:1] * z_mat[0:1] + c[:, 1:2] * z_mat[1:2]).clamp(-9.0, 9.0)
+    c = torch.zeros((tx.numel(), 3), dtype=torch.float32)
+    eye3 = torch.eye(3, dtype=torch.float32).unsqueeze(0)
+    for _ in range(24):
+        arg = (
+            c[:, 0:1] * z_mat[0:1]
+            + c[:, 1:2] * z_mat[1:2]
+            + c[:, 2:3] * z_mat[2:3]
+        ).clamp(-12.0, 12.0)
         refl = torch.sigmoid(arg)  # [N, 71]
         xyz = refl @ cmf_d65.t()  # [N, 3]
-        total = xyz.sum(dim=1, keepdim=True).clamp(min=1e-6)
-        pred_xy = xyz[:, :2] / total
-        err = torch.stack([tx, ty], dim=1) - pred_xy
+        err = target_xyz - xyz  # [N, 3]
 
         d_r = refl * (1.0 - refl)
-        d_xyz0 = (d_r * z_mat[0:1]) @ cmf_d65.t()
-        d_xyz1 = (d_r * z_mat[1:2]) @ cmf_d65.t()
-        j0 = (d_xyz0[:, :2] - pred_xy * d_xyz0.sum(dim=1, keepdim=True)) / total
-        j1 = (d_xyz1[:, :2] - pred_xy * d_xyz1.sum(dim=1, keepdim=True)) / total
-        jac = torch.stack([j0, j1], dim=-1)  # [N, 2, 2]
-        jtj = torch.bmm(jac.transpose(1, 2), jac) + 6e-3 * eye2
+        j0 = (d_r * z_mat[0:1]) @ cmf_d65.t()
+        j1 = (d_r * z_mat[1:2]) @ cmf_d65.t()
+        j2 = (d_r * z_mat[2:3]) @ cmf_d65.t()
+        jac = torch.stack([j0, j1, j2], dim=-1)  # [N, 3, 3]
+        jtj = torch.bmm(jac.transpose(1, 2), jac) + 3e-4 * eye3
         jte = torch.bmm(jac.transpose(1, 2), err.unsqueeze(-1))
         step = torch.linalg.solve(jtj, jte).squeeze(-1)
-        c = (c + step).clamp(-7.5, 7.5)
+        c = (c + 0.8 * step).clamp(-10.0, 10.0)
 
-    arg_final = (c[:, 0:1] * z_mat[0:1] + c[:, 1:2] * z_mat[1:2]).clamp(-9.0, 9.0)
+    arg_final = (
+        c[:, 0:1] * z_mat[0:1]
+        + c[:, 1:2] * z_mat[1:2]
+        + c[:, 2:3] * z_mat[2:3]
+    ).clamp(-12.0, 12.0)
     refl_grid = torch.sigmoid(arg_final)  # [N, 71]
     xyz_actual = refl_grid @ cmf_d65.t()
     norm_refl = refl_grid / xyz_actual.sum(dim=1, keepdim=True).clamp(min=1e-6)
@@ -163,38 +170,33 @@ def _observer_weights(wl: torch.Tensor) -> torch.Tensor:
 def _stock_spectral_sensitivity(profile_name: str, wl: torch.Tensor) -> torch.Tensor:
     """Multi-lobe empirical spectral sensitivity curves S_R, S_G, S_B [3, 71].
 
-    Includes authentic 580 nm green/red spectral separation notch (essential for
-    natural skin-tone separation) and Carey Lea yellow-filter short-wavelength cutoff.
+    Includes authentic 580 nm green/red spectral separation notch (clean greens and
+    accurate peach/coral skin separation without muddy olive crosstalk).
     """
     params: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float]] = {
-        "vision3_500t": ((644.0, 21.0, 19.0), (546.0, 22.0, 19.0), (450.0, 20.0, 18.0), 0.22),
-        "cinestill_800t": ((648.0, 22.0, 19.0), (544.0, 22.0, 19.0), (448.0, 20.0, 18.0), 0.20),
-        "vision3_250d": ((638.0, 20.0, 19.0), (547.0, 21.0, 19.0), (452.0, 19.0, 18.0), 0.24),
-        "vision3_50d": ((636.0, 19.0, 18.0), (546.0, 20.0, 18.0), (453.0, 18.0, 17.0), 0.26),
-        "vision3_200t": ((641.0, 20.0, 19.0), (545.0, 21.0, 19.0), (451.0, 19.0, 18.0), 0.23),
-        "portra_400": ((633.0, 22.0, 20.0), (544.0, 22.0, 20.0), (454.0, 20.0, 18.0), 0.24),
-        "portra_160": ((631.0, 21.0, 19.0), (545.0, 21.0, 19.0), (454.0, 19.0, 18.0), 0.25),
-        "portra_800": ((635.0, 23.0, 20.0), (543.0, 23.0, 20.0), (452.0, 20.0, 19.0), 0.21),
-        "ektar_100": ((642.0, 18.0, 18.0), (545.0, 19.0, 18.0), (450.0, 18.0, 17.0), 0.30),
-        "gold_200": ((632.0, 22.0, 21.0), (542.0, 22.0, 20.0), (455.0, 20.0, 19.0), 0.22),
-        "eterna_250d": ((640.0, 21.0, 19.0), (536.0, 23.0, 20.0), (452.0, 20.0, 19.0), 0.20),
-        "ektachrome_e100": ((636.0, 18.0, 17.0), (542.0, 18.0, 18.0), (452.0, 17.0, 17.0), 0.28),
-        "velvia_50": ((640.0, 16.0, 16.0), (540.0, 17.0, 17.0), (450.0, 16.0, 16.0), 0.34),
-        "provia_100f": ((635.0, 18.0, 18.0), (543.0, 18.0, 18.0), (453.0, 17.0, 17.0), 0.26),
+        "vision3_500t": ((636.0, 19.0, 18.0), (542.0, 20.0, 18.0), (452.0, 19.0, 18.0), 0.34),
+        "cinestill_800t": ((642.0, 20.0, 18.0), (539.0, 21.0, 18.0), (450.0, 19.0, 18.0), 0.30),
+        "vision3_250d": ((632.0, 19.0, 18.0), (543.0, 20.0, 18.0), (454.0, 19.0, 18.0), 0.34),
+        "portra_400": ((628.0, 20.0, 18.0), (544.0, 20.0, 19.0), (455.0, 19.0, 18.0), 0.36),
+        "ektar_100": ((638.0, 17.0, 16.0), (540.0, 18.0, 17.0), (451.0, 17.0, 16.0), 0.42),
+        "gold_200": ((629.0, 20.0, 19.0), (546.0, 20.0, 19.0), (454.0, 19.0, 18.0), 0.28),
+        "eterna_250d": ((636.0, 19.0, 18.0), (534.0, 21.0, 18.0), (453.0, 19.0, 18.0), 0.36),
+        "ektachrome_e100": ((634.0, 17.0, 16.0), (540.0, 17.0, 17.0), (452.0, 16.0, 16.0), 0.38),
+        "velvia_50": ((638.0, 15.0, 15.0), (538.0, 16.0, 16.0), (450.0, 15.0, 15.0), 0.44),
         "trix_400": ((610.0, 48.0, 36.0), (540.0, 52.0, 48.0), (460.0, 44.0, 44.0), 0.0),
         "hp5_plus": ((605.0, 46.0, 38.0), (542.0, 50.0, 48.0), (462.0, 44.0, 44.0), 0.0),
-        "doublex_5222": ((608.0, 45.0, 35.0), (540.0, 50.0, 46.0), (458.0, 44.0, 42.0), 0.0),
     }
     p_r, p_g, p_b, notch = params.get(profile_name, params["vision3_500t"])
     s_r = _skew_gauss(wl, *p_r)
     s_g = _skew_gauss(wl, *p_g)
     s_b = _skew_gauss(wl, *p_b)
     if notch > 0.0:
-        # 582 nm dye-sensitizer valley + Carey Lea yellow filter blocking blue leak into R/G
-        yellow_cutoff = torch.sigmoid((wl - 492.0) / 10.0)
-        sep_notch = (1.0 - notch * _gauss(wl, 582.0, 13.0)).clamp(min=0.2)
-        s_r = s_r * yellow_cutoff * sep_notch + 0.06 * _gauss(wl, 525.0, 18.0) * yellow_cutoff
-        s_g = s_g * yellow_cutoff * sep_notch + 0.05 * _gauss(wl, 495.0, 16.0)
+        # 582 nm dye-sensitizer valley + Carey Lea yellow-filter shortwave cutoff
+        yellow_cutoff = torch.sigmoid((wl - 498.0) / 10.0)
+        red_cutoff = torch.sigmoid((wl - 565.0) / 14.0)
+        sep_notch = (1.0 - notch * _gauss(wl, 582.0, 14.0)).clamp(min=0.15)
+        s_r = s_r * red_cutoff * sep_notch
+        s_g = s_g * yellow_cutoff * sep_notch + 0.04 * _gauss(wl, 498.0, 16.0)
     sens = torch.stack([s_r, s_g, s_b], dim=0)
     return sens / sens.sum(dim=1, keepdim=True).clamp(min=1e-6)
 
@@ -428,8 +430,30 @@ def evaluate_spectral_readout_exact(
     raw_mask = _default_orange_mask_for_profile(stock_profile, is_reversal, is_bw) if orange_mask is None else float(orange_mask)
     mask_s = min(max(raw_mask, 0.0), 1.0) if (not is_reversal and not is_bw) else 0.0
     is_scanner = ("Scanner" in readout_mode) or is_reversal
-    shoulder_knee = 1.20 if hdr_headroom else 0.58
-    shoulder_ceil = 12.0 if hdr_headroom else 1.28
+    shoulder_knee = 1.20 if hdr_headroom else 0.64
+    shoulder_ceil = 12.0 if hdr_headroom else 1.12
+
+    def _apply_readout_split_and_matrix(
+        vals: torch.Tensor,
+        mat_rows: Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]],
+        sh_tint: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        hi_tint: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        shadow_lift: float = 0.0,
+    ) -> torch.Tensor:
+        m = vals.new_tensor(mat_rows)
+        res = (vals @ m.t()).clamp(min=0.0)
+        if any(abs(v) > 1e-5 for v in sh_tint) or any(abs(v) > 1e-5 for v in hi_tint):
+            # Neutral mid-gray at u=0.50 gets 0 tint so END gray neutrality holds cleanly
+            lum_u = u.mean(dim=-1, keepdim=True)
+            w_sh = (1.0 - 2.0 * lum_u).clamp(min=0.0) ** 2
+            w_hi = (2.0 * lum_u - 1.0).clamp(min=0.0) ** 2
+            sh_t = vals.new_tensor(sh_tint).view(1, 3)
+            hi_t = vals.new_tensor(hi_tint).view(1, 3)
+            gain = (1.0 + w_sh * sh_t + w_hi * hi_t).clamp(min=0.5, max=1.5)
+            res = res * gain
+        if shadow_lift > 1e-6:
+            res = res * (1.0 - shadow_lift) + shadow_lift
+        return res
 
     if is_bw:
         luma_u = u.mean(dim=-1, keepdim=True)
@@ -444,16 +468,17 @@ def evaluate_spectral_readout_exact(
             out_l0 = 0.18 * torch.pow(10.0, torch.tensor(rel_d0 / gamma_bw, device=u.device).clamp(-4.0, bw_exp_cap))
             out_l = _soft_highlight_shoulder(_apply_shadow_zero_anchor(out_l, out_l0, luma_u), knee=shoulder_knee, ceiling=shoulder_ceil)
         else:
-            contrast_bw = (3.45 if "2393" in readout_mode else 3.2) * (1.0 + 0.25 * bb)
-            dmax_bw = 3.10 if "2393" in readout_mode else 2.95
+            contrast_bw = (2.75 if "Endura" in readout_mode else (2.80 if "3513" in readout_mode else 2.95)) * (1.0 + 0.25 * bb)
+            dmax_bw = 2.65 if "Endura" in readout_mode else 2.85
+            slope_bw = 0.92 if "Endura" in readout_mode else 0.78
             log_e_p = (0.5 - luma_u) * 2.2 - l_trim
             d_p = _print_hd_curve(log_e_p, contrast=contrast_bw, dmax=dmax_bw)
             d_p0 = _print_hd_curve(torch.zeros_like(log_e_p), contrast=contrast_bw, dmax=dmax_bw)
-            out_l = 0.18 * torch.pow(10.0, (-0.55 * (d_p - d_p0)).clamp(-4.0, bw_exp_cap))
+            out_l = 0.18 * torch.pow(10.0, (-slope_bw * (d_p - d_p0)).clamp(-4.0, bw_exp_cap))
             d_p_zero = _print_hd_curve(torch.full((1, 1), 1.1 - l_trim, device=u.device), contrast=contrast_bw, dmax=dmax_bw)
             d_p_mid = _print_hd_curve(torch.zeros((1, 1), device=u.device), contrast=contrast_bw, dmax=dmax_bw)
-            out_l0 = 0.18 * torch.pow(10.0, (-0.55 * (d_p_zero - d_p_mid)).clamp(-4.0, bw_exp_cap))
-            out_l = _apply_shadow_zero_anchor(out_l, out_l0, luma_u)
+            out_l0 = 0.18 * torch.pow(10.0, (-slope_bw * (d_p_zero - d_p_mid)).clamp(-4.0, bw_exp_cap))
+            out_l = _soft_highlight_shoulder(_apply_shadow_zero_anchor(out_l, out_l0, luma_u), knee=shoulder_knee, ceiling=shoulder_ceil)
         return out_l.clamp(0.0, 12.0 if hdr_headroom else 2.0).expand(-1, 3)
 
     d_neg = d_min_t + u * d_span  # [N, 3]
@@ -503,7 +528,7 @@ def evaluate_spectral_readout_exact(
             out = _apply_shadow_zero_anchor(out, out0, u)
         else:
             neg_exp_cap = 2.5 if hdr_headroom else 2.0
-            scan_gamma = 0.51 if scanner_kind == "Frontier" else (0.57 if scanner_kind == "Noritsu" else 0.54)
+            scan_gamma = 0.49 if scanner_kind == "Frontier" else (0.58 if scanner_kind == "Noritsu" else 0.54)
             trans_ref = _scan_trans(d_ref)
             trans_neg = _scan_trans(d_neg)
             scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
@@ -514,17 +539,36 @@ def evaluate_spectral_readout_exact(
             rel_d0 = -torch.log10(((trans_neg0 @ w_scan.t()).clamp(min=1e-6)) / scan_ref) + trim_scan
             out0 = 0.18 * torch.pow(10.0, (rel_d0 / scan_gamma).clamp(-4.0, neg_exp_cap))
             out = _apply_shadow_zero_anchor(out, out0, u)
+            if scanner_kind == "Frontier":
+                out = _apply_readout_split_and_matrix(
+                    out,
+                    ((1.05, -0.05, 0.00), (-0.02, 1.07, -0.05), (-0.03, 0.02, 1.01)),
+                    sh_tint=(-0.02, 0.015, 0.025),
+                    hi_tint=(0.02, 0.00, -0.02),
+                )
+            elif scanner_kind == "Noritsu":
+                out = _apply_readout_split_and_matrix(
+                    out,
+                    ((1.03, -0.01, -0.02), (-0.01, 1.00, 0.01), (-0.01, -0.02, 1.03)),
+                    sh_tint=(-0.02, 0.00, 0.02),
+                    hi_tint=(0.03, 0.01, -0.03),
+                    shadow_lift=0.0012,
+                )
         return _soft_highlight_shoulder(out, knee=shoulder_knee, ceiling=shoulder_ceil).clamp(min=0.0)
 
-    # Mode B: Two-stage Negative -> Cinema Print Stock (2383 / 2393 / 3513) or RA-4 Darkroom Paper (Endura)
+    # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513) or RA-4 Paper (Endura)
     if "3513" in readout_mode:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 3.55, 3.20, 2.2
+        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.70, 2.80, 1.78
+        print_mat = ((0.99, 0.00, 0.01), (-0.03, 1.06, -0.03), (0.00, 0.02, 0.98))
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.06, 0.04, 0.06), (-0.02, 0.01, 0.02), 0.0004
     elif "Endura" in readout_mode or "RA-4" in readout_mode:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 3.35, 2.55, 1.85
-    elif "2393" in readout_mode:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 4.18, 3.35, 2.2
+        print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 2.75, 2.72, 2.15
+        print_mat = ((1.03, 0.00, -0.03), (0.00, 1.01, -0.01), (-0.02, -0.01, 1.03))
+        sh_tint_p, hi_tint_p, sh_lift_p = (0.01, 0.00, -0.01), (0.03, 0.01, -0.03), 0.0018
     else:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 3.90, 3.20, 2.2
+        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 2.88, 2.88, 1.82
+        print_mat = ((1.07, -0.06, -0.01), (-0.02, 1.03, -0.01), (-0.04, -0.01, 1.05))
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.05, 0.02, 0.06), (0.04, 0.01, -0.05), 0.0004
 
     w_print = _narrowband_scanner_weights(wl, scanner_kind="Direct")
     w_obs = _observer_weights(wl)
@@ -565,6 +609,7 @@ def evaluate_spectral_readout_exact(
         d_wl_p0 = d_wl_p0 + bb * 0.65 * (d_p0.mean(dim=-1, keepdim=True) - d_print_ref.mean(dim=-1, keepdim=True))
     out0 = ((torch.pow(10.0, -d_wl_p0.clamp(0.0, 6.0)) @ w_obs.t()).clamp(min=1e-7) / proj_ref) * 0.18
     out = _apply_shadow_zero_anchor(out, out0, u)
+    out = _apply_readout_split_and_matrix(out, print_mat, sh_tint=sh_tint_p, hi_tint=hi_tint_p, shadow_lift=sh_lift_p)
     return _soft_highlight_shoulder(out, knee=shoulder_knee, ceiling=shoulder_ceil).clamp(min=0.0)
 
 
@@ -688,7 +733,7 @@ def apply_spectral_readout(
         printer_lights_q=pl_q,
         bleach_q=bb_q,
         orange_mask_q=mask_q,
-        lut_size=41,
+        lut_size=49,
         hdr_headroom=bool(hdr_headroom),
     )
     return torch.expm1(apply_tetrahedral_lut_3d(u_density_bchw, lut)).clamp(min=0.0)

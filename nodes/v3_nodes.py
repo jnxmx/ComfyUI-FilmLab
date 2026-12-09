@@ -85,7 +85,7 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                 io.Combo.Input(
                     "output_space",
                     options=list(OUTPUT_COLOR_SPACES),
-                    default="Match Input",
+                    default="sRGB",
                     advanced=True,
                 ),
                 io.Int.Input("chunk_size", default=8, min=1, max=32, advanced=True),
@@ -494,7 +494,7 @@ class NewsonFilmEmulationV3(io.ComfyNode):
         film_format="35mm 4-Perf",
         input_space="Auto (Detect)",
         seed=12345,
-        output_space="Match Input",
+        output_space="sRGB",
         chunk_size=8,
         enable_grain=True,
         grain_radius=0.22,
@@ -612,7 +612,12 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                 video_color_space=video_color_space,
             )
 
-        out_media, ui_payload = execute_on_media(images, _process)
+        out_media, ui_payload = execute_on_media(
+            images,
+            _process,
+            input_space=input_space,
+            output_space=output_space,
+        )
         return io.NodeOutput(out_media, ui=ui_payload)
 
 

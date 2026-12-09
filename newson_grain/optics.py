@@ -316,21 +316,28 @@ def apply_halation_and_bloom(
         # Green re-exposure only from stronger specular core (tighter inner penetration radius)
         green_penetration = _multi_scale_scatter(excess * (excess / (excess + 0.55)), core_rad * 0.65)
         tint_r, tint_g, tint_b = float(halation_tint[0]), float(halation_tint[1]), float(halation_tint[2])
-        halo_rgb = torch.cat(
-            [
-                tint_r * red_scatter,
-                tint_g * (0.45 * red_scatter + 0.90 * green_penetration),
-                tint_b * red_scatter,
-            ],
-            dim=1,
-        )
+        is_mono_tint = abs(tint_r - tint_g) < 1e-4 and abs(tint_r - tint_b) < 1e-4
+        if is_mono_tint:
+            halo_rgb = (tint_r * (0.75 * red_scatter + 0.25 * green_penetration)).expand(-1, 3, -1, -1)
+        else:
+            halo_rgb = torch.cat(
+                [
+                    tint_r * red_scatter,
+                    tint_g * (0.45 * red_scatter + 0.90 * green_penetration),
+                    tint_b * red_scatter,
+                ],
+                dim=1,
+            )
 
         # Tier 2: Wide multiple-bounce substrate Aura
         aura = max(float(halation_aura), 0.0)
         if aura > 1e-5:
             aura_scatter = _multi_scale_scatter(excess, min(core_rad * 2.6, 160.0))
-            tint_t = linear_bchw.new_tensor((tint_r, tint_g * 0.75, tint_b * 0.6)).view(1, 3, 1, 1)
-            halo_rgb = halo_rgb + (0.45 * aura) * aura_scatter * tint_t
+            if is_mono_tint:
+                halo_rgb = halo_rgb + (0.45 * aura * tint_r) * aura_scatter.expand(-1, 3, -1, -1)
+            else:
+                tint_t = linear_bchw.new_tensor((tint_r, tint_g * 0.75, tint_b * 0.6)).view(1, 3, 1, 1)
+                halo_rgb = halo_rgb + (0.45 * aura) * aura_scatter * tint_t
 
         out = out + hal_s * halo_rgb
     elif hal_s > 1e-5:
