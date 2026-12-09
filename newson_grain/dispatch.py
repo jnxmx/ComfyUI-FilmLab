@@ -16,9 +16,11 @@ from .color_srgb import (
     apply_subtractive_saturation,
     apply_tpdf_dither,
     compress_highlights,
+    detect_input_color_space,
     expand_highlights,
     from_linear,
     is_scene_referred,
+    is_unbounded_linear,
     to_linear,
 )
 from .grain_reference import compute_cell_size, newson_grain_forward_pytorch
@@ -520,6 +522,7 @@ def run_film_pipeline_streaming(
     backend: str = "auto",
     progress_callback: Optional[Callable[[int, int], None]] = None,
     reference_frame_width: Optional[int] = None,
+    video_color_space: Optional[str] = None,
 ) -> torch.Tensor:
     """Execute the 8-stage physical & chemical film emulation pipeline in VRAM-safe chunks."""
     if images_bhwc.dim() != 4:
@@ -532,6 +535,15 @@ def run_film_pipeline_streaming(
     orig_device = images_bhwc.device
     orig_dtype = images_bhwc.dtype
     compute_device = _get_compute_device(orig_device)
+
+    eff_in_space = (
+        detect_input_color_space(images_bhwc, video_color_space=video_color_space)
+        if input_space == "Auto (Detect)"
+        else input_space
+    )
+    eff_out_space = eff_in_space if (not output_space or output_space == "Match Input") else output_space
+    unbounded_out = is_unbounded_linear(eff_out_space)
+    hdr_out_headroom = is_scene_referred(eff_out_space)
 
     stock: FilmStockPreset = FILM_STOCK_PRESETS.get(
         film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"]
@@ -551,9 +563,8 @@ def run_film_pipeline_streaming(
     eff_grain_mode = "luminance" if (use_physical_color and stock.bw) else grain_mode
     eff_dye_mult = stock.dye_channel_mult if use_physical_color else (1.0, 1.0, 1.0)
     eff_halation_tint = stock.halation_tint if enable_film_color else (1.0, 0.25, 0.04)
-    eff_hi_exp = highlight_expansion if (enable_halation_gate and not is_scene_referred(input_space)) else 0.0
+    eff_hi_exp = highlight_expansion if (enable_halation_gate and not is_scene_referred(eff_in_space)) else 0.0
     constant_frame = temporal_seed == "fixed"
-    eff_out_space = input_space if (not output_space or output_space == "Match Input") else output_space
 
     # Resolve Campbell translucent dye-cloud kappa
     if float(cloud_softness) <= 0.02:
@@ -589,14 +600,14 @@ def run_film_pipeline_streaming(
                 not enable_grain
                 and not enable_halation_gate
                 and not enable_film_color
-                and eff_out_space == input_space
+                and eff_out_space == eff_in_space
             ):
                 processed_rgb = chunk_rgb
             else:
                 x = chunk_rgb.permute(0, 3, 1, 2).contiguous()
 
-                # Stage 0: Input Radiometry (Log/Linear or SDR + highlight reconstruction)
-                x = to_linear(x, input_space)
+                # Stage 0: Input Radiometry (Log/Linear/HDR or SDR + highlight reconstruction)
+                x = to_linear(x, eff_in_space)
                 if eff_hi_exp > 1e-6:
                     x = expand_highlights(x, eff_hi_exp)
 
@@ -765,6 +776,7 @@ def run_film_pipeline_streaming(
                         warmth=warmth,
                         printer_lights=p_lights,
                         bleach_bypass=bleach_bypass,
+                        hdr_headroom=hdr_out_headroom,
                     )
                     x_film_clean = _finalize_stock_color(y_clean_lut)
 
@@ -779,6 +791,7 @@ def run_film_pipeline_streaming(
                             warmth=warmth,
                             printer_lights=p_lights,
                             bleach_bypass=bleach_bypass,
+                            hdr_headroom=hdr_out_headroom,
                         )
                         grain_delta = y_grain_lut - y_clean_lut
                         if is_print_medium and float(print_grain_strength) > 1e-5:
@@ -816,26 +829,51 @@ def run_film_pipeline_streaming(
                         x = (x_film_clean + grain_delta).clamp(min=0.0)
                 else:
                     if enable_grain and float(grain_strength) > 1e-6:
-                        x = render_stochastic_grain(
-                            x,
-                            grain_radius=eff_radius,
-                            grain_dev=grain_dev,
-                            sigma_filter=sigma_filter,
-                            quality=quality,
-                            grain_mode=eff_grain_mode,
-                            grain_strength=grain_strength,
-                            color_correlation=color_correlation,
-                            dye_channel_mult=eff_dye_mult,
-                            film_format=film_format,
-                            seed=seed,
-                            frame_offset=start,
-                            constant_frame=constant_frame,
-                            constant_planes=constant_planes,
-                            backend=backend,
-                            reference_frame_width=ref_w,
-                            cloud_kappa=eff_kappa,
-                            sublayer_rolloff=False,
-                        )
+                        if is_scene_referred(eff_in_space):
+                            log_hdr_scale = math.log(17.0)
+                            u_hdr = (torch.log1p(x.clamp(min=0.0)) / log_hdr_scale).clamp(0.0, 1.0)
+                            u_hdr_g = render_stochastic_grain(
+                                u_hdr,
+                                grain_radius=eff_radius,
+                                grain_dev=grain_dev,
+                                sigma_filter=sigma_filter,
+                                quality=quality,
+                                grain_mode=eff_grain_mode,
+                                grain_strength=grain_strength,
+                                color_correlation=color_correlation,
+                                dye_channel_mult=eff_dye_mult,
+                                film_format=film_format,
+                                seed=seed,
+                                frame_offset=start,
+                                constant_frame=constant_frame,
+                                constant_planes=constant_planes,
+                                backend=backend,
+                                reference_frame_width=ref_w,
+                                cloud_kappa=eff_kappa,
+                                sublayer_rolloff=False,
+                            )
+                            x = torch.expm1(u_hdr_g.clamp(min=0.0) * log_hdr_scale)
+                        else:
+                            x = render_stochastic_grain(
+                                x,
+                                grain_radius=eff_radius,
+                                grain_dev=grain_dev,
+                                sigma_filter=sigma_filter,
+                                quality=quality,
+                                grain_mode=eff_grain_mode,
+                                grain_strength=grain_strength,
+                                color_correlation=color_correlation,
+                                dye_channel_mult=eff_dye_mult,
+                                film_format=film_format,
+                                seed=seed,
+                                frame_offset=start,
+                                constant_frame=constant_frame,
+                                constant_planes=constant_planes,
+                                backend=backend,
+                                reference_frame_width=ref_w,
+                                cloud_kappa=eff_kappa,
+                                sublayer_rolloff=False,
+                            )
                 # Stage 7: Film Damage (Dust/Lint/Scratches), Scanner Acutance, Gate Overscan & Output Encode
                 if enable_halation_gate and float(film_damage) > 1e-5:
                     x = apply_film_damage(x, film_damage, px_per_um=px_per_um, seed=seed, frame_offset=start)
@@ -847,7 +885,7 @@ def run_film_pipeline_streaming(
                     x = compress_highlights(x, eff_hi_exp)
 
                 x = from_linear(x, eff_out_space)
-                if enable_film_color:
+                if enable_film_color and not unbounded_out:
                     x = apply_tpdf_dither(x, mode=dither, seed=seed, frame_offset=start)
 
                 processed_rgb = x.permute(0, 2, 3, 1).contiguous()
@@ -874,7 +912,8 @@ def run_film_pipeline_streaming(
             else:
                 processed = processed_rgb
 
-            out_chunks.append(processed.clamp(0.0, 1.0).to(device=orig_device, dtype=orig_dtype))
+            out_bounded = processed.clamp(min=0.0) if unbounded_out else processed.clamp(0.0, 1.0)
+            out_chunks.append(out_bounded.to(device=orig_device, dtype=orig_dtype))
 
             if progress_callback is not None:
                 progress_callback(end, b)

@@ -14,6 +14,10 @@ INPUT_COLOR_SPACES = (
     "sRGB",
     "Rec.709",
     "Linear",
+    "HDR",
+    "HDR ACEScct",
+    "HDR LogC3",
+    "HDR PQ",
     "ACEScg",
     "ARRI LogC3",
     "ARRI LogC4",
@@ -22,9 +26,14 @@ INPUT_COLOR_SPACES = (
     "RED Log3G10",
     "Cineon",
 )
+NODE_INPUT_COLOR_SPACES = ("Auto (Detect)",) + INPUT_COLOR_SPACES
 OUTPUT_COLOR_SPACES = ("Match Input",) + INPUT_COLOR_SPACES
 SCENE_REFERRED_SPACES = {
     "Linear",
+    "HDR",
+    "HDR ACEScct",
+    "HDR LogC3",
+    "HDR PQ",
     "ACEScg",
     "ARRI LogC3",
     "ARRI LogC4",
@@ -33,11 +42,51 @@ SCENE_REFERRED_SPACES = {
     "RED Log3G10",
     "Cineon",
 }
+UNBOUNDED_LINEAR_SPACES = {"Linear", "ACEScg", "HDR"}
 DITHER_MODES = ("8-bit", "10-bit", "Off")
 
 
 def is_scene_referred(color_space: str) -> bool:
     return color_space in SCENE_REFERRED_SPACES
+
+
+def is_unbounded_linear(color_space: str) -> bool:
+    return color_space in UNBOUNDED_LINEAR_SPACES
+
+
+def detect_input_color_space(
+    images_bhwc: torch.Tensor,
+    video_color_space: Optional[str] = None,
+) -> str:
+    """Best-effort color-space auto-detection from VIDEO container metadata or tensor range."""
+    if video_color_space:
+        s = str(video_color_space).strip().lower()
+        if "acescct" in s:
+            return "HDR ACEScct"
+        if "acescg" in s:
+            return "ACEScg"
+        if "logc4" in s:
+            return "ARRI LogC4"
+        if "logc" in s:
+            return "HDR LogC3" if "hdr" in s else "ARRI LogC3"
+        if "pq" in s or "2084" in s or "bt2020" in s or "rec2020" in s:
+            return "HDR PQ"
+        if "linear" in s:
+            return "Linear"
+        if "hdr" in s:
+            return "HDR"
+        if "709" in s:
+            return "Rec.709"
+        if "srgb" in s:
+            return "sRGB"
+
+    rgb = images_bhwc[..., :3].float()
+    if rgb.numel() > 0:
+        max_val = float(rgb.max().item())
+        min_val = float(rgb.min().item())
+        if max_val > 1.05 or min_val < -0.01:
+            return "HDR"
+    return "sRGB"
 
 
 class ColorTransferProfile(ABC):
@@ -108,6 +157,61 @@ class ACEScgTransferProfile(LinearTransferProfile):
     name = "ACEScg"
 
 
+class HDRLinearTransferProfile(LinearTransferProfile):
+    """ComfyUI unbounded extended linear Rec.709 / scRGB HDR pass-through."""
+
+    name = "HDR"
+
+
+class ACEScctTransferProfile(ColorTransferProfile):
+    """Academy ACEScct piecewise log transfer function (AP1 primaries)."""
+
+    name = "HDR ACEScct"
+    _LIN_CUT = 0.0078125
+    _LOG_CUT = 0.155251141552511
+    _A = 10.5402377416545
+    _B = 0.0729055341958355
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = (x - self._B) / self._A
+        high = torch.pow(2.0, (x * 17.52 - 9.72).clamp(-30.0, 30.0))
+        return torch.where(x <= self._LOG_CUT, low, high).clamp(min=0.0)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        x_c = x.clamp(min=0.0)
+        low = self._A * x_c + self._B
+        high = (torch.log2(x_c.clamp(min=1e-12)) + 9.72) / 17.52
+        return torch.where(x_c <= self._LIN_CUT, low, high)
+
+
+class HDRPQTransferProfile(ColorTransferProfile):
+    """SMPTE ST.2084 PQ EOTF/OETF normalized to 10,000 nits with 1.0 linear = 100 nits."""
+
+    name = "HDR PQ"
+    _M1 = 2610.0 / 16384.0
+    _M2 = (2523.0 / 4096.0) * 128.0
+    _C1 = 3424.0 / 4096.0
+    _C2 = (2413.0 / 4096.0) * 32.0
+    _C3 = (2392.0 / 4096.0) * 32.0
+    _REF_WHITE_NITS = 100.0
+    _MAX_NITS = 10000.0
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        xd = x.to(torch.float64).clamp(0.0, 1.0)
+        p = torch.pow(xd, 1.0 / self._M2)
+        num = (p - self._C1).clamp(min=0.0)
+        den = (self._C2 - self._C3 * p).clamp(min=1e-18)
+        y = torch.pow(num / den, 1.0 / self._M1)
+        return (y * (self._MAX_NITS / self._REF_WHITE_NITS)).to(x.dtype)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        y = (x.to(torch.float64).clamp(min=0.0) * (self._REF_WHITE_NITS / self._MAX_NITS)).clamp(0.0, 1.0)
+        ym1 = torch.pow(y.clamp(min=1e-18), self._M1)
+        val = ((self._C1 + self._C2 * ym1) / (1.0 + self._C3 * ym1)).clamp(min=0.0)
+        out = torch.pow(val, self._M2)
+        return torch.where(y <= 1e-18, torch.zeros_like(out), out).to(x.dtype)
+
+
 class ARRILogC3TransferProfile(ColorTransferProfile):
     """ARRI LogC3 (EI 800) exact piecewise transfer function."""
 
@@ -131,6 +235,12 @@ class ARRILogC3TransferProfile(ColorTransferProfile):
         low = self._E * x_c + self._F
         high = self._C * torch.log10((self._A * x_c + self._B).clamp(min=1e-12)) + self._D
         return torch.where(x_c <= self._CUT, low, high)
+
+
+class HDRLogC3TransferProfile(ARRILogC3TransferProfile):
+    """ComfyUI HDR LogC3 transfer curve (ARRI LogC3 EI 800 curve with Rec.709 primaries)."""
+
+    name = "HDR LogC3"
 
 
 class ARRILogC4TransferProfile(ColorTransferProfile):
@@ -286,6 +396,8 @@ XYZ_TO_REC709 = _XYZ_TO_REC709_64.to(torch.float32)
 
 _GAMUT_SPECS = {
     "ACEScg": ((0.7130, 0.2930), (0.1650, 0.8300), (0.1280, 0.0440), (0.32168, 0.33767)),
+    "HDR ACEScct": ((0.7130, 0.2930), (0.1650, 0.8300), (0.1280, 0.0440), (0.32168, 0.33767)),
+    "HDR PQ": ((0.7080, 0.2920), (0.1700, 0.7970), (0.1310, 0.0460), (0.3127, 0.3290)),
     "ARRI LogC3": ((0.6840, 0.3130), (0.2210, 0.8480), (0.0861, -0.1020), (0.3127, 0.3290)),
     "ARRI LogC4": ((0.7347, 0.2653), (0.1424, 0.8576), (0.0991, -0.0308), (0.3127, 0.3290)),
     "Sony S-Log3": ((0.7660, 0.2750), (0.2250, 0.8000), (0.0890, -0.0870), (0.3127, 0.3290)),
@@ -316,6 +428,10 @@ COLOR_TRANSFER_PROFILES: Dict[str, ColorTransferProfile] = {
     "sRGB": SRGBTransferProfile(),
     "Rec.709": Rec709TransferProfile(),
     "Linear": LinearTransferProfile(),
+    "HDR": HDRLinearTransferProfile(),
+    "HDR ACEScct": ACEScctTransferProfile(),
+    "HDR LogC3": HDRLogC3TransferProfile(),
+    "HDR PQ": HDRPQTransferProfile(),
     "ACEScg": ACEScgTransferProfile(),
     "ARRI LogC3": ARRILogC3TransferProfile(),
     "ARRI LogC4": ARRILogC4TransferProfile(),
@@ -464,10 +580,15 @@ def apply_tpdf_dither(
     mode: str = "8-bit",
     seed: int = 12345,
     frame_offset: int = 0,
+    clamp_max: Optional[float] = 1.0,
 ) -> torch.Tensor:
     """Apply deterministic Triangular PDF dither to prevent codec banding in sky/shadows."""
     if mode == "Off":
-        return display_bchw.clamp(0.0, 1.0)
+        return (
+            display_bchw.clamp(0.0, clamp_max)
+            if clamp_max is not None
+            else display_bchw.clamp(min=0.0)
+        )
 
     levels = 255.0 if mode == "8-bit" else 1023.0
     b, c, h, w = display_bchw.shape
@@ -480,6 +601,11 @@ def apply_tpdf_dither(
         u1 = torch.rand((1, 1, h, w), generator=gen, dtype=torch.float32)
         u2 = torch.rand((1, 1, h, w), generator=gen, dtype=torch.float32)
         noise = ((u1 + u2 - 1.0) / levels).expand(1, c, h, w).to(device=display_bchw.device, dtype=display_bchw.dtype)
-        out[idx : idx + 1] = (out[idx : idx + 1] + noise).clamp(0.0, 1.0)
+        summed = out[idx : idx + 1] + noise
+        out[idx : idx + 1] = (
+            summed.clamp(0.0, clamp_max)
+            if clamp_max is not None
+            else summed.clamp(min=0.0)
+        )
 
     return out

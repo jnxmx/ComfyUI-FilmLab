@@ -183,7 +183,7 @@ def render_preview_tensor(
                 gate_weave=0.0,
                 film_breath=0.0,
                 film_damage=float(p.get("film_damage", 0.0)),
-                gate_overscan=float(p.get("gate_overscan", 0.0)),
+                gate_overscan=0.0,
                 callier_factor=float(p.get("callier_factor", 0.20)),
                 exposure_ev=float(p.get("exposure_ev", 0.0)),
                 push_pull=float(p.get("push_pull", 0.0)),
@@ -281,7 +281,7 @@ def render_preview_tensor(
         ty1 = ty0 + (y1 - y0)
         out_patch = out_patch[:, ty0:ty1, tx0:tx1, :].contiguous()
 
-    return out_patch.clamp(0.0, 1.0), (orig_h, orig_w), (x0, y0, x1, y1)
+    return out_patch.clamp(min=0.0), (orig_h, orig_w), (x0, y0, x1, y1)
 
 
 def _pil_to_tensor_bhwc(pil_img: Any) -> torch.Tensor:
@@ -294,7 +294,13 @@ def _pil_to_tensor_bhwc(pil_img: Any) -> torch.Tensor:
 def _tensor_to_png_bytes(tensor_bhwc: torch.Tensor) -> bytes:
     from PIL import Image
 
-    arr = (tensor_bhwc[0].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().contiguous()
+    rgb0 = tensor_bhwc[0].float()
+    if rgb0.numel() > 0 and float(rgb0.max().item()) > 1.05:
+        tm = rgb0.clamp(min=0.0)
+        tm = tm / (1.0 + 0.35 * tm)
+        rgb0 = from_linear(tm, "sRGB")
+
+    arr = (rgb0.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().contiguous()
     h, w, _ = arr.shape
     try:
         raw_bytes = arr.numpy().tobytes()

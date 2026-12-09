@@ -5,7 +5,11 @@ from __future__ import annotations
 from comfy_api.latest import io  # type: ignore
 
 if __package__ and "." in __package__:
-    from ..newson_grain.color_srgb import DITHER_MODES, INPUT_COLOR_SPACES, OUTPUT_COLOR_SPACES
+    from ..newson_grain.color_srgb import (
+        DITHER_MODES,
+        NODE_INPUT_COLOR_SPACES,
+        OUTPUT_COLOR_SPACES,
+    )
     from ..newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
     from ..newson_grain.optics import LENS_DIFFUSION_FILTERS
     from ..newson_grain.presets import (
@@ -17,7 +21,11 @@ if __package__ and "." in __package__:
     from ..newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
     from ._common import execute_on_media, make_progress_callback
 else:
-    from newson_grain.color_srgb import DITHER_MODES, INPUT_COLOR_SPACES, OUTPUT_COLOR_SPACES
+    from newson_grain.color_srgb import (
+        DITHER_MODES,
+        NODE_INPUT_COLOR_SPACES,
+        OUTPUT_COLOR_SPACES,
+    )
     from newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
     from newson_grain.optics import LENS_DIFFUSION_FILTERS
     from newson_grain.presets import (
@@ -64,8 +72,8 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                 ),
                 io.Combo.Input(
                     "input_space",
-                    options=list(INPUT_COLOR_SPACES),
-                    default="sRGB",
+                    options=list(NODE_INPUT_COLOR_SPACES),
+                    default="Auto (Detect)",
                 ),
                 io.Int.Input(
                     "seed",
@@ -316,15 +324,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                     advanced=True,
                 ),
                 io.Float.Input(
-                    "gate_overscan",
-                    default=0.0,
-                    min=0.0,
-                    max=1.0,
-                    step=0.05,
-                    tooltip="Physical rounded film-gate mask border matching the chosen film format.",
-                    advanced=True,
-                ),
-                io.Float.Input(
                     "callier_factor",
                     default=0.20,
                     min=0.0,
@@ -493,7 +492,7 @@ class NewsonFilmEmulationV3(io.ComfyNode):
         images,
         mask=None,
         film_format="35mm 4-Perf",
-        input_space="sRGB",
+        input_space="Auto (Detect)",
         seed=12345,
         output_space="Match Input",
         chunk_size=8,
@@ -527,7 +526,6 @@ class NewsonFilmEmulationV3(io.ComfyNode):
         pre_mtf_blur=0.0,
         gate_weave=0.60,
         film_breath=0.0,
-        gate_overscan=0.0,
         callier_factor=0.20,
         scanner_acutance=0.08,
         enable_film_color=True,
@@ -549,7 +547,7 @@ class NewsonFilmEmulationV3(io.ComfyNode):
         black_lift_offset=0.0,
         dither="8-bit",
     ) -> io.NodeOutput:
-        def _process(frames):
+        def _process(frames, video_color_space=None):
             progress_cb = make_progress_callback(frames.shape[0])
             return run_film_pipeline_streaming(
                 frames,
@@ -585,7 +583,7 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                 gate_weave=gate_weave,
                 film_breath=film_breath,
                 film_damage=film_damage,
-                gate_overscan=gate_overscan,
+                gate_overscan=0.0,
                 callier_factor=callier_factor,
                 exposure_ev=exposure_ev,
                 push_pull=push_pull,
@@ -611,6 +609,7 @@ class NewsonFilmEmulationV3(io.ComfyNode):
                 chunk_size=chunk_size,
                 backend=backend,
                 progress_callback=progress_cb,
+                video_color_space=video_color_space,
             )
 
         out_media, ui_payload = execute_on_media(images, _process)

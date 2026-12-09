@@ -410,6 +410,7 @@ def evaluate_spectral_readout_exact(
     printer_lights: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     bleach_bypass: float = 0.0,
     orange_mask: Optional[float] = None,
+    hdr_headroom: bool = False,
 ) -> torch.Tensor:
     """Direct 71-wavelength Beer-Lambert readout evaluator on normalized density u in [0, 1]^3.
 
@@ -427,30 +428,33 @@ def evaluate_spectral_readout_exact(
     raw_mask = _default_orange_mask_for_profile(stock_profile, is_reversal, is_bw) if orange_mask is None else float(orange_mask)
     mask_s = min(max(raw_mask, 0.0), 1.0) if (not is_reversal and not is_bw) else 0.0
     is_scanner = ("Scanner" in readout_mode) or is_reversal
+    shoulder_knee = 1.20 if hdr_headroom else 0.58
+    shoulder_ceil = 12.0 if hdr_headroom else 1.28
 
     if is_bw:
         luma_u = u.mean(dim=-1, keepdim=True)
         # B&W print/scan timing from printer lights + warmth average
         l_trim = 0.025 * ((pr + pg + pb) / 3.0)
+        bw_exp_cap = 2.5 if hdr_headroom else 1.5
         if is_scanner:
             gamma_bw = 0.51 if "Frontier" in readout_mode else (0.58 if "Noritsu" in readout_mode else 0.55)
             rel_d = (luma_u - 0.5) * (2.02 * (1.0 + 0.30 * bb)) + l_trim
-            out_l = 0.18 * torch.pow(10.0, (rel_d / gamma_bw).clamp(-4.0, 1.5))
+            out_l = 0.18 * torch.pow(10.0, (rel_d / gamma_bw).clamp(-4.0, bw_exp_cap))
             rel_d0 = -0.5 * (2.02 * (1.0 + 0.30 * bb)) + l_trim
-            out_l0 = 0.18 * torch.pow(10.0, torch.tensor(rel_d0 / gamma_bw, device=u.device).clamp(-4.0, 1.5))
-            out_l = _soft_highlight_shoulder(_apply_shadow_zero_anchor(out_l, out_l0, luma_u), knee=0.58, ceiling=1.28)
+            out_l0 = 0.18 * torch.pow(10.0, torch.tensor(rel_d0 / gamma_bw, device=u.device).clamp(-4.0, bw_exp_cap))
+            out_l = _soft_highlight_shoulder(_apply_shadow_zero_anchor(out_l, out_l0, luma_u), knee=shoulder_knee, ceiling=shoulder_ceil)
         else:
             contrast_bw = (3.45 if "2393" in readout_mode else 3.2) * (1.0 + 0.25 * bb)
             dmax_bw = 3.10 if "2393" in readout_mode else 2.95
             log_e_p = (0.5 - luma_u) * 2.2 - l_trim
             d_p = _print_hd_curve(log_e_p, contrast=contrast_bw, dmax=dmax_bw)
             d_p0 = _print_hd_curve(torch.zeros_like(log_e_p), contrast=contrast_bw, dmax=dmax_bw)
-            out_l = 0.18 * torch.pow(10.0, (-0.55 * (d_p - d_p0)).clamp(-4.0, 1.5))
+            out_l = 0.18 * torch.pow(10.0, (-0.55 * (d_p - d_p0)).clamp(-4.0, bw_exp_cap))
             d_p_zero = _print_hd_curve(torch.full((1, 1), 1.1 - l_trim, device=u.device), contrast=contrast_bw, dmax=dmax_bw)
             d_p_mid = _print_hd_curve(torch.zeros((1, 1), device=u.device), contrast=contrast_bw, dmax=dmax_bw)
-            out_l0 = 0.18 * torch.pow(10.0, (-0.55 * (d_p_zero - d_p_mid)).clamp(-4.0, 1.5))
+            out_l0 = 0.18 * torch.pow(10.0, (-0.55 * (d_p_zero - d_p_mid)).clamp(-4.0, bw_exp_cap))
             out_l = _apply_shadow_zero_anchor(out_l, out_l0, luma_u)
-        return out_l.clamp(0.0, 2.0).expand(-1, 3)
+        return out_l.clamp(0.0, 12.0 if hdr_headroom else 2.0).expand(-1, 3)
 
     d_neg = d_min_t + u * d_span  # [N, 3]
     neg_dye_set = "reversal_e100" if is_reversal else "negative"
@@ -477,6 +481,7 @@ def evaluate_spectral_readout_exact(
             return torch.pow(10.0, -d_wl.clamp(0.0, 6.0))
 
         if is_reversal:
+            rev_exp_cap = 2.5 if hdr_headroom else 1.8
             d_rev = d_min_t + (1.0 - u) * d_span
             trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))
             d_wl_rev = d_rev @ eps_neg
@@ -486,7 +491,7 @@ def evaluate_spectral_readout_exact(
             rev_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
             rel_d = torch.log10(((trans_rev @ w_scan.t()).clamp(min=1e-6)) / rev_ref) + trim_scan
             slope_rev = 1.12 * (1.0 + 0.18 * bb)
-            out = 0.18 * torch.pow(10.0, (rel_d * slope_rev).clamp(-4.0, 1.8))
+            out = 0.18 * torch.pow(10.0, (rel_d * slope_rev).clamp(-4.0, rev_exp_cap))
 
             d_rev0 = d_min_t + d_span
             d_wl_rev0 = d_rev0 @ eps_neg
@@ -494,21 +499,22 @@ def evaluate_spectral_readout_exact(
                 d_wl_rev0 = d_wl_rev0 + bb * 0.50 * (d_rev0.mean(dim=-1, keepdim=True) - d_ref.mean(dim=-1, keepdim=True))
             trans_rev0 = torch.pow(10.0, -d_wl_rev0.clamp(0.0, 6.0))
             rel_d0 = torch.log10(((trans_rev0 @ w_scan.t()).clamp(min=1e-6)) / rev_ref) + trim_scan
-            out0 = 0.18 * torch.pow(10.0, (rel_d0 * slope_rev).clamp(-4.0, 1.8))
+            out0 = 0.18 * torch.pow(10.0, (rel_d0 * slope_rev).clamp(-4.0, rev_exp_cap))
             out = _apply_shadow_zero_anchor(out, out0, u)
         else:
+            neg_exp_cap = 2.5 if hdr_headroom else 2.0
             scan_gamma = 0.51 if scanner_kind == "Frontier" else (0.57 if scanner_kind == "Noritsu" else 0.54)
             trans_ref = _scan_trans(d_ref)
             trans_neg = _scan_trans(d_neg)
             scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
             rel_d = -torch.log10(((trans_neg @ w_scan.t()).clamp(min=1e-6)) / scan_ref) + trim_scan
-            out = 0.18 * torch.pow(10.0, (rel_d / scan_gamma).clamp(-4.0, 2.0))
+            out = 0.18 * torch.pow(10.0, (rel_d / scan_gamma).clamp(-4.0, neg_exp_cap))
 
             trans_neg0 = _scan_trans(d_min_t)
             rel_d0 = -torch.log10(((trans_neg0 @ w_scan.t()).clamp(min=1e-6)) / scan_ref) + trim_scan
-            out0 = 0.18 * torch.pow(10.0, (rel_d0 / scan_gamma).clamp(-4.0, 2.0))
+            out0 = 0.18 * torch.pow(10.0, (rel_d0 / scan_gamma).clamp(-4.0, neg_exp_cap))
             out = _apply_shadow_zero_anchor(out, out0, u)
-        return _soft_highlight_shoulder(out, knee=0.58, ceiling=1.28).clamp(min=0.0)
+        return _soft_highlight_shoulder(out, knee=shoulder_knee, ceiling=shoulder_ceil).clamp(min=0.0)
 
     # Mode B: Two-stage Negative -> Cinema Print Stock (2383 / 2393 / 3513) or RA-4 Darkroom Paper (Endura)
     if "3513" in readout_mode:
@@ -559,7 +565,7 @@ def evaluate_spectral_readout_exact(
         d_wl_p0 = d_wl_p0 + bb * 0.65 * (d_p0.mean(dim=-1, keepdim=True) - d_print_ref.mean(dim=-1, keepdim=True))
     out0 = ((torch.pow(10.0, -d_wl_p0.clamp(0.0, 6.0)) @ w_obs.t()).clamp(min=1e-7) / proj_ref) * 0.18
     out = _apply_shadow_zero_anchor(out, out0, u)
-    return _soft_highlight_shoulder(out, knee=0.58, ceiling=1.28).clamp(min=0.0)
+    return _soft_highlight_shoulder(out, knee=shoulder_knee, ceiling=shoulder_ceil).clamp(min=0.0)
 
 
 @lru_cache(maxsize=64)
@@ -575,6 +581,7 @@ def _build_readout_lut_3d(
     bleach_q: float = 0.0,
     orange_mask_q: float = 0.0,
     lut_size: int = 33,
+    hdr_headroom: bool = False,
 ) -> torch.Tensor:
     """Build cached [N, N, N, 3] log1p-encoded 3D Beer-Lambert spectral readout LUT on CPU."""
     axis = torch.linspace(0.0, 1.0, lut_size, dtype=torch.float32)
@@ -592,6 +599,7 @@ def _build_readout_lut_3d(
         printer_lights=printer_lights_q,
         bleach_bypass=bleach_q,
         orange_mask=orange_mask_q,
+        hdr_headroom=hdr_headroom,
     )
     return torch.log1p(vals.clamp(min=0.0)).view(lut_size, lut_size, lut_size, 3).contiguous()
 
@@ -662,6 +670,7 @@ def apply_spectral_readout(
     warmth: float = 0.0,
     printer_lights: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     bleach_bypass: float = 0.0,
+    hdr_headroom: bool = False,
 ) -> torch.Tensor:
     """Apply cached 71-band Beer-Lambert spectral readout (Scanners, Prints, RA-4 Paper)."""
     warmth_q = round(float(warmth), 3)
@@ -680,5 +689,6 @@ def apply_spectral_readout(
         bleach_q=bb_q,
         orange_mask_q=mask_q,
         lut_size=41,
+        hdr_headroom=bool(hdr_headroom),
     )
     return torch.expm1(apply_tetrahedral_lut_3d(u_density_bchw, lut)).clamp(min=0.0)

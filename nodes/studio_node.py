@@ -5,7 +5,11 @@ from __future__ import annotations
 import torch
 
 if __package__ and "." in __package__:
-    from ..newson_grain.color_srgb import DITHER_MODES, INPUT_COLOR_SPACES, OUTPUT_COLOR_SPACES
+    from ..newson_grain.color_srgb import (
+        DITHER_MODES,
+        NODE_INPUT_COLOR_SPACES,
+        OUTPUT_COLOR_SPACES,
+    )
     from ..newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
     from ..newson_grain.optics import LENS_DIFFUSION_FILTERS
     from ..newson_grain.presets import (
@@ -17,7 +21,11 @@ if __package__ and "." in __package__:
     from ..newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
     from ._common import make_progress_callback, save_temp_preview_and_return
 else:
-    from newson_grain.color_srgb import DITHER_MODES, INPUT_COLOR_SPACES, OUTPUT_COLOR_SPACES
+    from newson_grain.color_srgb import (
+        DITHER_MODES,
+        NODE_INPUT_COLOR_SPACES,
+        OUTPUT_COLOR_SPACES,
+    )
     from newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
     from newson_grain.optics import LENS_DIFFUSION_FILTERS
     from newson_grain.presets import (
@@ -44,7 +52,7 @@ class NewsonFilmEmulation:
             "required": {
                 "images": ("IMAGE",),
                 "film_format": (list(FILM_FORMATS.keys()), {"default": "35mm 4-Perf"}),
-                "input_space": (list(INPUT_COLOR_SPACES), {"default": "sRGB"}),
+                "input_space": (list(NODE_INPUT_COLOR_SPACES), {"default": "Auto (Detect)"}),
                 "seed": ("INT", {"default": 12345, "min": 0, "max": 0x7FFFFFFF}),
                 "output_space": (list(OUTPUT_COLOR_SPACES), {"default": "Match Input", "advanced": True}),
                 "chunk_size": ("INT", {"default": 8, "min": 1, "max": 32, "advanced": True}),
@@ -80,7 +88,6 @@ class NewsonFilmEmulation:
                 "pre_mtf_blur": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.05, "advanced": True}),
                 "gate_weave": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
                 "film_breath": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
-                "gate_overscan": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "advanced": True}),
                 "callier_factor": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.05, "advanced": True}),
                 "scanner_acutance": ("FLOAT", {"default": 0.08, "min": 0.0, "max": 1.0, "step": 0.02, "advanced": True}),
                 # Section 3: Film Color & Lab
@@ -112,7 +119,7 @@ class NewsonFilmEmulation:
         self,
         images: torch.Tensor,
         film_format: str = "35mm 4-Perf",
-        input_space: str = "sRGB",
+        input_space: str = "Auto (Detect)",
         seed: int = 12345,
         output_space: str = "Match Input",
         chunk_size: int = 8,
@@ -146,7 +153,6 @@ class NewsonFilmEmulation:
         pre_mtf_blur: float = 0.0,
         gate_weave: float = 0.60,
         film_breath: float = 0.0,
-        gate_overscan: float = 0.0,
         callier_factor: float = 0.20,
         scanner_acutance: float = 0.08,
         enable_film_color: bool = True,
@@ -204,7 +210,7 @@ class NewsonFilmEmulation:
             gate_weave=gate_weave,
             film_breath=film_breath,
             film_damage=film_damage,
-            gate_overscan=gate_overscan,
+            gate_overscan=0.0,
             callier_factor=callier_factor,
             exposure_ev=exposure_ev,
             push_pull=push_pull,

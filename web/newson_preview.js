@@ -39,7 +39,6 @@ const SECTION_CHILDREN = {
         "pre_mtf_blur",
         "gate_weave",
         "film_breath",
-        "gate_overscan",
         "callier_factor",
         "scanner_acutance",
     ],
@@ -66,7 +65,7 @@ const SECTION_CHILDREN = {
 
 const DEFAULT_PARAMS = {
     film_format: "35mm 4-Perf",
-    input_space: "sRGB",
+    input_space: "Auto (Detect)",
     seed: 12345,
     output_space: "Match Input",
     chunk_size: 8,
@@ -100,7 +99,6 @@ const DEFAULT_PARAMS = {
     pre_mtf_blur: 0.0,
     gate_weave: 0.60,
     film_breath: 0.0,
-    gate_overscan: 0.0,
     callier_factor: 0.20,
     scanner_acutance: 0.08,
     enable_film_color: true,

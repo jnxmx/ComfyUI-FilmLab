@@ -8,7 +8,13 @@ import sys
 import pytest
 import torch
 
-from newson_grain.color_srgb import INPUT_COLOR_SPACES, from_linear, to_linear
+from newson_grain.color_srgb import (
+    INPUT_COLOR_SPACES,
+    NODE_INPUT_COLOR_SPACES,
+    detect_input_color_space,
+    from_linear,
+    to_linear,
+)
 from newson_grain.dispatch import run_film_pipeline_streaming
 from newson_grain.optics import apply_halation_and_bloom, apply_lens_diffusion, apply_lens_vignette
 from newson_grain.presets import FILM_STOCK_PRESETS
@@ -219,10 +225,122 @@ def test_all_18_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
         assert "film_damage" in v3_primary
         assert "printer_red" in v3_adv
         assert "illuminant_filter" in v3_adv
-        assert "gate_overscan" in v3_adv
+        assert "gate_overscan" not in v3_adv and "gate_overscan" not in v3_primary
+        assert "gate_overscan" not in v1_req
         assert "print_grain_strength" in v3_adv
+        input_space_schema = next(inp for inp in schema.inputs if inp["id"] == "input_space")
+        assert input_space_schema["default"] == "Auto (Detect)"
+        for hdr_space in ("Auto (Detect)", "HDR", "HDR ACEScct", "HDR LogC3", "HDR PQ"):
+            assert hdr_space in input_space_schema["options"]
+            assert hdr_space in NODE_INPUT_COLOR_SPACES
     finally:
         sys.modules.pop("nodes.v3_nodes", None)
+
+
+def test_hdr_color_spaces_roundtrip_and_gamuts():
+    """All ComfyUI HDR color spaces roundtrip accurately across diffuse and extended HDR highlights."""
+    hdr_samples = torch.tensor(
+        [
+            [0.01, 0.18, 1.0, 6.5],
+            [0.05, 0.45, 2.5, 9.0],
+            [0.02, 0.25, 1.8, 5.2],
+        ],
+        dtype=torch.float32,
+    ).view(1, 3, 1, 4).expand(1, 3, 4, 4).clone()
+
+    for space in ("HDR", "HDR ACEScct", "HDR LogC3", "HDR PQ"):
+        enc = from_linear(hdr_samples, space)
+        dec = to_linear(enc, space)
+        assert (dec - hdr_samples).abs().max().item() < 5e-4, f"{space} HDR roundtrip failed"
+
+    # HDR PQ uses Rec.2020 gamut and HDR ACEScct uses AP1, distinct from HDR (Rec.709)
+    sat_red = torch.tensor([0.75, 0.10, 0.10], dtype=torch.float32).view(1, 3, 1, 1)
+    lin_hdr = to_linear(sat_red, "HDR")
+    lin_pq = to_linear(sat_red, "HDR PQ")
+    lin_cct = to_linear(sat_red, "HDR ACEScct")
+    assert (lin_pq - lin_hdr).abs().max().item() > 0.2
+    assert (lin_cct - lin_hdr).abs().max().item() > 0.2
+
+
+def test_hdr_extended_range_preserved_end_to_end():
+    """Extended HDR highlights (>1.0 linear / 650 nits) survive full film emulation without clipping at 1.0."""
+    ramp_hdr = torch.zeros((1, 24, 64, 3), dtype=torch.float32)
+    ramp_hdr[:, :, 0:16, :] = 0.18
+    ramp_hdr[:, :, 16:32, :] = 1.0
+    ramp_hdr[:, :, 32:48, :] = 4.0
+    ramp_hdr[:, :, 48:64, :] = 6.5
+
+    common = dict(
+        film_stock="Kodak Vision3 500T",
+        readout_mode="Scanner (Direct)",
+        film_format="Custom (Pixels)",
+        enable_grain=True,
+        enable_halation_gate=True,
+        enable_film_color=True,
+        grain_radius=0.18,
+        grain_strength=0.45,
+        quality="fast",
+        dither="Off",
+        seed=77,
+        backend="pytorch",
+    )
+    # 1. HDR (extended linear) -> Match Input
+    out_hdr = run_film_pipeline_streaming(ramp_hdr, input_space="HDR", output_space="Match Input", **common)
+    w_hdr = out_hdr[:, :, 18:30, :].mean().item()
+    hi_hdr = out_hdr[:, :, 50:62, :].mean().item()
+    assert hi_hdr > 1.45, f"HDR highlights clipped near 1.0: hi={hi_hdr:.3f}"
+    assert hi_hdr > w_hdr + 0.35
+
+    # 2. HDR ACEScct / HDR PQ / HDR LogC3 encoded inputs -> HDR or Match Input preserve monotone highlight separation
+    for space in ("HDR ACEScct", "HDR PQ", "HDR LogC3"):
+        enc_in = from_linear(ramp_hdr.permute(0, 3, 1, 2), space).permute(0, 2, 3, 1).contiguous()
+        out_match = run_film_pipeline_streaming(enc_in, input_space=space, output_space="Match Input", **common)
+        out_lin = to_linear(out_match.permute(0, 3, 1, 2), space).permute(0, 2, 3, 1)
+        w_val = out_lin[:, :, 18:30, :].mean().item()
+        hi_val = out_lin[:, :, 50:62, :].mean().item()
+        assert hi_val > 1.40, f"{space} lost HDR highlight headroom: hi={hi_val:.3f}"
+        assert hi_val > w_val + 0.30
+
+    # 3. Clean (Grain Only) on HDR keeps extended highlights > 1.5
+    out_clean_hdr = run_film_pipeline_streaming(
+        ramp_hdr,
+        film_stock="Clean (Grain Only)",
+        film_format="Custom (Pixels)",
+        input_space="HDR",
+        output_space="Match Input",
+        enable_grain=True,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        grain_radius=0.18,
+        grain_strength=0.5,
+        quality="fast",
+        backend="pytorch",
+    )
+    assert out_clean_hdr[:, :, 50:62, :].mean().item() > 3.0
+
+
+def test_auto_detect_color_space():
+    """Auto (Detect) identifies HDR tensors (>1.0), bounded SDR tensors, and VIDEO color-space metadata."""
+    sdr = torch.full((1, 8, 8, 3), 0.5, dtype=torch.float32)
+    hdr = torch.full((1, 8, 8, 3), 6.5, dtype=torch.float32)
+    assert detect_input_color_space(sdr) == "sRGB"
+    assert detect_input_color_space(hdr) == "HDR"
+    assert detect_input_color_space(sdr, video_color_space="BT2020_PQ") == "HDR PQ"
+    assert detect_input_color_space(sdr, video_color_space="BT709") == "Rec.709"
+    assert detect_input_color_space(sdr, video_color_space="ACEScct") == "HDR ACEScct"
+
+    out_auto = run_film_pipeline_streaming(
+        hdr,
+        film_stock="Kodak Vision3 500T",
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        input_space="Auto (Detect)",
+        output_space="Match Input",
+        dither="Off",
+        backend="pytorch",
+    )
+    assert out_auto.mean().item() > 1.5
 
 
 def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():

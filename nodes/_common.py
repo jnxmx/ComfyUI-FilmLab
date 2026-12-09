@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
+
+if __package__ and "." in __package__:
+    from ..newson_grain.color_srgb import from_linear
+else:
+    from newson_grain.color_srgb import from_linear
 
 
 def make_progress_callback(total: int) -> Optional[Callable[[int, int], None]]:
@@ -51,8 +57,14 @@ def save_temp_preview_ui(out_bhwc: torch.Tensor) -> Optional[Dict[str, Any]]:
         fname = f"newson_grain_{uuid.uuid4().hex[:12]}.png"
         fpath = os.path.join(temp_dir, fname)
 
+        rgb0 = out_bhwc[0, ..., :3].float()
+        if rgb0.numel() > 0 and float(rgb0.max().item()) > 1.05:
+            tm = rgb0.clamp(min=0.0)
+            tm = tm / (1.0 + 0.35 * tm)
+            rgb0 = from_linear(tm, "sRGB")
+
         frame0 = (
-            (out_bhwc[0, ..., :3].clamp(0.0, 1.0) * 255.0)
+            (rgb0.clamp(0.0, 1.0) * 255.0)
             .round()
             .to(torch.uint8)
             .cpu()
@@ -111,17 +123,23 @@ def _wrap_video_output(orig_video: Any, out_frames: torch.Tensor, components: An
 
 def execute_on_media(
     media: Any,
-    process_fn: Callable[[torch.Tensor], torch.Tensor],
+    process_fn: Callable[..., torch.Tensor],
 ) -> Tuple[Any, Optional[Dict[str, Any]]]:
     """Process either an IMAGE tensor [B,H,W,C] or a ComfyUI VIDEO object, returning matching type."""
+    sig = inspect.signature(process_fn)
+    accepts_vcs = "video_color_space" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
     if isinstance(media, torch.Tensor):
-        out_frames = process_fn(media)
+        out_frames = process_fn(media, video_color_space=None) if accepts_vcs else process_fn(media)
         return out_frames, save_temp_preview_ui(out_frames)
 
     if hasattr(media, "get_components"):
         components = media.get_components()
         frames = components.images
-        out_frames = process_fn(frames)
+        video_cs = media.get_color_space() if hasattr(media, "get_color_space") else None
+        out_frames = process_fn(frames, video_color_space=video_cs) if accepts_vcs else process_fn(frames)
         out_video = _wrap_video_output(media, out_frames, components)
         return out_video, save_temp_preview_ui(out_frames)
 
