@@ -141,7 +141,7 @@ def render_preview_tensor(
         p = params or {}
         input_space = str(p.get("input_space", "sRGB"))
         film_format = str(p.get("film_format", "35mm 4-Perf"))
-        grain_radius = float(p.get("grain_radius", 0.16))
+        grain_radius = float(p.get("grain_radius", 0.22))
         if film_format == "Custom (Pixels)":
             grain_radius = max(0.005, grain_radius * rad_scale)
 
@@ -163,11 +163,11 @@ def render_preview_tensor(
                 grain_mode=str(p.get("grain_mode", "dye_clouds")),
                 grain_radius=grain_radius,
                 grain_dev=float(p.get("grain_dev", 0.22)),
-                sigma_filter=float(p.get("sigma_filter", 0.55)),
+                sigma_filter=float(p.get("sigma_filter", 0.65)),
                 grain_strength=float(p.get("grain_strength", 0.65)),
                 print_grain_strength=float(p.get("print_grain_strength", 0.35)),
                 cloud_softness=float(p.get("cloud_softness", 1.0)),
-                color_correlation=float(p.get("color_correlation", 0.45)),
+                color_correlation=float(p.get("color_correlation", 0.68)),
                 highlight_expansion=float(p.get("highlight_expansion", 0.65)),
                 lens_diffusion_filter=str(p.get("lens_diffusion_filter", "Black Pro-Mist")),
                 diffusion_strength=float(p.get("diffusion_strength", 0.0)),
@@ -198,7 +198,7 @@ def render_preview_tensor(
                 subtractive_sat_offset=float(p.get("subtractive_sat_offset", 0.0)),
                 shadow_toe_offset=float(p.get("shadow_toe_offset", 0.0)),
                 black_lift_offset=float(p.get("black_lift_offset", 0.0)),
-                scanner_acutance=float(p.get("scanner_acutance", 0.12)),
+                scanner_acutance=float(p.get("scanner_acutance", 0.08)),
                 dither="Off",
                 seed=seed,
                 temporal_seed="fixed",

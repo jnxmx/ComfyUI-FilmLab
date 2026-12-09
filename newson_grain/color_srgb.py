@@ -476,9 +476,10 @@ def apply_tpdf_dither(
     for idx in range(b):
         gen = torch.Generator(device="cpu")
         gen.manual_seed((int(seed) + int(frame_offset) + idx) & 0x7FFFFFFF)
-        u1 = torch.rand((1, c, h, w), generator=gen, dtype=torch.float32)
-        u2 = torch.rand((1, c, h, w), generator=gen, dtype=torch.float32)
-        noise = ((u1 + u2 - 1.0) / levels).to(device=display_bchw.device, dtype=display_bchw.dtype)
+        # Achromatic 1-channel TPDF dither prevents colored RGB speckles in deep shadows
+        u1 = torch.rand((1, 1, h, w), generator=gen, dtype=torch.float32)
+        u2 = torch.rand((1, 1, h, w), generator=gen, dtype=torch.float32)
+        noise = ((u1 + u2 - 1.0) / levels).expand(1, c, h, w).to(device=display_bchw.device, dtype=display_bchw.dtype)
         out[idx : idx + 1] = (out[idx : idx + 1] + noise).clamp(0.0, 1.0)
 
     return out

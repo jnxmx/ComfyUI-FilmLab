@@ -355,9 +355,10 @@ def apply_callier_contrast(
     if q <= 1e-5:
         return u_density_bchw
     u = u_density_bchw.clamp(0.0, 1.0)
-    local_mean = _separable_gaussian_blur(u, 0.85)
+    fine = _separable_gaussian_blur(u, 0.55)
+    coarse = _separable_gaussian_blur(u, 1.65)
     mid_weight = 4.0 * u * (1.0 - u)
-    return (u + 0.45 * q * mid_weight * (u - local_mean)).clamp(0.0, 1.0)
+    return (u + 0.70 * q * mid_weight * (fine - coarse)).clamp(0.0, 1.0)
 
 
 def apply_scanner_acutance(
@@ -365,12 +366,13 @@ def apply_scanner_acutance(
     amount: float,
     sigma: float = 0.7,
 ) -> torch.Tensor:
-    """Post-grain optical scanner unsharp mask emphasizing grain edge acutance."""
+    """Post-grain optical scanner clump-bandpass acutance (avoids sharpening 1px noise)."""
     amt = max(float(amount), 0.0)
     if amt <= 1e-5:
         return x_bchw
-    blurred = _separable_gaussian_blur(x_bchw, float(sigma))
-    return (x_bchw + amt * (x_bchw - blurred)).clamp(min=0.0)
+    fine = _separable_gaussian_blur(x_bchw, 0.50)
+    coarse = _separable_gaussian_blur(x_bchw, max(float(sigma) * 2.0, 1.4))
+    return (x_bchw + 1.45 * amt * (fine - coarse)).clamp(min=0.0)
 
 
 def apply_film_breath(

@@ -260,13 +260,13 @@ def _run_grain_plane_kernel(
 
 def render_stochastic_grain(
     linear_bchw: torch.Tensor,
-    grain_radius: float = 0.16,
+    grain_radius: float = 0.22,
     grain_dev: float = 0.22,
-    sigma_filter: float = 0.55,
+    sigma_filter: float = 0.65,
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
     grain_strength: float = 1.0,
-    color_correlation: float = 0.45,
+    color_correlation: float = 0.68,
     dye_channel_mult: Tuple[float, float, float] = (1.0, 0.85, 1.20),
     film_format: str = "35mm 4-Perf",
     seed: int = 12345,
@@ -294,8 +294,8 @@ def render_stochastic_grain(
     eff_rad = resolve_grain_radius(grain_radius, film_format, ref_w)
 
     # Selwyn's Granularity Law anti-undersampling floor (sigma_D proportional to r):
-    # keeps QMC sample rays overlapping grains cleanly when eff_rad < 0.20 px.
-    r_selwyn_floor = 0.20
+    # keeps QMC sample rays overlapping grains cleanly when eff_rad < 0.24 px.
+    r_selwyn_floor = 0.24
     if eff_rad < r_selwyn_floor:
         kernel_rad = r_selwyn_floor
         selwyn_atten = max(eff_rad / r_selwyn_floor, 0.0)
@@ -330,6 +330,13 @@ def render_stochastic_grain(
             backend=backend,
             cloud_kappa=cloud_kappa,
         )
+        if eff_sigma > 1e-4:
+            # Continuous optical scanner aperture PSF suppresses 1px QMC Nyquist white noise
+            sigma_recon = min(0.62 * eff_sigma, 0.65)
+            d_lum_s = _separable_gaussian_blur(luma_g - luma, sigma_recon) * math.sqrt(
+                1.0 + 3.2 * sigma_recon * sigma_recon
+            )
+            luma_g = (luma + d_lum_s).clamp(0.0, 1.0)
         if c == 1:
             return luma_g
         ratio = torch.where(luma > 1e-4, luma_g / luma.clamp(min=1e-4), torch.ones_like(luma))
@@ -404,24 +411,36 @@ def render_stochastic_grain(
         )
     else:
         corr = min(max(float(color_correlation), 0.0), 1.0)
+        g_lum = _run_luminance()
         if corr >= 0.999:
-            grained_base = _run_luminance()
-        elif corr <= 0.001:
-            grained_base = _run_dye_clouds()
+            grained_base = g_lum
         else:
+            # Physically model chromogenic dye clouds: clumped luminance core + laterally
+            # diffused zero-luminance opponent color clouds from oxidized CD-3/CD-4 developer.
             g_rgb = _run_dye_clouds()
-            g_lum = _run_luminance()
-            w_lum = corr
-            w_rgb = math.sqrt(max(0.0, 1.0 - corr * corr))
-            grained_base = (u_base + w_rgb * (g_rgb - u_base) + w_lum * (g_lum - u_base)).clamp(0.0, 1.0)
+            d_rgb = g_rgb - u_base
+            d_rgb_y = (
+                0.2126 * d_rgb[:, 0:1] + 0.7152 * d_rgb[:, 1:2] + 0.0722 * d_rgb[:, 2:3]
+            )
+            d_chroma = d_rgb - d_rgb_y
+            sigma_coupler = min(max(1.25, 1.35 * kernel_rad), 3.0)
+            d_chroma = _separable_gaussian_blur(d_chroma, sigma_coupler) * (2.2 * sigma_coupler)
+            if sublayer_rolloff:
+                luma_ref = (
+                    0.2126 * u_base[:, 0:1] + 0.7152 * u_base[:, 1:2] + 0.0722 * u_base[:, 2:3]
+                ).clamp(0.0, 1.0)
+                d_chroma = d_chroma * ((luma_ref / (luma_ref + 0.16)) ** 2)
+            w_chroma = (1.0 - corr) * 0.55
+            grained_base = (g_lum + w_chroma * d_chroma).clamp(0.0, 1.0)
 
     grain_delta = grained_base - u_base
     if selwyn_atten < 1.0 - 1e-6:
         grain_delta = grain_delta * selwyn_atten
     if sublayer_rolloff:
-        # Transition toward finer slow-sublayer crystals in dense highlights
-        sublayer_env = (1.0 - 0.50 * (u_base ** 3)).clamp(min=0.35)
-        grain_delta = grain_delta * sublayer_env
+        # Silver-halide latent-image shadow toe threshold + slow-sublayer highlight rolloff
+        toe_env = u_base / (u_base + 0.065)
+        hi_env = (1.0 - 0.50 * (u_base ** 3)).clamp(min=0.35)
+        grain_delta = grain_delta * toe_env * hi_env
 
     grained_full = (u_base + grain_delta).clamp(min=0.0) + specular_excess
     if strength < 1.0 - 1e-6:
@@ -452,13 +471,13 @@ def run_film_pipeline_streaming(
     illuminant_filter: str = "Auto (Stock Balanced)",
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
-    grain_radius: float = 0.16,
+    grain_radius: float = 0.22,
     grain_dev: float = 0.22,
-    sigma_filter: float = 0.55,
+    sigma_filter: float = 0.65,
     grain_strength: float = 0.65,
     print_grain_strength: float = 0.35,
     cloud_softness: float = 1.0,
-    color_correlation: float = 0.45,
+    color_correlation: float = 0.68,
     highlight_expansion: float = 0.65,
     lens_diffusion_filter: str = "Black Pro-Mist",
     diffusion_strength: float = 0.0,
@@ -489,7 +508,7 @@ def run_film_pipeline_streaming(
     subtractive_sat_offset: float = 0.0,
     shadow_toe_offset: float = 0.0,
     black_lift_offset: float = 0.0,
-    scanner_acutance: float = 0.12,
+    scanner_acutance: float = 0.08,
     dither: str = "8-bit",
     seed: int = 12345,
     temporal_seed: str = "per_frame",
@@ -714,15 +733,8 @@ def run_film_pipeline_streaming(
                         float(printer_blue) + ev_comp_pts,
                     )
 
-                    def _finalize_stock_readout(u_in: torch.Tensor, with_print_grain: bool) -> torch.Tensor:
-                        y = apply_spectral_readout(
-                            u_in,
-                            stock,
-                            readout_mode=readout_mode,
-                            warmth=warmth,
-                            printer_lights=p_lights,
-                            bleach_bypass=bleach_bypass,
-                        )
+                    def _finalize_stock_color(y_lut: torch.Tensor) -> torch.Tensor:
+                        y = y_lut
                         if not stock.bw:
                             mat = y.new_tensor(stock.matrix)
                             y = torch.einsum("ij,bjhw->bihw", mat, y).clamp(min=0.0)
@@ -744,21 +756,44 @@ def run_film_pipeline_streaming(
                         eff_lift = stock.black_lift + float(black_lift_offset)
                         if abs(eff_lift) > 1e-5:
                             y = y * (1.0 - eff_lift) + eff_lift
-                        if with_print_grain and is_print_medium and float(print_grain_strength) > 1e-5:
-                            # Stage 6b: Independent fine positive print/paper grain delta added cleanly
-                            # over negative grain without low-pass blurring the negative grain core.
-                            print_rad = max(0.06, eff_radius * 0.48)
-                            print_s = min(1.0, float(grain_strength) * float(print_grain_strength) * 0.55)
-                            y_macro = _separable_gaussian_blur(y.clamp(0.0, 1.0), 1.0)
+                        return y.clamp(min=0.0)
+
+                    y_clean_lut = apply_spectral_readout(
+                        u_dens_clean,
+                        stock,
+                        readout_mode=readout_mode,
+                        warmth=warmth,
+                        printer_lights=p_lights,
+                        bleach_bypass=bleach_bypass,
+                    )
+                    x_film_clean = _finalize_stock_color(y_clean_lut)
+
+                    if has_grain:
+                        # Compute physical Beer-Lambert density-to-light grain delta directly
+                        # before nonlinear subtractive saturation so log chroma stretching never
+                        # amplifies per-pixel RGB grain into digital colored sensor noise.
+                        y_grain_lut = apply_spectral_readout(
+                            u_dens_grained,
+                            stock,
+                            readout_mode=readout_mode,
+                            warmth=warmth,
+                            printer_lights=p_lights,
+                            bleach_bypass=bleach_bypass,
+                        )
+                        grain_delta = y_grain_lut - y_clean_lut
+                        if is_print_medium and float(print_grain_strength) > 1e-5:
+                            print_rad = max(0.08, eff_radius * 0.48)
+                            print_s = min(1.0, float(grain_strength) * float(print_grain_strength) * 0.50)
+                            y_macro = _separable_gaussian_blur(y_clean_lut.clamp(0.0, 1.0), 1.0)
                             y_p_grained = render_stochastic_grain(
                                 y_macro,
                                 grain_radius=print_rad,
                                 grain_dev=grain_dev * 0.7,
-                                sigma_filter=max(sigma_filter * 0.8, 0.35),
+                                sigma_filter=max(sigma_filter * 0.8, 0.45),
                                 quality="fast" if quality in ("balanced", "high", "ultra") else quality,
                                 grain_mode=eff_grain_mode,
                                 grain_strength=print_s,
-                                color_correlation=min(1.0, float(color_correlation) + 0.2),
+                                color_correlation=min(1.0, float(color_correlation) + 0.18),
                                 dye_channel_mult=eff_dye_mult,
                                 film_format=film_format,
                                 seed=(int(seed) ^ 0x5BF03635) & 0x7FFFFFFF,
@@ -770,22 +805,15 @@ def run_film_pipeline_streaming(
                                 cloud_kappa=max(eff_kappa * 1.15, 1.8) if eff_kappa > 0.0 else 0.0,
                                 sublayer_rolloff=False,
                             )
-                            y = (y + (y_p_grained - y_macro)).clamp(min=0.0)
-                        return y.clamp(min=0.0)
-
-                    x_film_grained = _finalize_stock_readout(u_dens_grained, with_print_grain=has_grain)
+                            grain_delta = grain_delta + (y_p_grained - y_macro)
+                    else:
+                        grain_delta = 0.0
 
                     if abs(float(color_strength) - 1.0) > 1e-5:
-                        if has_grain:
-                            x_film_clean = _finalize_stock_readout(u_dens_clean, with_print_grain=False)
-                            grain_delta = x_film_grained - x_film_clean
-                        else:
-                            x_film_clean = x_film_grained
-                            grain_delta = 0.0
                         x_graded = x_pre_color + float(color_strength) * (x_film_clean - x_pre_color)
                         x = (x_graded + grain_delta).clamp(min=0.0)
                     else:
-                        x = x_film_grained
+                        x = (x_film_clean + grain_delta).clamp(min=0.0)
                 else:
                     if enable_grain and float(grain_strength) > 1e-6:
                         x = render_stochastic_grain(
