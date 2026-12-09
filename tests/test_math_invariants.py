@@ -6,15 +6,15 @@ import pytest
 import torch
 
 from __init__ import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
-from newson_grain.color_srgb import (
+from film_lab.color_srgb import (
     compress_highlights,
     expand_highlights,
     from_linear,
     to_linear,
 )
-from newson_grain.dispatch import render_stochastic_grain, run_film_pipeline_streaming
-from newson_grain.presets import FILM_STOCK_PRESETS, GRAIN_MODES
-from nodes import NewsonFilmEmulation
+from film_lab.dispatch import render_stochastic_grain, run_film_pipeline_streaming
+from film_lab.presets import FILM_STOCK_PRESETS, GRAIN_MODES
+from nodes import FilmLabEmulation
 
 
 def test_transfer_roundtrip_exact():
@@ -98,7 +98,7 @@ def test_zero_strength_identity():
     out_g = render_stochastic_grain(x_bchw, grain_strength=0.0, backend="pytorch")
     assert (out_g - x_bchw).abs().max().item() < 1e-6
 
-    node_studio = NewsonFilmEmulation()
+    node_studio = FilmLabEmulation()
     (out_s,) = node_studio.emulate_film(
         images,
         film_stock="Clean (Grain Only)",
@@ -178,7 +178,7 @@ def test_alpha_and_mask_preservation():
 
 
 def test_all_nodes_smoke_and_presets():
-    assert set(NODE_CLASS_MAPPINGS.keys()) == {"NewsonFilmEmulation"}
+    assert set(NODE_CLASS_MAPPINGS.keys()) == {"FilmLabEmulation"}
     assert set(NODE_DISPLAY_NAME_MAPPINGS.keys()) == set(NODE_CLASS_MAPPINGS.keys())
 
     for cls in NODE_CLASS_MAPPINGS.values():
@@ -190,7 +190,7 @@ def test_all_nodes_smoke_and_presets():
     gen = torch.Generator().manual_seed(321)
     images = torch.rand((2, 64, 80, 3), generator=gen, dtype=torch.float32)
 
-    studio = NewsonFilmEmulation()
+    studio = FilmLabEmulation()
     for stock_name in FILM_STOCK_PRESETS:
         (res,) = studio.emulate_film(
             images,
@@ -222,7 +222,7 @@ def test_calibrated_halation_visible_halo_on_srgb_highlights():
     img = torch.full((1, 96, 96, 3), 0.05, dtype=torch.float32)
     img[:, 36:60, 36:60, :] = 0.85  # Bright sRGB square (linear ~0.69)
 
-    studio = NewsonFilmEmulation()
+    studio = FilmLabEmulation()
     (no_hal,) = studio.emulate_film(
         img,
         enable_grain=False,

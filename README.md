@@ -1,4 +1,4 @@
-# ComfyUI-NewsonGrain
+# ComfyUI-FilmLab
 
 Physically-based stochastic film grain and sRGB cinema film emulation for **ComfyUI**, designed for high-speed video and image post-processing on **RTX 30 / 40 / 50 (CUDA 12.8 – 13.2)**, **Triton**, and **PyTorch (MPS / CPU)**.
 
@@ -26,7 +26,7 @@ Clean-room **MIT-licensed** implementation combining:
 
 | Node | Purpose |
 | :--- | :--- |
-| **Newson Film Emulation (sRGB Studio)** | Complete all-in-one sRGB cinema emulation node with 8 film stocks, format scaling (`8mm`, `Super 16mm`, `35mm 4-Perf`, `65mm IMAX`), `MASK` support, and streaming batch execution. |
+| **FilmLab (Film Emulation Studio)** | Complete all-in-one sRGB cinema emulation node with 8 film stocks, format scaling (`8mm`, `Super 16mm`, `35mm 4-Perf`, `65mm IMAX`), `MASK` support, and streaming batch execution. |
 | **Newson Stochastic Grain** | Standalone Newson/ChickenDream/Dye-Clouds grain node with `luminance`, `rgb`, and `dye_clouds` modes plus dataset augmentation radius jitter. |
 | **Newson Halation & Gate Weave** | Standalone linear-light red-orange halation, neutral bloom, optical pre-MTF softening, and chunk-invariant temporal gate weave. |
 | **Newson Film Color (sRGB)** | Standalone sRGB-safe film stock grading, Beer-Lambert subtractive saturation, shadow toe, black lift, and TPDF dithering. |
@@ -39,7 +39,7 @@ Clone into `ComfyUI/custom_nodes/`:
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/jnxmx/ComfyUI-NewsonGrain.git
+git clone https://github.com/jnxmx/ComfyUI-FilmLab.git
 ```
 
 Requirements: `torch>=2.1.0` (already present in ComfyUI).
@@ -67,5 +67,5 @@ python tests/benchmark.py
 ## Быстрый старт (RU)
 
 Ноды появляются в ComfyUI в категории **`image/film`**:
-- Для готового видео из ComfyUI / Wan / Sora / Flux используйте **`Newson Film Emulation (sRGB Studio)`** в режиме `film_stock = Kodak Vision3 500T`, `film_format = 35mm 4-Perf`, `quality = balanced`, `grain_mode = dye_clouds`.
+- Для готового видео из ComfyUI / Wan / Sora / Flux используйте **`FilmLab (Film Emulation Studio)`** в режиме `film_stock = Kodak Vision3 500T`, `film_format = 35mm 4-Perf`, `quality = balanced`, `grain_mode = dye_clouds`.
 - На RTX 30 / 40 / 50 (`backend = auto`) автоматически выбирается нативный CUDA C++ кернел (или Triton, если в системе не установлен `nvcc`).

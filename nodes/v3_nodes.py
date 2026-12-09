@@ -5,36 +5,36 @@ from __future__ import annotations
 from comfy_api.latest import io  # type: ignore
 
 if __package__ and "." in __package__:
-    from ..newson_grain.color_srgb import (
+    from ..film_lab.color_srgb import (
         DITHER_MODES,
         NODE_INPUT_COLOR_SPACES,
         OUTPUT_COLOR_SPACES,
     )
-    from ..newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
-    from ..newson_grain.optics import LENS_DIFFUSION_FILTERS
-    from ..newson_grain.presets import (
+    from ..film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
+    from ..film_lab.optics import LENS_DIFFUSION_FILTERS
+    from ..film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from ..newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
+    from ..film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
     from ._common import execute_on_media, make_progress_callback
 else:
-    from newson_grain.color_srgb import (
+    from film_lab.color_srgb import (
         DITHER_MODES,
         NODE_INPUT_COLOR_SPACES,
         OUTPUT_COLOR_SPACES,
     )
-    from newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
-    from newson_grain.optics import LENS_DIFFUSION_FILTERS
-    from newson_grain.presets import (
+    from film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
+    from film_lab.optics import LENS_DIFFUSION_FILTERS
+    from film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
+    from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
     from nodes._common import execute_on_media, make_progress_callback
 
 
@@ -42,18 +42,18 @@ def _media_template() -> io.MatchType.Template:
     return io.MatchType.Template("media", allowed_types=[io.Image, io.Video])
 
 
-class NewsonFilmEmulationV3(io.ComfyNode):
+class FilmLabEmulationV3(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
         media_t = _media_template()
         return io.Schema(
-            node_id="NewsonFilmEmulation",
-            display_name="Newson Film Emulation (sRGB Studio)",
+            node_id="FilmLabEmulation",
+            display_name="FilmLab (Film Emulation Studio)",
             category="image/film",
             search_aliases=[
                 "film grain",
                 "halation",
-                "newson",
+                "filmlab",
                 "chickendream",
                 "film emulation",
                 "film color",
@@ -622,5 +622,5 @@ class NewsonFilmEmulationV3(io.ComfyNode):
 
 
 V3_NODES = [
-    NewsonFilmEmulationV3,
+    FilmLabEmulationV3,
 ]

@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const TARGET_NODES = new Set(["NewsonFilmEmulation"]);
+const TARGET_NODES = new Set(["FilmLabEmulation"]);
 
 const MIN_EMPTY_HEIGHT = 136;
 const MIN_MEDIA_HEIGHT = 176;
@@ -194,7 +194,7 @@ function mediaElementToDataUrl(el) {
 function extractMediaFromNode(upNode, onAsyncReady) {
     // 1. Execution output cache (Newson*, PreviewImage, SaveImage, VHS, etc.)
     const nodeOut = app.nodeOutputs?.[String(upNode.id)];
-    for (const key of ["newson_preview", "images", "gifs", "videos"]) {
+    for (const key of ["filmlab_preview", "images", "gifs", "videos"]) {
         if (nodeOut?.[key]?.length) {
             const meta = nodeOut[key][0];
             if (meta?.filename) {
@@ -237,8 +237,8 @@ function extractMediaFromNode(upNode, onAsyncReady) {
                     if (dataUrl) return { data_url: dataUrl };
                     const parsed = parseViewUrl(el.currentSrc || el.src);
                     if (parsed) return parsed;
-                    if (onAsyncReady && !el._newsonListening) {
-                        el._newsonListening = true;
+                    if (onAsyncReady && !el._filmlabListening) {
+                        el._filmlabListening = true;
                         el.addEventListener("loadeddata", () => onAsyncReady(), { once: true });
                     }
                 } else if (el.tagName === "IMG") {
@@ -333,7 +333,7 @@ function collectNodeParams(node) {
     const params = {};
     if (!node.widgets) return params;
     for (const w of node.widgets) {
-        if (!w || !w.name || w.name === "newson_preview") continue;
+        if (!w || !w.name || w.name === "filmlab_preview") continue;
         params[w.name] = w.value;
     }
     return params;
@@ -426,8 +426,8 @@ function createEmptyPlaceholderElement() {
 }
 
 function attachPreviewWidget(node) {
-    if (node._newsonPreviewAttached) return;
-    node._newsonPreviewAttached = true;
+    if (node._filmlabPreviewAttached) return;
+    node._filmlabPreviewAttached = true;
 
     const state = {
         mode: "fit", // "fit" | "crop"
@@ -686,9 +686,9 @@ function attachPreviewWidget(node) {
     // Snapshot initial widget values for Reset
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
-            if (!w || w.name === "newson_preview") continue;
-            if (w._newsonInitialValue === undefined) {
-                w._newsonInitialValue = w.value;
+            if (!w || w.name === "filmlab_preview") continue;
+            if (w._filmlabInitialValue === undefined) {
+                w._filmlabInitialValue = w.value;
             }
         }
     }
@@ -1029,7 +1029,7 @@ function attachPreviewWidget(node) {
         }
         state.rawAbortCtrl = new AbortController();
         try {
-            const resp = await api.fetchApi("/newson_grain/preview", {
+            const resp = await api.fetchApi("/filmlab/preview", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -1139,7 +1139,7 @@ function attachPreviewWidget(node) {
         };
 
         try {
-            const resp = await api.fetchApi("/newson_grain/preview", {
+            const resp = await api.fetchApi("/filmlab/preview", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(body),
@@ -1153,9 +1153,9 @@ function attachPreviewWidget(node) {
                 throw new Error(`HTTP ${resp.status}`);
             }
 
-            const ow = Number(resp.headers.get("X-Newson-Orig-Width") || 0);
-            const oh = Number(resp.headers.get("X-Newson-Orig-Height") || 0);
-            const cropBox = resp.headers.get("X-Newson-Crop-Box") || "";
+            const ow = Number(resp.headers.get("X-FilmLab-Orig-Width") || 0);
+            const oh = Number(resp.headers.get("X-FilmLab-Orig-Height") || 0);
+            const cropBox = resp.headers.get("X-FilmLab-Crop-Box") || "";
             if (ow > 0 && oh > 0) {
                 state.origWidth = ow;
                 state.origHeight = oh;
@@ -1269,11 +1269,11 @@ function attachPreviewWidget(node) {
         state.bulkUpdating = true;
         try {
             for (const w of node.widgets) {
-                if (!w || w === domWidget || w.name === "newson_preview") continue;
+                if (!w || w === domWidget || w.name === "filmlab_preview") continue;
                 if (Object.prototype.hasOwnProperty.call(DEFAULT_PARAMS, w.name)) {
                     w.value = DEFAULT_PARAMS[w.name];
-                } else if (w._newsonInitialValue !== undefined) {
-                    w.value = w._newsonInitialValue;
+                } else if (w._filmlabInitialValue !== undefined) {
+                    w.value = w._filmlabInitialValue;
                 }
             }
             state.bypass = false;
@@ -1285,7 +1285,7 @@ function attachPreviewWidget(node) {
         scheduleRefresh(0);
     });
 
-    domWidget = node.addDOMWidget("newson_preview", "preview", root, {
+    domWidget = node.addDOMWidget("filmlab_preview", "preview", root, {
         serialize: false,
         hideOnZoom: false,
         getMinHeight: () => (state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT),
@@ -1328,7 +1328,7 @@ function attachPreviewWidget(node) {
     // Hook widget callbacks for live preview + section toggle collapse/expand
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
-            if (!w || w === domWidget || w.name === "newson_preview") continue;
+            if (!w || w === domWidget || w.name === "filmlab_preview") continue;
             const origCb = w.callback;
             const isToggle = Object.prototype.hasOwnProperty.call(SECTION_CHILDREN, w.name);
             w.callback = function (...args) {
@@ -1383,7 +1383,7 @@ function attachPreviewWidget(node) {
     const origOnExecuted = node.onExecuted;
     node.onExecuted = function (message) {
         const res = origOnExecuted?.apply(this, arguments);
-        const previewList = message?.newson_preview || message?.images;
+        const previewList = message?.filmlab_preview || message?.images;
         if (previewList?.length) {
             state.ownOutput = previewList[0];
             state.inputCacheId = previewList[0]?.input_cache_id || null;
@@ -1406,8 +1406,8 @@ function attachPreviewWidget(node) {
         return origRemoved?.apply(this, arguments);
     };
 
-    node._newsonScheduleRefresh = scheduleRefresh;
-    node._newsonInvalidateInputCache = () => {
+    node._filmlabScheduleRefresh = scheduleRefresh;
+    node._filmlabInvalidateInputCache = () => {
         state.inputCacheId = null;
     };
 
@@ -1420,7 +1420,7 @@ function attachPreviewWidget(node) {
 }
 
 app.registerExtension({
-    name: "ComfyUI.NewsonGrain.LivePreview",
+    name: "ComfyUI.FilmLab.LivePreview",
     async setup() {
         api.addEventListener("executed", (event) => {
             const detail = event?.detail;
@@ -1429,11 +1429,11 @@ app.registerExtension({
 
             for (const node of app.graph._nodes) {
                 if (!node || !TARGET_NODES.has(node.comfyClass || node.type)) continue;
-                if (typeof node._newsonScheduleRefresh !== "function") continue;
+                if (typeof node._filmlabScheduleRefresh !== "function") continue;
                 const ancestors = collectUpstreamNodeIds(node);
                 if (ancestors.has(Number(execId)) || ancestors.has(execId)) {
-                    node._newsonInvalidateInputCache?.();
-                    node._newsonScheduleRefresh(40);
+                    node._filmlabInvalidateInputCache?.();
+                    node._filmlabScheduleRefresh(40);
                 }
             }
         });

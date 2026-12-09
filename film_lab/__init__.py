@@ -1,4 +1,4 @@
-"""ComfyUI-NewsonGrain: GPU-accelerated stochastic film grain and sRGB film emulation."""
+"""ComfyUI-FilmLab: GPU-accelerated stochastic film grain and sRGB film emulation."""
 
 from .dispatch import (
     get_available_backends,

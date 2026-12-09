@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from __init__ import NODE_CLASS_MAPPINGS, WEB_DIRECTORY
-from newson_grain.preview_api import render_preview_tensor
+from film_lab.preview_api import render_preview_tensor
 
 
 def test_web_directory_exported():
@@ -67,7 +67,7 @@ def test_preview_bypass_matches_exact_crop():
 
     raw_crop, _, (x0, y0, x1, y1) = render_preview_tensor(
         img,
-        node_class="NewsonFilmEmulation",
+        node_class="FilmLabEmulation",
         params={},
         mode="crop",
         cx=0.5,
@@ -98,7 +98,7 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
     }
     crop_out, _, _ = render_preview_tensor(
         img,
-        node_class="NewsonFilmEmulation",
+        node_class="FilmLabEmulation",
         params=params,
         mode="crop",
         cx=0.5,
@@ -109,7 +109,7 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
     small_img = torch.full((1, 128, 128, 3), 0.5, dtype=torch.float32)
     small_out, _, _ = render_preview_tensor(
         small_img,
-        node_class="NewsonFilmEmulation",
+        node_class="FilmLabEmulation",
         params=params,
         mode="crop",
         cx=0.5,

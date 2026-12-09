@@ -5,42 +5,42 @@ from __future__ import annotations
 import torch
 
 if __package__ and "." in __package__:
-    from ..newson_grain.color_srgb import (
+    from ..film_lab.color_srgb import (
         DITHER_MODES,
         NODE_INPUT_COLOR_SPACES,
         OUTPUT_COLOR_SPACES,
         detect_input_color_space,
     )
-    from ..newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
-    from ..newson_grain.optics import LENS_DIFFUSION_FILTERS
-    from ..newson_grain.presets import (
+    from ..film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
+    from ..film_lab.optics import LENS_DIFFUSION_FILTERS
+    from ..film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from ..newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
+    from ..film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
     from ._common import cache_input_tensor, make_progress_callback, save_temp_preview_and_return
 else:
-    from newson_grain.color_srgb import (
+    from film_lab.color_srgb import (
         DITHER_MODES,
         NODE_INPUT_COLOR_SPACES,
         OUTPUT_COLOR_SPACES,
         detect_input_color_space,
     )
-    from newson_grain.dispatch import BACKENDS, run_film_pipeline_streaming
-    from newson_grain.optics import LENS_DIFFUSION_FILTERS
-    from newson_grain.presets import (
+    from film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
+    from film_lab.optics import LENS_DIFFUSION_FILTERS
+    from film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
-    from newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
+    from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
     from nodes._common import cache_input_tensor, make_progress_callback, save_temp_preview_and_return
 
 
-class NewsonFilmEmulation:
+class FilmLabEmulation:
     """All-in-one cinema film emulation combining Grain, Halation & Gate, and Film Color."""
 
     CATEGORY = "image/film"

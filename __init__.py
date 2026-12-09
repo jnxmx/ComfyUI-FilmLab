@@ -1,11 +1,11 @@
-"""ComfyUI-NewsonGrain extension entry point."""
+"""ComfyUI-FilmLab extension entry point."""
 
 from __future__ import annotations
 
 if __package__:
-    from .newson_grain.preview_api import register_preview_routes
+    from .film_lab.preview_api import register_preview_routes
 else:
-    from newson_grain.preview_api import register_preview_routes
+    from film_lab.preview_api import register_preview_routes
 
 WEB_DIRECTORY = "./web"
 
@@ -20,12 +20,12 @@ try:
     else:
         from nodes.v3_nodes import V3_NODES
 
-    class _NewsonGrainExtension(ComfyExtension):
+    class _FilmLabExtension(ComfyExtension):
         async def get_node_list(self):
             return list(V3_NODES)
 
     async def comfy_entrypoint() -> ComfyExtension:
-        return _NewsonGrainExtension()
+        return _FilmLabExtension()
 
     _HAS_V3 = True
 except Exception:

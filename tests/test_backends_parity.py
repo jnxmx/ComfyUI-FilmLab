@@ -8,14 +8,14 @@ from pathlib import Path
 import pytest
 import torch
 
-from newson_grain.dispatch import get_available_backends, render_stochastic_grain
-from newson_grain.grain_triton import HAS_TRITON
+from film_lab.dispatch import get_available_backends, render_stochastic_grain
+from film_lab.grain_triton import HAS_TRITON
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_triton_module_ast_valid():
-    triton_path = REPO_ROOT / "newson_grain" / "grain_triton.py"
+    triton_path = REPO_ROOT / "film_lab" / "grain_triton.py"
     src = triton_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(triton_path))
     assert tree is not None
@@ -24,8 +24,8 @@ def test_triton_module_ast_valid():
 
 
 def test_cuda_sources_structural_integrity():
-    cu_path = REPO_ROOT / "newson_grain" / "csrc" / "newson_grain_cuda.cu"
-    cpp_path = REPO_ROOT / "newson_grain" / "csrc" / "bindings.cpp"
+    cu_path = REPO_ROOT / "film_lab" / "csrc" / "film_lab_cuda.cu"
+    cpp_path = REPO_ROOT / "film_lab" / "csrc" / "bindings.cpp"
     assert cu_path.exists() and cpp_path.exists()
 
     cu_src = cu_path.read_text(encoding="utf-8")
@@ -35,8 +35,8 @@ def test_cuda_sources_structural_integrity():
     assert "kTwoPi" in cu_src
     assert "philox4x32_7" in cu_src
     assert "__popc" in cu_src
-    assert "launch_newson_grain_cuda" in cu_src
-    assert "newson_grain_forward_cuda" in cpp_src
+    assert "launch_film_lab_cuda" in cu_src
+    assert "film_lab_forward_cuda" in cpp_src
     assert "PYBIND11_MODULE" in cpp_src
 
 

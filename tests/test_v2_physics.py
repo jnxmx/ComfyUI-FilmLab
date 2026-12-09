@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 
-from newson_grain.chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
-from newson_grain.color_srgb import INPUT_COLOR_SPACES, from_linear, to_linear
-from newson_grain.dispatch import render_stochastic_grain, run_film_pipeline_streaming
-from newson_grain.optics import apply_frieser_turbidity
-from newson_grain.presets import FILM_STOCK_PRESETS, get_px_per_um
-from newson_grain.spectral import (
+from film_lab.chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
+from film_lab.color_srgb import INPUT_COLOR_SPACES, from_linear, to_linear
+from film_lab.dispatch import render_stochastic_grain, run_film_pipeline_streaming
+from film_lab.optics import apply_frieser_turbidity
+from film_lab.presets import FILM_STOCK_PRESETS, get_px_per_um
+from film_lab.spectral import (
     READOUT_MODES,
     apply_spectral_capture,
     apply_spectral_readout,

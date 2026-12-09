@@ -1,4 +1,4 @@
-"""Throughput and peak-VRAM benchmark for ComfyUI-NewsonGrain across resolutions & backends."""
+"""Throughput and peak-VRAM benchmark for ComfyUI-FilmLab across resolutions & backends."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from newson_grain.dispatch import get_available_backends, run_film_pipeline_streaming
+from film_lab.dispatch import get_available_backends, run_film_pipeline_streaming
 
 
 def _sync(device: torch.device) -> None:
@@ -69,7 +69,7 @@ def bench_case(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark ComfyUI-NewsonGrain")
+    parser = argparse.ArgumentParser(description="Benchmark ComfyUI-FilmLab")
     parser.add_argument("--smoke", action="store_true", help="Run quick low-res smoke benchmark")
     args = parser.parse_args()
 

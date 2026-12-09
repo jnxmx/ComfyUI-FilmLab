@@ -1,4 +1,4 @@
-"""Physical, colorimetric, optical, and UI-schema verification for NewsonGrain v3 flagship."""
+"""Physical, colorimetric, optical, and UI-schema verification for FilmLab v3 flagship."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 import pytest
 import torch
 
-from newson_grain.color_srgb import (
+from film_lab.color_srgb import (
     INPUT_COLOR_SPACES,
     NODE_INPUT_COLOR_SPACES,
     detect_input_color_space,
@@ -16,12 +16,12 @@ from newson_grain.color_srgb import (
     to_display_srgb,
     to_linear,
 )
-from newson_grain.dispatch import run_film_pipeline_streaming
-from newson_grain.optics import apply_halation_and_bloom, apply_lens_diffusion, apply_lens_vignette
-from newson_grain.presets import FILM_STOCK_PRESETS
-from newson_grain.preview_api import cache_input_tensor, render_preview_tensor
-from newson_grain.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-from nodes import NewsonFilmEmulation
+from film_lab.dispatch import run_film_pipeline_streaming
+from film_lab.optics import apply_halation_and_bloom, apply_lens_diffusion, apply_lens_vignette
+from film_lab.presets import FILM_STOCK_PRESETS
+from film_lab.preview_api import cache_input_tensor, render_preview_tensor
+from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
+from nodes import FilmLabEmulation
 from tests.test_v3_dual_media import _install_comfy_api_stub
 
 
@@ -206,7 +206,7 @@ def test_all_12_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
     assert len(ILLUMINANT_FILTERS) == 5
 
     # Check V1 schema
-    v1_req = NewsonFilmEmulation.INPUT_TYPES()["required"]
+    v1_req = FilmLabEmulation.INPUT_TYPES()["required"]
     v1_primary = [k for k, v in v1_req.items() if not (v[1] if len(v) > 1 else {}).get("advanced", False)]
     v1_adv = [k for k, v in v1_req.items() if (v[1] if len(v) > 1 else {}).get("advanced", False)]
     assert 16 <= len(v1_primary) <= 24
@@ -442,7 +442,7 @@ def test_preview_cached_hdr_tensor_no_blowout():
 
     prev_film, _, _ = render_preview_tensor(
         logc3_enc,
-        node_class="NewsonFilmEmulation",
+        node_class="FilmLabEmulation",
         params={
             "input_space": "HDR LogC3",
             "output_space": "sRGB",

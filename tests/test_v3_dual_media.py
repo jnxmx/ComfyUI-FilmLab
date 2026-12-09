@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 import torch
 
-from newson_grain import preview_api
+from film_lab import preview_api
 from nodes import _common
 
 
@@ -170,9 +170,9 @@ def test_save_temp_preview_ui_uses_custom_key_not_images(monkeypatch: pytest.Mon
 
     ui_payload = _common.save_temp_preview_ui(img)
     assert ui_payload is not None
-    assert "newson_preview" in ui_payload
+    assert "filmlab_preview" in ui_payload
     assert "images" not in ui_payload
-    entry = ui_payload["newson_preview"][0]
+    entry = ui_payload["filmlab_preview"][0]
     assert entry["type"] == "temp"
     assert os.path.isfile(os.path.join(tmp_path, entry["filename"]))
 
@@ -186,7 +186,7 @@ def test_execute_on_media_image_and_video(monkeypatch: pytest.MonkeyPatch, tmp_p
     out_img, ui_img = _common.execute_on_media(frames, lambda x: x * 2.0)
     assert isinstance(out_img, torch.Tensor)
     assert torch.allclose(out_img, torch.full_like(frames, 0.5))
-    assert ui_img is not None and "newson_preview" in ui_img
+    assert ui_img is not None and "filmlab_preview" in ui_img
 
     # 2. VIDEO input preserves audio, frame_rate, bit_depth, color_space
     audio_obj = {"waveform": "stub_audio"}
@@ -202,7 +202,7 @@ def test_execute_on_media_image_and_video(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert out_comp.audio is audio_obj
     assert out_comp.frame_rate == pytest.approx(29.97)
     assert torch.allclose(out_comp.images, torch.full_like(frames, 0.5))
-    assert ui_vid is not None and "newson_preview" in ui_vid
+    assert ui_vid is not None and "filmlab_preview" in ui_vid
 
     # 3. Invalid input
     with pytest.raises(TypeError):
@@ -227,7 +227,7 @@ def test_v3_nodes_schema_and_dual_media_execution(monkeypatch: pytest.MonkeyPatc
 
         for node_cls in v3_mod.V3_NODES:
             schema = node_cls.define_schema()
-            assert schema.node_id == "NewsonFilmEmulation"
+            assert schema.node_id == "FilmLabEmulation"
             assert schema.inputs[0]["kind"] == "MatchType"
             assert schema.inputs[0]["id"] == "images"
             assert schema.inputs[0]["template"].allowed_types == [latest.io.Image, latest.io.Video]
@@ -255,7 +255,7 @@ def test_v3_nodes_schema_and_dual_media_execution(monkeypatch: pytest.MonkeyPatc
             assert isinstance(out_t, torch.Tensor)
             assert out_t.shape == frames.shape
             assert torch.isfinite(out_t).all()
-            assert res_img.ui is not None and "newson_preview" in res_img.ui
+            assert res_img.ui is not None and "filmlab_preview" in res_img.ui
 
             # Run with VIDEO input
             res_vid = node_cls.execute(images=in_video)
@@ -266,7 +266,7 @@ def test_v3_nodes_schema_and_dual_media_execution(monkeypatch: pytest.MonkeyPatc
             assert out_vc.frame_rate == 24.0
             assert out_vc.images.shape == frames.shape
             assert torch.isfinite(out_vc.images).all()
-            assert res_vid.ui is not None and "newson_preview" in res_vid.ui
+            assert res_vid.ui is not None and "filmlab_preview" in res_vid.ui
     finally:
         sys.modules.pop("nodes.v3_nodes", None)
 

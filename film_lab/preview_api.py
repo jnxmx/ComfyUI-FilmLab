@@ -29,7 +29,7 @@ from .dispatch import render_stochastic_grain, run_film_pipeline_streaming
 from .optics import apply_halation_and_bloom, apply_pre_mtf
 from .presets import FILM_STOCK_PRESETS
 
-logger = logging.getLogger("ComfyUI-NewsonGrain")
+logger = logging.getLogger("ComfyUI-FilmLab")
 
 _ROUTES_REGISTERED = False
 _CACHE_LOCK = threading.Lock()
@@ -113,7 +113,7 @@ def render_preview_tensor(
     bypass: bool = False,
     backend: str = "auto",
 ) -> Tuple[torch.Tensor, Tuple[int, int], Tuple[int, int, int, int]]:
-    """Render a Fit or exact 1:1 100%-Crop preview tensor for any NewsonGrain node.
+    """Render a Fit or exact 1:1 100%-Crop preview tensor for any FilmLab node.
 
     Returns (preview_bhwc [1, h, w, 3], (orig_h, orig_w), (x0, y0, x1, y1)).
     """
@@ -178,7 +178,7 @@ def render_preview_tensor(
         seed = int(p.get("seed", 12345))
         be = str(p.get("backend", backend))
 
-        if node_class == "NewsonFilmEmulation":
+        if node_class == "FilmLabEmulation":
             out_patch = run_film_pipeline_streaming(
                 patch,
                 enable_grain=bool(p.get("enable_grain", True)),
@@ -241,7 +241,7 @@ def render_preview_tensor(
             )
             if eff_out_space != "sRGB" or float(out_patch.max().item()) > 1.05 or float(out_patch.min().item()) < -0.01:
                 out_patch = to_display_srgb(out_patch, eff_out_space)
-        elif node_class == "NewsonGrain":
+        elif node_class == "FilmLab":
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             with torch.inference_mode():
                 x = to_linear(patch.to(device=device).permute(0, 3, 1, 2).contiguous(), input_space)
@@ -262,7 +262,7 @@ def render_preview_tensor(
                     reference_frame_width=ref_w,
                 )
                 out_patch = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous().cpu()
-        elif node_class == "NewsonHalationWeave":
+        elif node_class == "FilmLabHalationWeave":
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             with torch.inference_mode():
                 x = to_linear(patch.to(device=device).permute(0, 3, 1, 2).contiguous(), input_space)
@@ -283,7 +283,7 @@ def render_preview_tensor(
                 )
                 x = compress_highlights(x, hi_exp)
                 out_patch = from_linear(x, input_space).permute(0, 2, 3, 1).contiguous().cpu()
-        elif node_class == "NewsonFilmColorSRGB":
+        elif node_class == "FilmLabColorSRGB":
             stock_name = str(p.get("film_stock", "Kodak Vision3 500T"))
             stock = FILM_STOCK_PRESETS.get(stock_name, FILM_STOCK_PRESETS["Clean (Grain Only)"])
             sub_sat = max(-0.5, stock.subtractive_sat + float(p.get("subtractive_sat_offset", 0.0)))
@@ -437,7 +437,7 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
 
 
 def register_preview_routes() -> None:
-    """Register POST /newson_grain/preview on ComfyUI's PromptServer if running inside ComfyUI."""
+    """Register POST /filmlab/preview on ComfyUI's PromptServer if running inside ComfyUI."""
     global _ROUTES_REGISTERED
     if _ROUTES_REGISTERED:
         return
@@ -449,12 +449,12 @@ def register_preview_routes() -> None:
         if getattr(server, "PromptServer", None) is None or server.PromptServer.instance is None:
             return
 
-        @server.PromptServer.instance.routes.post("/newson_grain/preview")
-        async def newson_grain_preview_handler(request):
+        @server.PromptServer.instance.routes.post("/filmlab/preview")
+        async def film_lab_preview_handler(request):
             try:
                 payload = await request.json()
                 source = payload.get("source") or {}
-                node_class = str(payload.get("node_class", "NewsonFilmEmulation"))
+                node_class = str(payload.get("node_class", "FilmLabEmulation"))
                 params = payload.get("params") or {}
                 mode = str(payload.get("mode", "fit"))
                 cx = float(payload.get("cx", 0.5))
@@ -483,9 +483,9 @@ def register_preview_routes() -> None:
                     body=png_bytes,
                     content_type="image/png",
                     headers={
-                        "X-Newson-Orig-Width": str(ow),
-                        "X-Newson-Orig-Height": str(oh),
-                        "X-Newson-Crop-Box": f"{x0},{y0},{x1},{y1}",
+                        "X-FilmLab-Orig-Width": str(ow),
+                        "X-FilmLab-Orig-Height": str(oh),
+                        "X-FilmLab-Crop-Box": f"{x0},{y0},{x1},{y1}",
                         "Cache-Control": "no-store",
                     },
                 )
@@ -494,6 +494,6 @@ def register_preview_routes() -> None:
                 return web.json_response({"error": str(exc)}, status=400)
 
         _ROUTES_REGISTERED = True
-        logger.info("Registered ComfyUI live preview route /newson_grain/preview")
+        logger.info("Registered ComfyUI live preview route /filmlab/preview")
     except Exception:
         pass

@@ -1,4 +1,4 @@
-// MIT License - Copyright (c) 2026 ComfyUI-NewsonGrain Contributors
+// MIT License - Copyright (c) 2026 ComfyUI-FilmLab Contributors
 // Clean-room CUDA 12.8 - 13.2 (Ampere sm_86 / Ada sm_89 / Blackwell sm_120)
 // stochastic film grain kernels implementing Newson et al. (2017) + QMC + SMEM.
 
@@ -261,7 +261,7 @@ __device__ __forceinline__ float eval_point_microcells(
 }
 
 template <bool HAS_DEV, bool ENABLE_TILED_BITMASK, bool SOFT_CLOUD, bool USE_THINNING>
-__global__ void newson_grain_kernel(
+__global__ void film_lab_kernel(
     const float* __restrict__ input_bchw,
     float* __restrict__ output_bchw,
     const float* __restrict__ qmc_offsets,
@@ -502,7 +502,7 @@ static inline void dispatch_grain_kernel(
     float delta, float inv_delta, float lam_scale, float cloud_kappa,
     uint32_t base_seed, int64_t frame_offset, bool constant_frame, bool constant_planes
 ) {
-    newson_grain_kernel<HAS_DEV, ENABLE_TILED_BITMASK, SOFT_CLOUD, USE_THINNING>
+    film_lab_kernel<HAS_DEV, ENABLE_TILED_BITMASK, SOFT_CLOUD, USE_THINNING>
         <<<grid, block, smem_bytes, stream>>>(
             input_bchw, output_bchw, qmc_offsets,
             B, C, H, W, n_variants, n_samples, halo_px,
@@ -512,7 +512,7 @@ static inline void dispatch_grain_kernel(
         );
 }
 
-extern "C" void launch_newson_grain_cuda(
+extern "C" void launch_film_lab_cuda(
     const float* input_bchw,
     float* output_bchw,
     const float* qmc_offsets,

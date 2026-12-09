@@ -1,4 +1,4 @@
-// MIT License - Copyright (c) 2026 ComfyUI-NewsonGrain Contributors
+// MIT License - Copyright (c) 2026 ComfyUI-FilmLab Contributors
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAException.h>
@@ -7,7 +7,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-extern "C" void launch_newson_grain_cuda(
+extern "C" void launch_film_lab_cuda(
     const float* input_bchw,
     float* output_bchw,
     const float* qmc_offsets,
@@ -22,7 +22,7 @@ extern "C" void launch_newson_grain_cuda(
     cudaStream_t stream
 );
 
-torch::Tensor newson_grain_forward_cuda(
+torch::Tensor film_lab_forward_cuda(
     torch::Tensor input_bchw,
     torch::Tensor qmc_offsets,
     double rad,
@@ -60,7 +60,7 @@ torch::Tensor newson_grain_forward_cuda(
 
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(in_contig.get_device()).stream();
 
-    launch_newson_grain_cuda(
+    launch_film_lab_cuda(
         in_contig.data_ptr<float>(),
         output.data_ptr<float>(),
         qmc_contig.data_ptr<float>(),
@@ -87,6 +87,6 @@ torch::Tensor newson_grain_forward_cuda(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("newson_grain_forward_cuda", &newson_grain_forward_cuda,
+    m.def("film_lab_forward_cuda", &film_lab_forward_cuda,
           "Newson stochastic film grain forward CUDA kernel");
 }

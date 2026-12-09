@@ -164,7 +164,7 @@ def _cell_max_lambda_torch(
     return lam_max
 
 
-def newson_grain_forward_pytorch(
+def film_lab_grain_forward_pytorch(
     input_bchw: torch.Tensor,
     qmc_offsets: torch.Tensor,
     rad: float,

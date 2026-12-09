@@ -1,17 +1,17 @@
-"""ComfyUI node exports for ComfyUI-NewsonGrain (unified studio node)."""
+"""ComfyUI node exports for ComfyUI-FilmLab (unified studio node)."""
 
-from .studio_node import NewsonFilmEmulation
+from .studio_node import FilmLabEmulation
 
 NODE_CLASS_MAPPINGS = {
-    "NewsonFilmEmulation": NewsonFilmEmulation,
+    "FilmLabEmulation": FilmLabEmulation,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "NewsonFilmEmulation": "Newson Film Emulation (sRGB Studio)",
+    "FilmLabEmulation": "FilmLab (Film Emulation Studio)",
 }
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
-    "NewsonFilmEmulation",
+    "FilmLabEmulation",
 ]

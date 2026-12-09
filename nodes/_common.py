@@ -10,11 +10,11 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import torch
 
 if __package__ and "." in __package__:
-    from ..newson_grain.color_srgb import detect_input_color_space, to_display_srgb
-    from ..newson_grain.preview_api import cache_input_tensor
+    from ..film_lab.color_srgb import detect_input_color_space, to_display_srgb
+    from ..film_lab.preview_api import cache_input_tensor
 else:
-    from newson_grain.color_srgb import detect_input_color_space, to_display_srgb
-    from newson_grain.preview_api import cache_input_tensor
+    from film_lab.color_srgb import detect_input_color_space, to_display_srgb
+    from film_lab.preview_api import cache_input_tensor
 
 
 def make_progress_callback(total: int) -> Optional[Callable[[int, int], None]]:
@@ -49,9 +49,9 @@ def save_temp_preview_ui(
     output_space: str = "sRGB",
     input_cache_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Save frame 0 to ComfyUI temp dir under custom `newson_preview` UI key.
+    """Save frame 0 to ComfyUI temp dir under custom `filmlab_preview` UI key.
 
-    Using `newson_preview` (instead of `images`) prevents ComfyUI from spawning
+    Using `filmlab_preview` (instead of `images`) prevents ComfyUI from spawning
     a duplicate built-in image preview below our interactive DOMWidget.
     """
     try:
@@ -60,7 +60,7 @@ def save_temp_preview_ui(
 
         temp_dir = folder_paths.get_temp_directory()
         os.makedirs(temp_dir, exist_ok=True)
-        fname = f"newson_grain_{uuid.uuid4().hex[:12]}.png"
+        fname = f"film_lab_{uuid.uuid4().hex[:12]}.png"
         fpath = os.path.join(temp_dir, fname)
 
         rgb0 = to_display_srgb(out_bhwc[:1, ..., :3], output_space)[0]
@@ -87,7 +87,7 @@ def save_temp_preview_ui(
         }
         if input_cache_id is not None:
             entry["input_cache_id"] = input_cache_id
-        return {"newson_preview": [entry]}
+        return {"filmlab_preview": [entry]}
     except Exception:
         return None
 

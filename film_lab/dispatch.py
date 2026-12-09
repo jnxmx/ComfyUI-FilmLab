@@ -23,8 +23,8 @@ from .color_srgb import (
     is_unbounded_linear,
     to_linear,
 )
-from .grain_reference import compute_cell_size, newson_grain_forward_pytorch
-from .grain_triton import HAS_TRITON, newson_grain_forward_triton
+from .grain_reference import compute_cell_size, film_lab_grain_forward_pytorch
+from .grain_triton import HAS_TRITON, film_lab_grain_forward_triton
 from .optics import (
     _separable_gaussian_blur,
     apply_callier_contrast,
@@ -53,7 +53,7 @@ from .presets import (
 )
 from .spectral import apply_spectral_capture, apply_spectral_readout
 
-logger = logging.getLogger("ComfyUI-NewsonGrain")
+logger = logging.getLogger("ComfyUI-FilmLab")
 
 BACKENDS = ("auto", "cuda", "triton", "pytorch")
 _CUDA_EXT_ATTEMPTED = False
@@ -76,7 +76,7 @@ def _load_cuda_extension() -> Any:
         return None
 
     csrc_dir = _package_root() / "csrc"
-    cu_file = csrc_dir / "newson_grain_cuda.cu"
+    cu_file = csrc_dir / "film_lab_cuda.cu"
     cpp_file = csrc_dir / "bindings.cpp"
     if not cu_file.exists() or not cpp_file.exists():
         return None
@@ -106,7 +106,7 @@ def _load_cuda_extension() -> Any:
         cxx_flags = ["/O2", "/std:c++17"] if os.name == "nt" else ["-O3", "-std=c++17"]
 
         _CUDA_EXT_MODULE = load(
-            name="newson_grain_cuda_ext",
+            name="film_lab_cuda_ext",
             sources=[str(cpp_file), str(cu_file)],
             extra_cflags=cxx_flags,
             extra_cuda_cflags=nvcc_flags,
@@ -165,7 +165,7 @@ def _select_backend(requested: str, device: torch.device) -> str:
             chosen = "pytorch"
 
     if _LOGGED_BACKEND != chosen:
-        logger.info("NewsonGrain using backend=%s on device=%s", chosen, device)
+        logger.info("FilmLab using backend=%s on device=%s", chosen, device)
         _LOGGED_BACKEND = chosen
     return chosen
 
@@ -204,7 +204,7 @@ def _run_grain_plane_kernel(
     if chosen == "cuda" and u_bchw.is_cuda:
         ext = _load_cuda_extension()
         if ext is not None:
-            return ext.newson_grain_forward_cuda(
+            return ext.film_lab_forward_cuda(
                 u_bchw,
                 qmc_offsets,
                 rad,
@@ -223,7 +223,7 @@ def _run_grain_plane_kernel(
             )
 
     if chosen == "triton" and u_bchw.is_cuda and HAS_TRITON:
-        return newson_grain_forward_triton(
+        return film_lab_grain_forward_triton(
             u_bchw,
             qmc_offsets,
             rad,
@@ -241,7 +241,7 @@ def _run_grain_plane_kernel(
             cloud_kappa=float(cloud_kappa),
         )
 
-    return newson_grain_forward_pytorch(
+    return film_lab_grain_forward_pytorch(
         u_bchw,
         qmc_offsets,
         rad,

@@ -135,7 +135,7 @@ if HAS_TRITON:
         return (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy) + (v01 * (1.0 - wx) + v11 * wx) * wy
 
     @triton.jit
-    def _newson_grain_triton_kernel(
+    def _film_lab_triton_kernel(
         u_ptr,
         lam_ptr,
         out_ptr,
@@ -298,7 +298,7 @@ if HAS_TRITON:
         tl.store(out_ptr + plane_base + offs, out_val, mask=mask)
 
 
-def newson_grain_forward_triton(
+def film_lab_grain_forward_triton(
     input_bchw: torch.Tensor,
     qmc_offsets: torch.Tensor,
     rad: float,
@@ -338,7 +338,7 @@ def newson_grain_forward_triton(
     soft_cloud = bool(0.0 < float(cloud_kappa) < 50.0)
     use_thinning = bool(delta > 1.0 + 1e-5)
 
-    _newson_grain_triton_kernel[grid](
+    _film_lab_triton_kernel[grid](
         u,
         lam_map,
         out,
