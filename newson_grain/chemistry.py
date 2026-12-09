@@ -14,37 +14,53 @@ def exposure_to_normalized_density(
     exposure_bchw: torch.Tensor,
     stock: FilmStockPreset,
     shadow_toe_offset: float = 0.0,
+    exposure_ev: float = 0.0,
+    push_pull: float = 0.0,
+    pre_flash: float = 0.0,
 ) -> torch.Tensor:
     """Map linear emulsion exposure [B, 3, H, W] to normalized optical density u in [0, 1].
 
-    Uses a dual-sublayer (Fast + Slow emulsion) H&D characteristic curve anchored
-    analytically so 18% neutral mid-gray (E = 0.18) maps identically to u = 0.50
-    and E = 0.0 maps cleanly to u = 0.0 without washing out shadows.
+    Uses an asymmetric per-channel dual-sublayer (Fast + Slow emulsion) H&D characteristic
+    curve with camera exposure (EV), pre-flash base fog, and Push/Pull development kinetics.
     """
     x = exposure_bchw.clamp(min=0.0)
+    ev = float(exposure_ev)
+    if abs(ev) > 1e-5:
+        x = x * (2.0 ** ev)
+    flash = max(float(pre_flash), 0.0)
+    if flash > 1e-6:
+        x = x + 0.04 * flash
+
     log_h = torch.log10((x + 1e-5) / 0.18)  # 0.0 at 18% gray, ~+0.74 at 1.0 diffuse white
 
-    gamma_t = x.new_tensor(stock.hd_gamma).view(1, 3, 1, 1)
+    push = min(max(float(push_pull), -2.0), 3.0)
+    push_gamma_mult = min(max(1.0 + 0.16 * push, 0.65), 1.65)
+
+    gamma_t = x.new_tensor(stock.hd_gamma).view(1, 3, 1, 1) * push_gamma_mult
+    toe_vec = x.new_tensor(stock.hd_toe_slope).view(1, 3, 1, 1)
+    split_vec = x.new_tensor(stock.hd_shoulder_split).view(1, 3, 1, 1)
+
     # Fast sublayer governs toe/shadows, slow sublayer governs extended highlight shoulder
     toe_mod = max(0.35, 1.0 - 0.55 * float(shadow_toe_offset))
-    k_fast = (3.1 * gamma_t * toe_mod).clamp(min=0.8, max=6.0)
-    k_slow = (2.4 * gamma_t).clamp(min=0.8, max=5.5)
-    sublayer_split = 0.75  # Latitude separation between fast & slow emulsion sublayers
+    k_fast = (3.1 * gamma_t * toe_vec * toe_mod).clamp(min=0.8, max=6.8)
+    k_slow = (2.4 * gamma_t).clamp(min=0.8, max=6.2)
 
-    # Exact identity at log_h = 0: 0.5*sigmoid(+s) + 0.5*sigmoid(-s) == 0.5
+    # Exact identity at log_h = 0: 0.5*sigmoid(+split) + 0.5*sigmoid(-split) == 0.5
     u_raw = 0.5 * (
-        torch.sigmoid(k_fast * log_h + sublayer_split)
-        + torch.sigmoid(k_slow * log_h - sublayer_split)
+        torch.sigmoid(k_fast * log_h + split_vec)
+        + torch.sigmoid(k_slow * log_h - split_vec)
     )
 
-    # Subtract zero-exposure base smoothly in shadows only (leaves u(0.18) == 0.50 untouched)
-    log_h0 = math.log10(1e-5 / 0.18)
+    # Zero-exposure base anchor (preserved cleanly when pre_flash==0 and push<=0;
+    # positive Push/Pre-Flash introduce small physical chemical base-fog D_min lift).
+    log_h0 = math.log10((1e-5 + 0.04 * flash) / 0.18)
     u0 = 0.5 * (
-        torch.sigmoid(k_fast * log_h0 + sublayer_split)
-        + torch.sigmoid(k_slow * log_h0 - sublayer_split)
+        torch.sigmoid(k_fast * log_h0 + split_vec)
+        + torch.sigmoid(k_slow * log_h0 - split_vec)
     )
     shadow_w = ((1.0 - 2.0 * u_raw) / (1.0 - 2.0 * u0).clamp(min=0.1)).clamp(min=0.0)
-    u = u_raw - u0 * shadow_w
+    base_fog = (0.008 * max(push, 0.0) + 0.05 * flash) * (1.0 - 2.0 * u_raw).clamp(min=0.0)
+    u = u_raw - u0 * shadow_w + base_fog
     return u.clamp(0.0, 1.0 - 1e-5)
 
 
@@ -54,6 +70,7 @@ def apply_dir_couplers_and_adjacency(
     px_per_um: float,
     dir_strength: float = 1.0,
     edge_strength: float = 1.0,
+    push_pull: float = 0.0,
 ) -> torch.Tensor:
     """Apply wet-chemical development effects in optical density space [B, 3, H, W]:
 
@@ -68,9 +85,10 @@ def apply_dir_couplers_and_adjacency(
 
     u = u_density_bchw.clamp(0.0, 1.0)
     out = u
+    push = min(max(float(push_pull), -2.0), 3.0)
 
-    # 1. Spatial Eberhard adjacency effect (active in mid-densities, vanishes at D_min / D_max)
-    eff_edge = stock.dir_edge_strength * e_s
+    # 1. Spatial Eberhard adjacency effect (amplifies with Push development)
+    eff_edge = stock.dir_edge_strength * e_s * max(0.7, 1.0 + 0.18 * push)
     if eff_edge > 1e-5:
         sigma_edge = min(max(stock.dir_diffusion_um * float(px_per_um), 0.6), 6.0)
         blur_edge = _separable_gaussian_blur(u, sigma_edge)
@@ -78,7 +96,7 @@ def apply_dir_couplers_and_adjacency(
         out = out + eff_edge * activity * (u - blur_edge)
 
     # 2. Interlayer DIR coupler chemical inhibition (color emulsions only)
-    eff_inter = stock.dir_interlayer * d_s
+    eff_inter = stock.dir_interlayer * d_s * max(0.5, 1.0 - 0.08 * push)
     if not stock.bw and eff_inter > 1e-5:
         sigma_inter = min(max(0.55 * stock.dir_diffusion_um * float(px_per_um), 0.5), 4.5)
         blur_inter = _separable_gaussian_blur(u, sigma_inter)

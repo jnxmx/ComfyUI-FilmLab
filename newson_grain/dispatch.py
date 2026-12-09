@@ -24,9 +24,16 @@ from .color_srgb import (
 from .grain_reference import compute_cell_size, newson_grain_forward_pytorch
 from .grain_triton import HAS_TRITON, newson_grain_forward_triton
 from .optics import (
+    _separable_gaussian_blur,
+    apply_callier_contrast,
+    apply_film_breath,
+    apply_film_damage,
     apply_frieser_turbidity,
+    apply_gate_overscan,
     apply_gate_weave,
     apply_halation_and_bloom,
+    apply_lens_diffusion,
+    apply_lens_vignette,
     apply_pre_mtf,
     apply_scanner_acutance,
     apply_veiling_glare,
@@ -442,23 +449,40 @@ def run_film_pipeline_streaming(
     film_stock: str = "Kodak Vision3 500T",
     film_format: str = "35mm 4-Perf",
     readout_mode: str = "Scanner (Direct)",
+    illuminant_filter: str = "Auto (Stock Balanced)",
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
     grain_radius: float = 0.16,
     grain_dev: float = 0.22,
     sigma_filter: float = 0.55,
     grain_strength: float = 0.65,
+    print_grain_strength: float = 0.35,
     cloud_softness: float = 1.0,
     color_correlation: float = 0.45,
     highlight_expansion: float = 0.65,
+    lens_diffusion_filter: str = "Black Pro-Mist",
+    diffusion_strength: float = 0.0,
+    lens_vignette: float = 0.0,
     halation_strength: float = 0.28,
     halation_radius: float = 28.0,
+    halation_aura: float = 0.25,
     halation_threshold: float = 0.62,
     bloom_strength: float = 0.06,
     turbidity_strength: float = 0.75,
     veiling_glare: float = 0.60,
     pre_mtf_blur: float = 0.0,
     gate_weave: float = 0.60,
+    film_breath: float = 0.0,
+    film_damage: float = 0.0,
+    gate_overscan: float = 0.0,
+    callier_factor: float = 0.20,
+    exposure_ev: float = 0.0,
+    push_pull: float = 0.0,
+    printer_red: float = 0.0,
+    printer_green: float = 0.0,
+    printer_blue: float = 0.0,
+    bleach_bypass: float = 0.0,
+    pre_flash: float = 0.0,
     dir_strength: float = 0.85,
     color_strength: float = 0.85,
     warmth: float = 0.0,
@@ -557,8 +581,19 @@ def run_film_pipeline_streaming(
                 if eff_hi_exp > 1e-6:
                     x = expand_highlights(x, eff_hi_exp)
 
-                # Stage 1 & 2 & 3: Veiling Glare, Gate Weave, Frieser Turbidity & Pre-H&D Base Halation
+                # Stage 1 & 2 & 3: Lens Diffusion, Vignette, Glare, Gate Weave, Breath, Frieser & Fresnel Halation
                 if enable_halation_gate:
+                    if float(diffusion_strength) > 1e-5:
+                        x = apply_lens_diffusion(
+                            x,
+                            strength=float(diffusion_strength),
+                            filter_type=lens_diffusion_filter,
+                            res_scale=res_scale,
+                        )
+
+                    if float(lens_vignette) > 1e-5:
+                        x = apply_lens_vignette(x, float(lens_vignette))
+
                     if float(veiling_glare) > 1e-5:
                         x = apply_veiling_glare(x, fmt_spec.veiling_glare * float(veiling_glare))
 
@@ -569,6 +604,9 @@ def run_film_pipeline_streaming(
                             else float(gate_weave) * fmt_spec.weave_um * px_per_um
                         )
                         x = apply_gate_weave(x, weave_px, seed=seed, frame_offset=start)
+
+                    if float(film_breath) > 1e-5:
+                        x = apply_film_breath(x, float(film_breath), seed=seed, frame_offset=start)
 
                     if float(turbidity_strength) > 1e-5:
                         x = apply_frieser_turbidity(
@@ -582,7 +620,7 @@ def run_film_pipeline_streaming(
                     if float(pre_mtf_blur) > 1e-5:
                         x = apply_pre_mtf(x, float(pre_mtf_blur) * res_scale)
 
-                    # Format-scaled & remjet-scaled physical base halation (added BEFORE H&D curve)
+                    # Format-scaled & remjet-scaled 3-layer Fresnel halation + Aura (added BEFORE H&D)
                     base_scale = (stock.halation_base_um * px_per_um) / 11.2
                     eff_hal_rad = max(2.0, float(halation_radius) * max(base_scale, 0.25))
                     remjet_scale = stock.remjet_transmission / 0.26 if enable_film_color else 1.0
@@ -594,6 +632,7 @@ def run_film_pipeline_streaming(
                         halation_threshold=halation_threshold,
                         halation_tint=eff_halation_tint,
                         bloom_strength=bloom_strength,
+                        halation_aura=halation_aura,
                     )
 
                 # Compute per-frame grain radius (with optional augment_radius_jitter)
@@ -604,12 +643,17 @@ def run_film_pipeline_streaming(
                     j_val = (torch.rand((1,), generator=gen).item() * 2.0 - 1.0) * float(augment_radius_jitter)
                     eff_radius = max(0.005, float(grain_radius) * (1.0 + j_val))
 
-                # Stage 4, 5 & 6: Spectral Capture -> H&D -> DIR Chemistry -> Density Grain -> Spectral Readout
+                # Stage 4, 5 & 6: Spectral Capture -> H&D -> Lab Push/Pull & DIR -> Grain -> Print/Scan
                 if use_physical_color:
                     x_pre_color = x
-                    e_emulsion = apply_spectral_capture(x, stock)
+                    e_emulsion = apply_spectral_capture(x, stock, illuminant_filter=illuminant_filter)
                     u_dens_clean = exposure_to_normalized_density(
-                        e_emulsion, stock, shadow_toe_offset=shadow_toe_offset
+                        e_emulsion,
+                        stock,
+                        shadow_toe_offset=shadow_toe_offset,
+                        exposure_ev=exposure_ev,
+                        push_pull=push_pull,
+                        pre_flash=pre_flash,
                     )
                     u_dens_clean = apply_dir_couplers_and_adjacency(
                         u_dens_clean,
@@ -617,13 +661,17 @@ def run_film_pipeline_streaming(
                         px_per_um=px_per_um,
                         dir_strength=dir_strength,
                         edge_strength=dir_strength,
+                        push_pull=push_pull,
                     )
 
+                    # Push development physically enlarges silver halide & dye clouds
+                    push_clamped = min(max(float(push_pull), -2.0), 3.0)
+                    neg_radius = eff_radius * max(0.75, 1.0 + 0.14 * push_clamped)
                     has_grain = enable_grain and float(grain_strength) > 1e-6
                     if has_grain:
                         u_dens_grained = render_stochastic_grain(
                             u_dens_clean,
-                            grain_radius=eff_radius,
+                            grain_radius=neg_radius,
                             grain_dev=grain_dev,
                             sigma_filter=sigma_filter,
                             quality=quality,
@@ -644,21 +692,43 @@ def run_film_pipeline_streaming(
                     else:
                         u_dens_grained = u_dens_clean
 
-                    def _finalize_stock_readout(u_in: torch.Tensor) -> torch.Tensor:
+                    is_print_medium = ("Print" in readout_mode) or ("Paper" in readout_mode)
+                    # Callier Q-factor for collimated optical scanners (boosted on Frontier SP-3000)
+                    base_callier = 0.22 if "Frontier" in readout_mode else 0.0
+                    eff_callier = base_callier + (float(callier_factor) if enable_halation_gate else 0.0)
+                    if (not is_print_medium) and eff_callier > 1e-5:
+                        u_dens_clean = apply_callier_contrast(u_dens_clean, eff_callier)
+                        u_dens_grained = apply_callier_contrast(u_dens_grained, eff_callier)
+
+                    # Optical printer lens MTF mildly softens coarse negative grain before printing
+                    if is_print_medium and has_grain:
+                        m_sigma = min(max(0.32 * max(res_scale, 0.5), 0.25), 0.85)
+                        u_dens_grained = 0.72 * u_dens_grained + 0.28 * _separable_gaussian_blur(u_dens_grained, m_sigma)
+
+                    # Printer auto-timing compensates ~55% of intentional camera over/under-exposure
+                    # so highlighting skin rolls smoothly into the negative shoulder instead of blowing out.
+                    ev_comp_pts = -0.55 * float(exposure_ev) * (0.30103 / 0.025) if abs(float(exposure_ev)) > 1e-5 else 0.0
+                    p_lights = (
+                        float(printer_red) + ev_comp_pts,
+                        float(printer_green) + ev_comp_pts,
+                        float(printer_blue) + ev_comp_pts,
+                    )
+
+                    def _finalize_stock_readout(u_in: torch.Tensor, with_print_grain: bool) -> torch.Tensor:
                         y = apply_spectral_readout(
                             u_in,
                             stock,
                             readout_mode=readout_mode,
                             warmth=warmth,
+                            printer_lights=p_lights,
+                            bleach_bypass=bleach_bypass,
                         )
                         if not stock.bw:
-                            # Apply stock-specific dye matrix & subtractive optical density richness
                             mat = y.new_tensor(stock.matrix)
                             y = torch.einsum("ij,bjhw->bihw", mat, y).clamp(min=0.0)
                             eff_sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
                             if abs(eff_sub_sat) > 1e-5:
                                 y = apply_subtractive_saturation(y, eff_sub_sat)
-                            # Stock-specific highlight warmth & shadow coolth split-tone
                             hi_w = stock.highlight_warmth
                             sh_c = stock.shadow_coolth
                             if abs(hi_w) > 1e-5 or abs(sh_c) > 1e-5:
@@ -674,15 +744,40 @@ def run_film_pipeline_streaming(
                         eff_lift = stock.black_lift + float(black_lift_offset)
                         if abs(eff_lift) > 1e-5:
                             y = y * (1.0 - eff_lift) + eff_lift
+                        if with_print_grain and is_print_medium and float(print_grain_strength) > 1e-5:
+                            # Stage 6b: Independent fine positive print/paper grain delta added cleanly
+                            # over negative grain without low-pass blurring the negative grain core.
+                            print_rad = max(0.06, eff_radius * 0.48)
+                            print_s = min(1.0, float(grain_strength) * float(print_grain_strength) * 0.55)
+                            y_macro = _separable_gaussian_blur(y.clamp(0.0, 1.0), 1.0)
+                            y_p_grained = render_stochastic_grain(
+                                y_macro,
+                                grain_radius=print_rad,
+                                grain_dev=grain_dev * 0.7,
+                                sigma_filter=max(sigma_filter * 0.8, 0.35),
+                                quality="fast" if quality in ("balanced", "high", "ultra") else quality,
+                                grain_mode=eff_grain_mode,
+                                grain_strength=print_s,
+                                color_correlation=min(1.0, float(color_correlation) + 0.2),
+                                dye_channel_mult=eff_dye_mult,
+                                film_format=film_format,
+                                seed=(int(seed) ^ 0x5BF03635) & 0x7FFFFFFF,
+                                frame_offset=start,
+                                constant_frame=constant_frame,
+                                constant_planes=constant_planes,
+                                backend=backend,
+                                reference_frame_width=ref_w,
+                                cloud_kappa=max(eff_kappa * 1.15, 1.8) if eff_kappa > 0.0 else 0.0,
+                                sublayer_rolloff=False,
+                            )
+                            y = (y + (y_p_grained - y_macro)).clamp(min=0.0)
                         return y.clamp(min=0.0)
 
-                    x_film_grained = _finalize_stock_readout(u_dens_grained)
+                    x_film_grained = _finalize_stock_readout(u_dens_grained, with_print_grain=has_grain)
 
                     if abs(float(color_strength) - 1.0) > 1e-5:
-                        # Decouple color_strength from grain_strength: blend only the clean color grade,
-                        # then re-inject 100% of the physical density-domain grain delta!
                         if has_grain:
-                            x_film_clean = _finalize_stock_readout(u_dens_clean)
+                            x_film_clean = _finalize_stock_readout(u_dens_clean, with_print_grain=False)
                             grain_delta = x_film_grained - x_film_clean
                         else:
                             x_film_clean = x_film_grained
@@ -713,9 +808,13 @@ def run_film_pipeline_streaming(
                             cloud_kappa=eff_kappa,
                             sublayer_rolloff=False,
                         )
-                # Stage 7: Scanner Acutance, Re-Tonemap (only if physical H&D didn't run), Output Encode & Dither
+                # Stage 7: Film Damage (Dust/Lint/Scratches), Scanner Acutance, Gate Overscan & Output Encode
+                if enable_halation_gate and float(film_damage) > 1e-5:
+                    x = apply_film_damage(x, film_damage, px_per_um=px_per_um, seed=seed, frame_offset=start)
                 if enable_halation_gate and float(scanner_acutance) > 1e-5:
                     x = apply_scanner_acutance(x, scanner_acutance)
+                if enable_halation_gate and float(gate_overscan) > 1e-5:
+                    x = apply_gate_overscan(x, gate_overscan, film_format=film_format)
                 if eff_hi_exp > 1e-6 and not use_physical_color:
                     x = compress_highlights(x, eff_hi_exp)
 

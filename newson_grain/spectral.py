@@ -11,16 +11,29 @@ direct per-pixel 71-wavelength integration.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
+from .color_srgb import REC709_TO_XYZ, _apply_3x3
 from .presets import FilmStockPreset
 
 READOUT_MODES = (
     "Scanner (Direct)",
+    "Scanner (Frontier SP-3000)",
+    "Scanner (Noritsu HS-1800)",
     "Kodak 2383 Print",
+    "Kodak 2393 Print",
     "Fuji 3513 Print",
+    "Kodak Endura Paper (RA-4)",
+)
+
+ILLUMINANT_FILTERS = (
+    "Auto (Stock Balanced)",
+    "Daylight 5500K",
+    "Tungsten 3200K",
+    "Daylight + 85B Filter",
+    "Tungsten + 80A Filter",
 )
 
 # 71 wavelengths from 380 nm to 730 nm (5 nm step)
@@ -36,14 +49,106 @@ def _skew_gauss(wl: torch.Tensor, center: float, sigma_l: float, sigma_r: float)
     return torch.exp(-0.5 * ((wl - center) / s) ** 2)
 
 
-def _rgb_upsampling_basis(wl: torch.Tensor) -> torch.Tensor:
-    """Well-separated non-negative partition-of-unity spectral basis [3, 71] for RGB -> SPD(lambda)."""
-    r = _skew_gauss(wl, 632.0, 26.0, 42.0)
-    g = _skew_gauss(wl, 538.0, 24.0, 26.0)
-    b = _skew_gauss(wl, 452.0, 26.0, 22.0)
-    basis = torch.stack([r, g, b], dim=0)
-    denom = basis.sum(dim=0, keepdim=True).clamp(min=1e-6)
-    return basis / denom
+def _cie_xyz_cmf_d65(wl: torch.Tensor) -> torch.Tensor:
+    """Wyman-Sloan-Shirley (2013) CIE 1931 2-deg CMF weighted by D65 illuminant [3, 71].
+
+    Normalized so a flat uniform reflector R(lambda) == 1 yields D65 chromaticity
+    (0.3127, 0.3290, 0.3583).
+    """
+    x_bar = (
+        1.056 * _skew_gauss(wl, 599.8, 1.0 / 0.0264, 1.0 / 0.0323)
+        + 0.362 * _skew_gauss(wl, 442.0, 1.0 / 0.0624, 1.0 / 0.0374)
+        - 0.065 * _skew_gauss(wl, 501.1, 1.0 / 0.0490, 1.0 / 0.0382)
+    )
+    y_bar = (
+        0.821 * _skew_gauss(wl, 568.8, 1.0 / 0.0213, 1.0 / 0.0247)
+        + 0.286 * _skew_gauss(wl, 530.9, 1.0 / 0.0613, 1.0 / 0.0322)
+    )
+    z_bar = (
+        1.217 * _skew_gauss(wl, 437.0, 1.0 / 0.0845, 1.0 / 0.0278)
+        + 0.681 * _skew_gauss(wl, 459.0, 1.0 / 0.0385, 1.0 / 0.0725)
+    )
+    cmf = torch.stack([x_bar, y_bar, z_bar], dim=0).clamp(min=0.0)
+    spd_d65 = _illuminant_spd(6500.0, wl)
+    weighted = cmf * spd_d65.unsqueeze(0)
+    d65_w = torch.tensor([0.3127, 0.3290, 0.3583], dtype=torch.float32, device=wl.device)
+    return weighted * (d65_w / weighted.sum(dim=1).clamp(min=1e-6)).unsqueeze(1)
+
+
+def _illuminant_spd(kelvin: float, wl: torch.Tensor) -> torch.Tensor:
+    """Blackbody / Planckian spectral power distribution normalized at 555 nm."""
+    wl_m = wl * 1e-9
+    c2_t = 1.4388e-2 / max(float(kelvin), 1800.0)
+    spd = torch.pow(555e-9 / wl_m, 5.0) * (
+        torch.expm1(torch.tensor(c2_t / 555e-9, dtype=wl.dtype, device=wl.device))
+        / torch.expm1((c2_t / wl_m).clamp(max=40.0))
+    )
+    return spd / spd.mean().clamp(min=1e-6)
+
+
+def _wratten_filter_transmittance(illuminant_filter: str, native_kelvin: float, wl: torch.Tensor) -> torch.Tensor:
+    """Compute effective scene illuminant * optical lens filter SPD [71]."""
+    mode = str(illuminant_filter or "Auto (Stock Balanced)")
+    if mode == "Auto (Stock Balanced)":
+        return _illuminant_spd(native_kelvin, wl)
+    if mode == "Daylight 5500K":
+        return _illuminant_spd(5500.0, wl)
+    if mode == "Tungsten 3200K":
+        return _illuminant_spd(3200.0, wl)
+    if mode == "Daylight + 85B Filter":
+        # Kodak Wratten 85B orange warming filter converts 5500K daylight to ~3200K
+        t_85b = torch.sigmoid((wl - 492.0) / 28.0) * 0.85 + 0.12
+        return _illuminant_spd(5500.0, wl) * t_85b
+    if mode == "Tungsten + 80A Filter":
+        # Kodak Wratten 80A blue cooling filter converts 3200K tungsten to ~5500K
+        t_80a = (1.0 - 0.78 * torch.sigmoid((wl - 525.0) / 36.0)).clamp(min=0.15)
+        return _illuminant_spd(3200.0, wl) * t_80a
+    return _illuminant_spd(native_kelvin, wl)
+
+
+@lru_cache(maxsize=4)
+def _solve_jakob_hanika_reflectance_grid(table_size: int = 64) -> torch.Tensor:
+    """Solve smooth sigmoid spectra R(lambda) in (0, 1) across 64x64 CIE (x, y) grid.
+
+    Cached once globally (~50 ms one-time setup). Guarantees neutral D65 white
+    corresponds to a flat uniform spectrum R(lambda) == 0.5 with zero color cast.
+    """
+    wl = _WL
+    cmf_d65 = _cie_xyz_cmf_d65(wl)  # [3, 71]
+    z = (wl - 550.0) / 150.0
+    z_mat = torch.stack([z, z * z], dim=0)  # [2, 71]
+
+    coords = torch.linspace(0.0, 0.85, table_size, dtype=torch.float32)
+    gy, gx = torch.meshgrid(coords, coords, indexing="ij")  # gy=y_cie, gx=x_cie
+    tx = gx.reshape(-1)
+    ty = gy.reshape(-1)
+
+    c = torch.zeros((tx.numel(), 2), dtype=torch.float32)
+    eye2 = torch.eye(2, dtype=torch.float32).unsqueeze(0)
+    for _ in range(10):
+        arg = (c[:, 0:1] * z_mat[0:1] + c[:, 1:2] * z_mat[1:2]).clamp(-9.0, 9.0)
+        refl = torch.sigmoid(arg)  # [N, 71]
+        xyz = refl @ cmf_d65.t()  # [N, 3]
+        total = xyz.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        pred_xy = xyz[:, :2] / total
+        err = torch.stack([tx, ty], dim=1) - pred_xy
+
+        d_r = refl * (1.0 - refl)
+        d_xyz0 = (d_r * z_mat[0:1]) @ cmf_d65.t()
+        d_xyz1 = (d_r * z_mat[1:2]) @ cmf_d65.t()
+        j0 = (d_xyz0[:, :2] - pred_xy * d_xyz0.sum(dim=1, keepdim=True)) / total
+        j1 = (d_xyz1[:, :2] - pred_xy * d_xyz1.sum(dim=1, keepdim=True)) / total
+        jac = torch.stack([j0, j1], dim=-1)  # [N, 2, 2]
+        jtj = torch.bmm(jac.transpose(1, 2), jac) + 6e-3 * eye2
+        jte = torch.bmm(jac.transpose(1, 2), err.unsqueeze(-1))
+        step = torch.linalg.solve(jtj, jte).squeeze(-1)
+        c = (c + step).clamp(-7.5, 7.5)
+
+    arg_final = (c[:, 0:1] * z_mat[0:1] + c[:, 1:2] * z_mat[1:2]).clamp(-9.0, 9.0)
+    refl_grid = torch.sigmoid(arg_final)  # [N, 71]
+    xyz_actual = refl_grid @ cmf_d65.t()
+    norm_refl = refl_grid / xyz_actual.sum(dim=1, keepdim=True).clamp(min=1e-6)
+    return norm_refl.view(table_size, table_size, 71).contiguous()
 
 
 def _observer_weights(wl: torch.Tensor) -> torch.Tensor:
@@ -56,21 +161,40 @@ def _observer_weights(wl: torch.Tensor) -> torch.Tensor:
 
 
 def _stock_spectral_sensitivity(profile_name: str, wl: torch.Tensor) -> torch.Tensor:
-    """Return normalized [3, 71] spectral sensitivity curves S_R, S_G, S_B for a film stock."""
-    params: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = {
-        "vision3_500t": ((644.0, 22.0, 20.0), (546.0, 22.0, 20.0), (450.0, 20.0, 18.0)),
-        "cinestill_800t": ((648.0, 24.0, 20.0), (544.0, 23.0, 20.0), (448.0, 20.0, 18.0)),
-        "vision3_250d": ((638.0, 21.0, 20.0), (548.0, 21.0, 20.0), (452.0, 19.0, 18.0)),
-        "portra_400": ((632.0, 23.0, 21.0), (545.0, 23.0, 21.0), (454.0, 20.0, 19.0)),
-        "eterna_250d": ((640.0, 21.0, 19.0), (536.0, 24.0, 20.0), (452.0, 20.0, 20.0)),
-        "ektachrome_e100": ((634.0, 18.0, 17.0), (542.0, 18.0, 18.0), (452.0, 17.0, 17.0)),
-        "trix_400": ((610.0, 48.0, 36.0), (540.0, 52.0, 48.0), (460.0, 44.0, 44.0)),
-        "hp5_plus": ((605.0, 46.0, 38.0), (542.0, 50.0, 48.0), (462.0, 44.0, 44.0)),
+    """Multi-lobe empirical spectral sensitivity curves S_R, S_G, S_B [3, 71].
+
+    Includes authentic 580 nm green/red spectral separation notch (essential for
+    natural skin-tone separation) and Carey Lea yellow-filter short-wavelength cutoff.
+    """
+    params: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float]] = {
+        "vision3_500t": ((644.0, 21.0, 19.0), (546.0, 22.0, 19.0), (450.0, 20.0, 18.0), 0.22),
+        "cinestill_800t": ((648.0, 22.0, 19.0), (544.0, 22.0, 19.0), (448.0, 20.0, 18.0), 0.20),
+        "vision3_250d": ((638.0, 20.0, 19.0), (547.0, 21.0, 19.0), (452.0, 19.0, 18.0), 0.24),
+        "vision3_50d": ((636.0, 19.0, 18.0), (546.0, 20.0, 18.0), (453.0, 18.0, 17.0), 0.26),
+        "vision3_200t": ((641.0, 20.0, 19.0), (545.0, 21.0, 19.0), (451.0, 19.0, 18.0), 0.23),
+        "portra_400": ((633.0, 22.0, 20.0), (544.0, 22.0, 20.0), (454.0, 20.0, 18.0), 0.24),
+        "portra_160": ((631.0, 21.0, 19.0), (545.0, 21.0, 19.0), (454.0, 19.0, 18.0), 0.25),
+        "portra_800": ((635.0, 23.0, 20.0), (543.0, 23.0, 20.0), (452.0, 20.0, 19.0), 0.21),
+        "ektar_100": ((642.0, 18.0, 18.0), (545.0, 19.0, 18.0), (450.0, 18.0, 17.0), 0.30),
+        "gold_200": ((632.0, 22.0, 21.0), (542.0, 22.0, 20.0), (455.0, 20.0, 19.0), 0.22),
+        "eterna_250d": ((640.0, 21.0, 19.0), (536.0, 23.0, 20.0), (452.0, 20.0, 19.0), 0.20),
+        "ektachrome_e100": ((636.0, 18.0, 17.0), (542.0, 18.0, 18.0), (452.0, 17.0, 17.0), 0.28),
+        "velvia_50": ((640.0, 16.0, 16.0), (540.0, 17.0, 17.0), (450.0, 16.0, 16.0), 0.34),
+        "provia_100f": ((635.0, 18.0, 18.0), (543.0, 18.0, 18.0), (453.0, 17.0, 17.0), 0.26),
+        "trix_400": ((610.0, 48.0, 36.0), (540.0, 52.0, 48.0), (460.0, 44.0, 44.0), 0.0),
+        "hp5_plus": ((605.0, 46.0, 38.0), (542.0, 50.0, 48.0), (462.0, 44.0, 44.0), 0.0),
+        "doublex_5222": ((608.0, 45.0, 35.0), (540.0, 50.0, 46.0), (458.0, 44.0, 42.0), 0.0),
     }
-    p_r, p_g, p_b = params.get(profile_name, params["vision3_500t"])
+    p_r, p_g, p_b, notch = params.get(profile_name, params["vision3_500t"])
     s_r = _skew_gauss(wl, *p_r)
     s_g = _skew_gauss(wl, *p_g)
     s_b = _skew_gauss(wl, *p_b)
+    if notch > 0.0:
+        # 582 nm dye-sensitizer valley + Carey Lea yellow filter blocking blue leak into R/G
+        yellow_cutoff = torch.sigmoid((wl - 492.0) / 10.0)
+        sep_notch = (1.0 - notch * _gauss(wl, 582.0, 13.0)).clamp(min=0.2)
+        s_r = s_r * yellow_cutoff * sep_notch + 0.06 * _gauss(wl, 525.0, 18.0) * yellow_cutoff
+        s_g = s_g * yellow_cutoff * sep_notch + 0.05 * _gauss(wl, 495.0, 16.0)
     sens = torch.stack([s_r, s_g, s_b], dim=0)
     return sens / sens.sum(dim=1, keepdim=True).clamp(min=1e-6)
 
@@ -78,26 +202,27 @@ def _stock_spectral_sensitivity(profile_name: str, wl: torch.Tensor) -> torch.Te
 def _cmy_dye_absorption(dye_set: str, wl: torch.Tensor) -> torch.Tensor:
     """Return [3, 71] unit spectral optical density curves (Cyan, Magenta, Yellow dyes).
 
-    Calibrated to post-orange-mask effective chromogenic dye absorptions: preserves rich
-    subtractive color purity while retaining authentic nonlinear Beer-Lambert hue twists.
+    Includes camera negative, cinema prints (2383 / Fuji 3513DI), reversal slides,
+    and Kodak Endura RA-4 reflective photographic paper.
     """
     if dye_set == "print_2383":
-        # Kodak 2383 cinema print dyes: deep cyan, clean magenta, golden yellow
         eps_c = _skew_gauss(wl, 650.0, 36.0, 34.0) + 0.08 * _gauss(wl, 530.0, 28.0) + 0.04 * _gauss(wl, 445.0, 24.0)
         eps_m = _skew_gauss(wl, 546.0, 28.0, 26.0) + 0.09 * _gauss(wl, 440.0, 26.0) + 0.02 * _gauss(wl, 650.0, 24.0)
         eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.06 * _gauss(wl, 522.0, 24.0)
     elif dye_set == "print_3513":
-        # Fuji Eterna-CP 3513DI print dyes: cooler emerald-cyan shadows, softer magenta
         eps_c = _skew_gauss(wl, 646.0, 35.0, 34.0) + 0.09 * _gauss(wl, 526.0, 28.0) + 0.03 * _gauss(wl, 445.0, 22.0)
         eps_m = _skew_gauss(wl, 548.0, 28.0, 27.0) + 0.08 * _gauss(wl, 442.0, 25.0) + 0.03 * _gauss(wl, 655.0, 24.0)
         eps_y = _skew_gauss(wl, 445.0, 28.0, 28.0) + 0.05 * _gauss(wl, 520.0, 22.0)
+    elif dye_set == "print_endura":
+        # Kodak Endura RA-4 paper dyes: rich warm-neutral skin, smooth pastel shoulder
+        eps_c = _skew_gauss(wl, 644.0, 36.0, 34.0) + 0.08 * _gauss(wl, 528.0, 28.0) + 0.04 * _gauss(wl, 445.0, 24.0)
+        eps_m = _skew_gauss(wl, 546.0, 29.0, 28.0) + 0.08 * _gauss(wl, 442.0, 24.0) + 0.02 * _gauss(wl, 650.0, 24.0)
+        eps_y = _skew_gauss(wl, 444.0, 27.0, 28.0) + 0.06 * _gauss(wl, 522.0, 24.0)
     elif dye_set == "reversal_e100":
-        # Ektachrome E100 reversal dyes: vivid, high-purity slide primaries
         eps_c = _skew_gauss(wl, 648.0, 30.0, 30.0) + 0.04 * _gauss(wl, 535.0, 24.0)
         eps_m = _skew_gauss(wl, 544.0, 24.0, 24.0) + 0.05 * _gauss(wl, 438.0, 24.0)
         eps_y = _skew_gauss(wl, 444.0, 24.0, 24.0) + 0.03 * _gauss(wl, 520.0, 20.0)
     else:
-        # ECN-2 / C-41 camera negative dyes (after orange colored-coupler masking)
         eps_c = _skew_gauss(wl, 652.0, 36.0, 34.0) + 0.05 * _gauss(wl, 535.0, 28.0)
         eps_m = _skew_gauss(wl, 545.0, 28.0, 26.0) + 0.06 * _gauss(wl, 438.0, 26.0)
         eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.04 * _gauss(wl, 520.0, 22.0)
@@ -106,11 +231,34 @@ def _cmy_dye_absorption(dye_set: str, wl: torch.Tensor) -> torch.Tensor:
     return dyes / dyes.max(dim=1, keepdim=True).values.clamp(min=1e-6)
 
 
-def _narrowband_scanner_weights(wl: torch.Tensor) -> torch.Tensor:
-    """Narrowband RGB LED film scanner spectral responsivity [3, 71] (ARRISCAN-style)."""
-    w_r = _gauss(wl, 635.0, 14.0)
-    w_g = _gauss(wl, 532.0, 14.0)
-    w_b = _gauss(wl, 455.0, 14.0)
+def _colored_coupler_mask_curves(wl: torch.Tensor) -> torch.Tensor:
+    """Residual colored-coupler orange mask absorption curves [3, 71] for C, M, Y layers.
+
+    Undeveloped cyan/magenta couplers carry yellow-orange secondary dyes that cancel out
+    the parasitic blue/green unwanted absorptions of developed cyan & magenta dyes.
+    """
+    m_c_coupler = 0.22 * _gauss(wl, 534.0, 26.0) + 0.14 * _gauss(wl, 446.0, 24.0)
+    m_m_coupler = 0.28 * _gauss(wl, 442.0, 25.0)
+    m_y_coupler = torch.zeros_like(wl)
+    return torch.stack([m_c_coupler, m_m_coupler, m_y_coupler], dim=0)
+
+
+def _narrowband_scanner_weights(wl: torch.Tensor, scanner_kind: str = "Direct") -> torch.Tensor:
+    """Scanner spectral responsivity [3, 71] for ARRISCAN, Fujifilm Frontier, or Noritsu."""
+    if scanner_kind == "Frontier":
+        # Frontier SP-3000 semi-collimated halogen/LED + rich cyan-red separation
+        w_r = _gauss(wl, 630.0, 17.0)
+        w_g = _gauss(wl, 535.0, 17.0)
+        w_b = _gauss(wl, 452.0, 16.0)
+    elif scanner_kind == "Noritsu":
+        # Noritsu HS-1800 clean open-shadow CCD LED
+        w_r = _gauss(wl, 638.0, 15.0)
+        w_g = _gauss(wl, 534.0, 15.0)
+        w_b = _gauss(wl, 456.0, 15.0)
+    else:
+        w_r = _gauss(wl, 635.0, 14.0)
+        w_g = _gauss(wl, 532.0, 14.0)
+        w_b = _gauss(wl, 455.0, 14.0)
     w = torch.stack([w_r, w_g, w_b], dim=0)
     return w / w.sum(dim=1, keepdim=True).clamp(min=1e-6)
 
@@ -148,63 +296,106 @@ def _print_hd_curve(log_e: torch.Tensor, contrast: float = 2.6, dmax: float = 2.
     return d_min + span * torch.sigmoid(contrast * log_e)
 
 
-@lru_cache(maxsize=32)
-def _build_capture_matrix_and_2d_table(spectral_profile: str, table_size: int = 64) -> torch.Tensor:
-    """Precompute [table_size, table_size, 3] chromaticity capture table from 71-band integration."""
+@lru_cache(maxsize=96)
+def _build_capture_matrix_and_2d_table(
+    spectral_profile: str,
+    native_kelvin: float = 5500.0,
+    illuminant_filter: str = "Auto (Stock Balanced)",
+    table_size: int = 64,
+) -> torch.Tensor:
+    """Precompute [table_size, table_size, 3] nonlinear Jakob-Hanika CIE xy capture table."""
     wl = _WL
-    basis = _rgb_upsampling_basis(wl)  # [3, 71]
+    refl_grid = _solve_jakob_hanika_reflectance_grid(table_size)  # [S, S, 71]
     sens = _stock_spectral_sensitivity(spectral_profile, wl)  # [3, 71]
 
-    # Exact linear spectral overlap matrix M_ij = int B_j(wl) S_i(wl) d(wl)
-    m_raw = sens @ basis.t()  # [3, 3]
-    row_sum = m_raw.sum(dim=1, keepdim=True).clamp(min=1e-6)
-    m_norm = m_raw / row_sum
-    # Colored-coupler / camera-to-film chromatic adaptation: preserve chroma while keeping
-    # stock-specific spectral hue shifts (prevents double-desaturation of RGB inputs)
-    eye = torch.eye(3, dtype=torch.float32)
-    m_adapted = 0.72 * eye + 0.28 * m_norm
-    m_adapted = m_adapted / m_adapted.sum(dim=1, keepdim=True).clamp(min=1e-6)
+    spd_ref = _illuminant_spd(native_kelvin, wl)  # [71]
+    spd_eff = _wratten_filter_transmittance(illuminant_filter, native_kelvin, wl)  # [71]
 
-    # Build 2D chromaticity grid (r, g) in [0, 1]^2 where b = max(0, 1 - r - g)
-    coords = torch.linspace(0.0, 1.0, table_size, dtype=torch.float32)
-    gy, gx = torch.meshgrid(coords, coords, indexing="ij")  # gy=g, gx=r
-    gb = (1.0 - gx - gy).clamp(min=0.0)
-    chroma = torch.stack([gx, gy, gb], dim=-1)  # [S, S, 3]
+    # Calibrate 100% neutral balanced gray gain using CIE D65 white coordinates
+    w_scale = (sens @ spd_ref).clamp(min=1e-6)  # [3]
+    sens_ref = sens / w_scale.unsqueeze(1) * 1.0  # [3, 71]
+    sens_bal = sens_ref * spd_ref.unsqueeze(0)
+    sens_eff = sens_ref * spd_eff.unsqueeze(0)
 
-    # Integrate spectral response (preserving exact neutrality at (1/3, 1/3, 1/3))
-    out = torch.einsum("ij,hwj->hwi", m_adapted, chroma).clamp(min=0.0)
+    table_bal = torch.einsum("ij,hwj->hwi", sens_bal, refl_grid)  # [S, S, 3]
+    table_eff = torch.einsum("ij,hwj->hwi", sens_eff, refl_grid)  # [S, S, 3]
+
+    # Sample exact D65 chromaticity (0.3127, 0.3290) in [0, 0.85]^2 grid to anchor [1,1,1] neutral exact
+    total_xyz_white = float(REC709_TO_XYZ.sum().item())
+    gx_w = (0.3127 / 0.85) * 2.0 - 1.0
+    gy_w = (0.3290 / 0.85) * 2.0 - 1.0
+    grid_w = torch.tensor([[[[gx_w, gy_w]]]], dtype=torch.float32)
+    bal_w = torch.nn.functional.grid_sample(
+        table_bal.permute(2, 0, 1).unsqueeze(0),
+        grid_w,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    ).view(1, 1, 3).clamp(min=1e-6)
+
+    out = (table_eff / (bal_w * total_xyz_white)).clamp(min=0.0)
     return out.contiguous()
 
 
 def apply_spectral_capture(
     linear_bchw: torch.Tensor,
     stock: FilmStockPreset,
+    illuminant_filter: str = "Auto (Stock Balanced)",
 ) -> torch.Tensor:
-    """Map scene-linear RGB [B, 3, H, W] to film emulsion exposure via cached 71-band capture table."""
+    """Map Linear Rec.709 D65 [B, 3, H, W] -> CIE XYZ -> Jakob-Hanika emulsion exposure."""
     if stock.bw:
-        w = linear_bchw.new_tensor(stock.bw_weights).view(1, 3, 1, 1)
+        # Weight B&W panchromatic exposure by scene illuminant warmth (85B warms tungsten -> brighter reds)
+        if illuminant_filter == "Auto (Stock Balanced)":
+            w = linear_bchw.new_tensor(stock.bw_weights).view(1, 3, 1, 1)
+        else:
+            wl = _WL.to(device=linear_bchw.device, dtype=torch.float32)
+            spd = _wratten_filter_transmittance(illuminant_filter, stock.native_kelvin, wl)
+            spd_ref = _illuminant_spd(stock.native_kelvin, wl)
+            # Channel-weighted illuminant factor at B/G/R centroid bands
+            band_idx = (45, 31, 14)  # 605nm(R), 535nm(G), 450nm(B)
+            ratio = (spd[list(band_idx)] / spd_ref[list(band_idx)].clamp(min=1e-6)).clamp(0.4, 2.2)
+            bw_w = linear_bchw.new_tensor(stock.bw_weights) * ratio.to(linear_bchw.dtype)
+            w = (bw_w / bw_w.sum().clamp(min=1e-6)).view(1, 3, 1, 1)
         luma = (linear_bchw * w).sum(dim=1, keepdim=True).clamp(min=0.0)
         return luma.expand_as(linear_bchw)
 
-    table = _build_capture_matrix_and_2d_table(stock.spectral_profile).to(
-        device=linear_bchw.device, dtype=linear_bchw.dtype
-    )
-    x = linear_bchw.clamp(min=0.0)
-    total = x.sum(dim=1, keepdim=True)  # [B, 1, H, W]
-    safe_total = total.clamp(min=1e-6)
-    r = (x[:, 0:1] / safe_total).clamp(0.0, 1.0)
-    g = (x[:, 1:2] / safe_total).clamp(0.0, 1.0)
+    table = _build_capture_matrix_and_2d_table(
+        stock.spectral_profile,
+        native_kelvin=stock.native_kelvin,
+        illuminant_filter=illuminant_filter,
+    ).to(device=linear_bchw.device, dtype=linear_bchw.dtype)
 
-    # Bilinear lookup in [S, S, 3] via grid_sample
-    # table_bchw: [1, 3, S, S] where dim 2 is g (y) and dim 3 is r (x)
-    t_bchw = table.permute(2, 0, 1).unsqueeze(0).expand(x.shape[0], -1, -1, -1)
-    grid = torch.cat([r * 2.0 - 1.0, g * 2.0 - 1.0], dim=1).permute(0, 2, 3, 1)  # [B, H, W, 2]
+    # Convert Linear Rec.709 (which may contain negative out-of-sRGB wide-gamut excursions)
+    # into CIE XYZ D65 where all real camera colors sit cleanly inside XYZ >= 0.
+    xyz = _apply_3x3(linear_bchw, REC709_TO_XYZ).clamp(min=0.0)
+    total = xyz.sum(dim=1, keepdim=True)  # [B, 1, H, W]
+    safe_total = total.clamp(min=1e-6)
+    xc = (xyz[:, 0:1] / safe_total).clamp(0.0, 0.85) / 0.85
+    yc = (xyz[:, 1:2] / safe_total).clamp(0.0, 0.85) / 0.85
+
+    t_bchw = table.permute(2, 0, 1).unsqueeze(0).expand(xyz.shape[0], -1, -1, -1)
+    grid = torch.cat([xc * 2.0 - 1.0, yc * 2.0 - 1.0], dim=1).permute(0, 2, 3, 1)
     chroma_out = torch.nn.functional.grid_sample(
         t_bchw, grid, mode="bilinear", padding_mode="border", align_corners=True
     )
-    # Re-apply degree-1 homogeneous brightness scaling (zero HDR highlight clipping!)
     exp_rgb = chroma_out * total
     return torch.where(total > 1e-6, exp_rgb, torch.zeros_like(exp_rgb))
+
+
+def _soft_highlight_shoulder(y: torch.Tensor, knee: float = 0.58, ceiling: float = 1.28) -> torch.Tensor:
+    """C^1 rational highlight shoulder roll-off above `knee`; exact identity for y <= knee (0.18 untouched)."""
+    span = ceiling - knee
+    excess = (y - knee).clamp(min=0.0)
+    rolled = knee + span * excess / (span + excess)
+    return torch.where(y > knee, rolled, y)
+
+
+def _default_orange_mask_for_profile(stock_profile: str, is_reversal: bool, is_bw: bool) -> float:
+    if is_reversal or is_bw:
+        return 0.0
+    if any(k in stock_profile for k in ("portra", "ektar", "gold")):
+        return 0.34
+    return 0.26
 
 
 def evaluate_spectral_readout_exact(
@@ -216,126 +407,159 @@ def evaluate_spectral_readout_exact(
     dmin: Tuple[float, float, float],
     dmax: Tuple[float, float, float],
     warmth: float = 0.0,
+    printer_lights: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    bleach_bypass: float = 0.0,
+    orange_mask: Optional[float] = None,
 ) -> torch.Tensor:
     """Direct 71-wavelength Beer-Lambert readout evaluator on normalized density u in [0, 1]^3.
 
-    Used both to build the cached 33^3 tetrahedral 3D LUT and as exact oracle in tests.
+    Supports colored-coupler orange mask, RGB Printer Lights, Bleach Bypass (ENR silver retention),
+    3 film scanners (ARRISCAN, Frontier SP-3000, Noritsu HS-1800), 3 cinema prints (2383, 2393, 3513),
+    and Kodak Endura RA-4 reflective photographic darkroom paper.
     """
     wl = _WL.to(device=u_density_n3.device, dtype=torch.float32)
     u = u_density_n3.float().clamp(0.0, 1.0)
     d_min_t = u.new_tensor(dmin).view(1, 3)
     d_max_t = u.new_tensor(dmax).view(1, 3)
     d_span = (d_max_t - d_min_t).clamp(min=0.1)
+    pr, pg, pb = [float(v) for v in printer_lights]
+    bb = min(max(float(bleach_bypass), 0.0), 1.0)
+    raw_mask = _default_orange_mask_for_profile(stock_profile, is_reversal, is_bw) if orange_mask is None else float(orange_mask)
+    mask_s = min(max(raw_mask, 0.0), 1.0) if (not is_reversal and not is_bw) else 0.0
+    is_scanner = ("Scanner" in readout_mode) or is_reversal
 
     if is_bw:
-        # Single-layer neutral metallic silver density
         luma_u = u.mean(dim=-1, keepdim=True)
-        if readout_mode == "Scanner (Direct)":
-            rel_d = (luma_u - 0.5) * 2.02
-            out_l = 0.18 * torch.pow(10.0, (rel_d / 0.55).clamp(-4.0, 1.5))
-            rel_d0 = -0.5 * 2.02
-            out_l0 = 0.18 * (10.0 ** (rel_d0 / 0.55))
+        # B&W print/scan timing from printer lights + warmth average
+        l_trim = 0.025 * ((pr + pg + pb) / 3.0)
+        if is_scanner:
+            gamma_bw = 0.51 if "Frontier" in readout_mode else (0.58 if "Noritsu" in readout_mode else 0.55)
+            rel_d = (luma_u - 0.5) * (2.02 * (1.0 + 0.30 * bb)) + l_trim
+            out_l = 0.18 * torch.pow(10.0, (rel_d / gamma_bw).clamp(-4.0, 1.5))
+            rel_d0 = -0.5 * (2.02 * (1.0 + 0.30 * bb)) + l_trim
+            out_l0 = 0.18 * torch.pow(10.0, torch.tensor(rel_d0 / gamma_bw, device=u.device).clamp(-4.0, 1.5))
+            out_l = _soft_highlight_shoulder(_apply_shadow_zero_anchor(out_l, out_l0, luma_u), knee=0.58, ceiling=1.28)
         else:
-            # Smooth silver-gelatin cinema print S-curve (soft highlight shoulder without clipping at 0.7)
-            log_e_p = (0.5 - luma_u) * 2.2
-            d_p = _print_hd_curve(log_e_p, contrast=3.2, dmax=2.95)
-            d_p0 = _print_hd_curve(torch.zeros_like(log_e_p), contrast=3.2, dmax=2.95)
+            contrast_bw = (3.45 if "2393" in readout_mode else 3.2) * (1.0 + 0.25 * bb)
+            dmax_bw = 3.10 if "2393" in readout_mode else 2.95
+            log_e_p = (0.5 - luma_u) * 2.2 - l_trim
+            d_p = _print_hd_curve(log_e_p, contrast=contrast_bw, dmax=dmax_bw)
+            d_p0 = _print_hd_curve(torch.zeros_like(log_e_p), contrast=contrast_bw, dmax=dmax_bw)
             out_l = 0.18 * torch.pow(10.0, (-0.55 * (d_p - d_p0)).clamp(-4.0, 1.5))
-            d_p_zero = _print_hd_curve(torch.full((1, 1), 1.1, device=u.device), contrast=3.2, dmax=2.95)
-            d_p_mid = _print_hd_curve(torch.zeros((1, 1), device=u.device), contrast=3.2, dmax=2.95)
+            d_p_zero = _print_hd_curve(torch.full((1, 1), 1.1 - l_trim, device=u.device), contrast=contrast_bw, dmax=dmax_bw)
+            d_p_mid = _print_hd_curve(torch.zeros((1, 1), device=u.device), contrast=contrast_bw, dmax=dmax_bw)
             out_l0 = 0.18 * torch.pow(10.0, (-0.55 * (d_p_zero - d_p_mid)).clamp(-4.0, 1.5))
-        out_l = _apply_shadow_zero_anchor(out_l, out_l0, luma_u)
+            out_l = _apply_shadow_zero_anchor(out_l, out_l0, luma_u)
         return out_l.clamp(0.0, 2.0).expand(-1, 3)
 
-    # Convert normalized density u in [0, 1] -> physical CMY dye density [N, 3]
     d_neg = d_min_t + u * d_span  # [N, 3]
     neg_dye_set = "reversal_e100" if is_reversal else "negative"
     eps_neg_raw = _cmy_dye_absorption(neg_dye_set, wl)  # [3, 71]
-
-    # Reference neutral mid-gray density (u = 0.5) for printer/scanner white balance
+    if mask_s > 1e-5:
+        # Colored-coupler masking cancels unwanted C/M dye absorptions in green/blue
+        # prior to Equivalent Neutral Density (END) normalization across the gray scale.
+        eps_neg_raw = (eps_neg_raw - 0.5 * mask_s * _colored_coupler_mask_curves(wl)).clamp(min=0.0)
+        eps_neg_raw = eps_neg_raw / eps_neg_raw.max(dim=1, keepdim=True).values.clamp(min=1e-6)
     d_ref = d_min_t + 0.5 * d_span  # [1, 3]
+    trim_scan = u.new_tensor([0.04 * warmth + 0.025 * pr, 0.025 * pg, -0.04 * warmth + 0.025 * pb]).view(1, 3)
 
-    if readout_mode == "Scanner (Direct)" or is_reversal:
-        w_scan = _narrowband_scanner_weights(wl)  # [3, 71]
+    if is_scanner:
+        scanner_kind = "Frontier" if "Frontier" in readout_mode else ("Noritsu" if "Noritsu" in readout_mode else "Direct")
+        w_scan = _narrowband_scanner_weights(wl, scanner_kind=scanner_kind)  # [3, 71]
         eps_neg = _normalize_dyes_end(eps_neg_raw, w_scan)
-        trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))
-        if is_reversal:
-            # Reversal positive slide: high scene exposure -> low dye density -> high transmittance
-            d_rev = d_min_t + (1.0 - u) * d_span
-            trans_rev = torch.pow(10.0, -(d_rev @ eps_neg).clamp(0.0, 6.0))
-            rev_raw = (trans_rev @ w_scan.t()).clamp(min=1e-6)
-            rev_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
-            rel_d = torch.log10(rev_raw / rev_ref)
-            if abs(warmth) > 1e-5:
-                rel_d = rel_d + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-            out = 0.18 * torch.pow(10.0, (rel_d * 1.12).clamp(-4.0, 1.8))
 
-            # Zero-anchor at u=0
+        def _scan_trans(d_pts: torch.Tensor) -> torch.Tensor:
+            d_wl = d_pts @ eps_neg
+            if bb > 1e-5:
+                # Retained metallic silver absorbs all wavelengths proportionally to layer mean
+                d_ag = bb * 0.55 * (d_pts.mean(dim=-1, keepdim=True) - d_ref.mean(dim=-1, keepdim=True))
+                d_wl = d_wl + d_ag
+            return torch.pow(10.0, -d_wl.clamp(0.0, 6.0))
+
+        if is_reversal:
+            d_rev = d_min_t + (1.0 - u) * d_span
+            trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))
+            d_wl_rev = d_rev @ eps_neg
+            if bb > 1e-5:
+                d_wl_rev = d_wl_rev + bb * 0.50 * (d_rev.mean(dim=-1, keepdim=True) - d_ref.mean(dim=-1, keepdim=True))
+            trans_rev = torch.pow(10.0, -d_wl_rev.clamp(0.0, 6.0))
+            rev_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
+            rel_d = torch.log10(((trans_rev @ w_scan.t()).clamp(min=1e-6)) / rev_ref) + trim_scan
+            slope_rev = 1.12 * (1.0 + 0.18 * bb)
+            out = 0.18 * torch.pow(10.0, (rel_d * slope_rev).clamp(-4.0, 1.8))
+
             d_rev0 = d_min_t + d_span
-            trans_rev0 = torch.pow(10.0, -(d_rev0 @ eps_neg).clamp(0.0, 6.0))
-            rel_d0 = torch.log10(((trans_rev0 @ w_scan.t()).clamp(min=1e-6)) / rev_ref)
-            if abs(warmth) > 1e-5:
-                rel_d0 = rel_d0 + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-            out0 = 0.18 * torch.pow(10.0, (rel_d0 * 1.12).clamp(-4.0, 1.8))
+            d_wl_rev0 = d_rev0 @ eps_neg
+            if bb > 1e-5:
+                d_wl_rev0 = d_wl_rev0 + bb * 0.50 * (d_rev0.mean(dim=-1, keepdim=True) - d_ref.mean(dim=-1, keepdim=True))
+            trans_rev0 = torch.pow(10.0, -d_wl_rev0.clamp(0.0, 6.0))
+            rel_d0 = torch.log10(((trans_rev0 @ w_scan.t()).clamp(min=1e-6)) / rev_ref) + trim_scan
+            out0 = 0.18 * torch.pow(10.0, (rel_d0 * slope_rev).clamp(-4.0, 1.8))
             out = _apply_shadow_zero_anchor(out, out0, u)
         else:
-            # Negative scan inversion with status-M gamma matching the H&D curve
-            trans_neg = torch.pow(10.0, -(d_neg @ eps_neg).clamp(0.0, 6.0))
-            scan_raw = (trans_neg @ w_scan.t()).clamp(min=1e-6)
+            scan_gamma = 0.51 if scanner_kind == "Frontier" else (0.57 if scanner_kind == "Noritsu" else 0.54)
+            trans_ref = _scan_trans(d_ref)
+            trans_neg = _scan_trans(d_neg)
             scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
-            rel_d = -torch.log10(scan_raw / scan_ref)
-            if abs(warmth) > 1e-5:
-                rel_d = rel_d + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-            out = 0.18 * torch.pow(10.0, (rel_d / 0.54).clamp(-4.0, 2.0))
+            rel_d = -torch.log10(((trans_neg @ w_scan.t()).clamp(min=1e-6)) / scan_ref) + trim_scan
+            out = 0.18 * torch.pow(10.0, (rel_d / scan_gamma).clamp(-4.0, 2.0))
 
-            trans_neg0 = torch.pow(10.0, -(d_min_t @ eps_neg).clamp(0.0, 6.0))
-            rel_d0 = -torch.log10(((trans_neg0 @ w_scan.t()).clamp(min=1e-6)) / scan_ref)
-            if abs(warmth) > 1e-5:
-                rel_d0 = rel_d0 + u.new_tensor([0.04 * warmth, 0.0, -0.04 * warmth]).view(1, 3)
-            out0 = 0.18 * torch.pow(10.0, (rel_d0 / 0.54).clamp(-4.0, 2.0))
+            trans_neg0 = _scan_trans(d_min_t)
+            rel_d0 = -torch.log10(((trans_neg0 @ w_scan.t()).clamp(min=1e-6)) / scan_ref) + trim_scan
+            out0 = 0.18 * torch.pow(10.0, (rel_d0 / scan_gamma).clamp(-4.0, 2.0))
             out = _apply_shadow_zero_anchor(out, out0, u)
-        return out.clamp(min=0.0)
+        return _soft_highlight_shoulder(out, knee=0.58, ceiling=1.28).clamp(min=0.0)
 
-    # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513)
-    print_dye_set = "print_3513" if "3513" in readout_mode else "print_2383"
-    w_print = _narrowband_scanner_weights(wl)
-    w_obs = _observer_weights(wl)  # [3, 71]
+    # Mode B: Two-stage Negative -> Cinema Print Stock (2383 / 2393 / 3513) or RA-4 Darkroom Paper (Endura)
+    if "3513" in readout_mode:
+        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 3.55, 3.20, 2.2
+    elif "Endura" in readout_mode or "RA-4" in readout_mode:
+        print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 3.35, 2.55, 1.85
+    elif "2393" in readout_mode:
+        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 4.18, 3.35, 2.2
+    else:
+        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 3.90, 3.20, 2.2
+
+    w_print = _narrowband_scanner_weights(wl, scanner_kind="Direct")
+    w_obs = _observer_weights(wl)
     eps_neg = _normalize_dyes_end(eps_neg_raw, w_print, d_match=1.2)
-    eps_print = _normalize_dyes_end(_cmy_dye_absorption(print_dye_set, wl), w_obs, d_match=2.2)
+    eps_print = _normalize_dyes_end(_cmy_dye_absorption(print_dye_set, wl), w_obs, d_match=d_match_p)
 
-    trans_neg = torch.pow(10.0, -(d_neg @ eps_neg).clamp(0.0, 6.0))
-    trans_ref = torch.pow(10.0, -(d_ref @ eps_neg).clamp(0.0, 6.0))
+    d_wl_neg = d_neg @ eps_neg
+    d_wl_ref = d_ref @ eps_neg
+    d_wl_zero = d_min_t @ eps_neg
 
-    e_print = (trans_neg @ w_print.t()).clamp(min=1e-7)
-    e_print_ref = (trans_ref @ w_print.t()).clamp(min=1e-7)
+    e_print = (torch.pow(10.0, -d_wl_neg.clamp(0.0, 6.0)) @ w_print.t()).clamp(min=1e-7)
+    e_print_ref = (torch.pow(10.0, -d_wl_ref.clamp(0.0, 6.0)) @ w_print.t()).clamp(min=1e-7)
+    e_print_zero = (torch.pow(10.0, -d_wl_zero.clamp(0.0, 6.0)) @ w_print.t()).clamp(min=1e-7)
 
-    log_e_print = torch.log10(e_print / e_print_ref)
-    if abs(warmth) > 1e-5:
-        p_trim = u.new_tensor([-0.045 * warmth, 0.0, 0.045 * warmth]).view(1, 3)
-        log_e_print = log_e_print + p_trim
+    p_trim = u.new_tensor([-0.045 * warmth - 0.025 * pr, -0.025 * pg, 0.045 * warmth - 0.025 * pb]).view(1, 3)
+    log_e_print = torch.log10(e_print / e_print_ref) + p_trim
 
-    # Cinema print stock H&D curve: deep theater blacks (<0.01 sRGB) & creamy shoulder
-    contrast = 3.55 if print_dye_set == "print_3513" else 3.90
-    d_print = _print_hd_curve(log_e_print, contrast=contrast, dmax=3.20)
-    trans_print = torch.pow(10.0, -(d_print @ eps_print).clamp(0.0, 6.0))
+    d_print = _print_hd_curve(log_e_print, contrast=contrast, dmax=dmax_p)
+    d_print_ref = _print_hd_curve(torch.zeros_like(d_ref), contrast=contrast, dmax=dmax_p)
 
-    d_print_ref = _print_hd_curve(torch.zeros_like(d_ref), contrast=contrast, dmax=3.20)
-    trans_print_ref = torch.pow(10.0, -(d_print_ref @ eps_print).clamp(0.0, 6.0))
+    d_wl_print = d_print @ eps_print
+    d_wl_print_ref = d_print_ref @ eps_print
+    if bb > 1e-5:
+        d_ag_p = bb * 0.65 * (d_print.mean(dim=-1, keepdim=True) - d_print_ref.mean(dim=-1, keepdim=True))
+        d_wl_print = d_wl_print + d_ag_p
 
+    trans_print = torch.pow(10.0, -d_wl_print.clamp(0.0, 6.0))
+    trans_print_ref = torch.pow(10.0, -d_wl_print_ref.clamp(0.0, 6.0))
     proj_raw = (trans_print @ w_obs.t()).clamp(min=1e-7)
     proj_ref = (trans_print_ref @ w_obs.t()).clamp(min=1e-7)
     out = (proj_raw / proj_ref) * 0.18
 
-    # Zero-anchor at u=0 for crisp theatrical blacks before stock black_lift
-    trans_neg0 = torch.pow(10.0, -(d_min_t @ eps_neg).clamp(0.0, 6.0))
-    log_e_p0 = torch.log10(((trans_neg0 @ w_print.t()).clamp(min=1e-7)) / e_print_ref)
-    if abs(warmth) > 1e-5:
-        log_e_p0 = log_e_p0 + u.new_tensor([-0.045 * warmth, 0.0, 0.045 * warmth]).view(1, 3)
-    d_p0 = _print_hd_curve(log_e_p0, contrast=contrast, dmax=3.20)
-    trans_p0 = torch.pow(10.0, -(d_p0 @ eps_print).clamp(0.0, 6.0))
-    out0 = ((trans_p0 @ w_obs.t()).clamp(min=1e-7) / proj_ref) * 0.18
+    # Zero-anchor at u=0 for crisp theatrical blacks
+    log_e_p0 = torch.log10(e_print_zero / e_print_ref) + p_trim
+    d_p0 = _print_hd_curve(log_e_p0, contrast=contrast, dmax=dmax_p)
+    d_wl_p0 = d_p0 @ eps_print
+    if bb > 1e-5:
+        d_wl_p0 = d_wl_p0 + bb * 0.65 * (d_p0.mean(dim=-1, keepdim=True) - d_print_ref.mean(dim=-1, keepdim=True))
+    out0 = ((torch.pow(10.0, -d_wl_p0.clamp(0.0, 6.0)) @ w_obs.t()).clamp(min=1e-7) / proj_ref) * 0.18
     out = _apply_shadow_zero_anchor(out, out0, u)
-    return out.clamp(min=0.0)
+    return _soft_highlight_shoulder(out, knee=0.58, ceiling=1.28).clamp(min=0.0)
 
 
 @lru_cache(maxsize=64)
@@ -347,16 +571,15 @@ def _build_readout_lut_3d(
     dmin: Tuple[float, float, float],
     dmax: Tuple[float, float, float],
     warmth_q: float,
+    printer_lights_q: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    bleach_q: float = 0.0,
+    orange_mask_q: float = 0.0,
     lut_size: int = 33,
 ) -> torch.Tensor:
-    """Build cached [N, N, N, 3] log1p-encoded 3D Beer-Lambert spectral readout LUT on CPU.
-
-    Encoding LUT values via log1p(x) makes exponential Beer-Lambert density-to-light curves
-    nearly linear across the cube, reducing tetrahedral interpolation error by >10x.
-    """
+    """Build cached [N, N, N, 3] log1p-encoded 3D Beer-Lambert spectral readout LUT on CPU."""
     axis = torch.linspace(0.0, 1.0, lut_size, dtype=torch.float32)
     gr, gg, gb = torch.meshgrid(axis, axis, axis, indexing="ij")
-    pts = torch.stack([gr, gg, gb], dim=-1).reshape(-1, 3)  # [N^3, 3]
+    pts = torch.stack([gr, gg, gb], dim=-1).reshape(-1, 3)
     vals = evaluate_spectral_readout_exact(
         pts,
         stock_profile=stock_profile,
@@ -366,6 +589,9 @@ def _build_readout_lut_3d(
         dmin=dmin,
         dmax=dmax,
         warmth=warmth_q,
+        printer_lights=printer_lights_q,
+        bleach_bypass=bleach_q,
+        orange_mask=orange_mask_q,
     )
     return torch.log1p(vals.clamp(min=0.0)).view(lut_size, lut_size, lut_size, 3).contiguous()
 
@@ -411,22 +637,15 @@ def apply_tetrahedral_lut_3d(
     c101 = _gather(r1, g0, b1)
     c011 = _gather(r0, g1, b1)
 
-    # Standard 6-simplex decomposition of unit cube
     fr_ge_fg = fr >= fg
     fg_ge_fb = fg >= fb
     fr_ge_fb = fr >= fb
 
-    # Case 1: fr >= fg >= fb
     t1 = c000 + fr * (c100 - c000) + fg * (c110 - c100) + fb * (c111 - c110)
-    # Case 2: fr >= fb >= fg
     t2 = c000 + fr * (c100 - c000) + fb * (c101 - c100) + fg * (c111 - c101)
-    # Case 3: fb > fr >= fg
     t3 = c000 + fb * (c001 - c000) + fr * (c101 - c001) + fg * (c111 - c101)
-    # Case 4: fg > fr >= fb
     t4 = c000 + fg * (c010 - c000) + fr * (c110 - c010) + fb * (c111 - c110)
-    # Case 5: fg >= fb > fr
     t5 = c000 + fg * (c010 - c000) + fb * (c011 - c010) + fr * (c111 - c011)
-    # Case 6: fb > fg > fr
     t6 = c000 + fb * (c001 - c000) + fg * (c011 - c001) + fr * (c111 - c011)
 
     res_r_ge_g = torch.where(fg_ge_fb, t1, torch.where(fr_ge_fb, t2, t3))
@@ -441,9 +660,14 @@ def apply_spectral_readout(
     stock: FilmStockPreset,
     readout_mode: str = "Scanner (Direct)",
     warmth: float = 0.0,
+    printer_lights: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    bleach_bypass: float = 0.0,
 ) -> torch.Tensor:
-    """Apply cached 71-band Beer-Lambert spectral readout (Scanner or 2383/3513 Print)."""
+    """Apply cached 71-band Beer-Lambert spectral readout (Scanners, Prints, RA-4 Paper)."""
     warmth_q = round(float(warmth), 3)
+    pl_q = tuple(round(float(v), 2) for v in printer_lights)
+    bb_q = round(min(max(float(bleach_bypass), 0.0), 1.0), 3)
+    mask_q = round(min(max(float(stock.orange_mask_strength), 0.0), 1.0), 3)
     lut = _build_readout_lut_3d(
         stock_profile=stock.spectral_profile,
         is_reversal=stock.is_reversal,
@@ -452,6 +676,9 @@ def apply_spectral_readout(
         dmin=stock.hd_dmin,
         dmax=stock.hd_dmax,
         warmth_q=warmth_q,
-        lut_size=33,
+        printer_lights_q=pl_q,
+        bleach_q=bb_q,
+        orange_mask_q=mask_q,
+        lut_size=41,
     )
     return torch.expm1(apply_tetrahedral_lut_3d(u_density_bchw, lut)).clamp(min=0.0)

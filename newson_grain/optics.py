@@ -8,6 +8,12 @@ from typing import Tuple
 import torch
 import torch.nn.functional as F
 
+LENS_DIFFUSION_FILTERS = (
+    "Black Pro-Mist",
+    "Glimmerglass",
+    "Hollywood Black Magic",
+)
+
 
 def _hash_to_unit(seed: int, frame_idx: int, channel: int) -> float:
     """Deterministic stateless integer hash mapped to [-1.0, 1.0]."""
@@ -209,6 +215,62 @@ def _multi_scale_scatter(src: torch.Tensor, radius: float) -> torch.Tensor:
     return accum
 
 
+def apply_lens_diffusion(
+    linear_bchw: torch.Tensor,
+    strength: float,
+    filter_type: str = "Black Pro-Mist",
+    res_scale: float = 1.0,
+) -> torch.Tensor:
+    """Pre-lens Mie forward-scatter optical diffusion filter (Pro-Mist, Glimmerglass, HBM)."""
+    s = max(float(strength), 0.0)
+    if s <= 1e-5:
+        return linear_bchw
+
+    x = linear_bchw.clamp(min=0.0)
+    sc = max(float(res_scale), 0.25)
+    near = _multi_scale_scatter(x, max(4.0, 10.0 * sc))
+    wide = _multi_scale_scatter(x, max(12.0, 38.0 * sc))
+    halo = 0.55 * near + 0.45 * wide
+
+    ftype = str(filter_type or "Black Pro-Mist")
+    if ftype == "Glimmerglass":
+        # Preserves deeper contrast while wrapping speculars in pearlescent bloom
+        hi = F.softplus((x - 0.35) * 8.0) / 8.0
+        hi_scatter = 0.60 * _multi_scale_scatter(hi, max(6.0, 14.0 * sc)) + 0.40 * _multi_scale_scatter(hi, max(14.0, 42.0 * sc))
+        return ((1.0 - min(0.08 * s, 0.25)) * x + min(0.08 * s, 0.25) * halo + 0.42 * s * hi_scatter).clamp(min=0.0)
+
+    if ftype == "Hollywood Black Magic":
+        soft_core = _separable_gaussian_blur(x, min(max(1.1 * sc, 0.4), 6.0))
+        mix_c = min(0.24 * s, 0.60)
+        base = (1.0 - mix_c) * x + mix_c * soft_core
+        hi = F.softplus((x - 0.30) * 8.0) / 8.0
+        return (base + 0.30 * s * _multi_scale_scatter(hi, max(10.0, 32.0 * sc))).clamp(min=0.0)
+
+    # Black Pro-Mist: gentle shadow-lifting veiling mist + warm highlight halation bloom
+    mist_w = min(0.14 * s, 0.38)
+    hi = F.softplus((x - 0.28) * 8.0) / 8.0
+    hi_halo = 0.50 * _multi_scale_scatter(hi, max(6.0, 12.0 * sc)) + 0.50 * _multi_scale_scatter(hi, max(14.0, 40.0 * sc))
+    warm_tint = x.new_tensor((1.03, 1.00, 0.96)).view(1, 3, 1, 1) if x.shape[1] == 3 else 1.0
+    return ((1.0 - mist_w) * x + mist_w * halo + 0.32 * s * hi_halo * warm_tint).clamp(min=0.0)
+
+
+def apply_lens_vignette(linear_bchw: torch.Tensor, strength: float) -> torch.Tensor:
+    """Physical optical cos^4(theta) lens falloff applied in linear photons before exposure."""
+    s = max(float(strength), 0.0)
+    if s <= 1e-5:
+        return linear_bchw
+    _, _, h, w = linear_bchw.shape
+    ys = torch.linspace(-1.0, 1.0, h, device=linear_bchw.device, dtype=torch.float32)
+    xs = torch.linspace(-1.0, 1.0, w, device=linear_bchw.device, dtype=torch.float32)
+    aspect = float(h) / max(float(w), 1.0)
+    gy, gx = torch.meshgrid(ys * aspect, xs, indexing="ij")
+    diag_norm = 1.0 + aspect * aspect
+    r2 = (gx * gx + gy * gy) / max(diag_norm * 0.5, 1e-4)
+    cos_theta = torch.rsqrt(1.0 + 0.34 * s * r2)
+    falloff = (cos_theta * cos_theta * cos_theta * cos_theta).view(1, 1, h, w)
+    return (linear_bchw * falloff).clamp(min=0.0)
+
+
 def apply_halation_and_bloom(
     linear_bchw: torch.Tensor,
     halation_strength: float = 0.25,
@@ -217,36 +279,85 @@ def apply_halation_and_bloom(
     halation_tint: Tuple[float, float, float] = (1.0, 0.25, 0.04),
     bloom_strength: float = 0.0,
     bloom_radius: float = 28.0,
+    halation_aura: float = 0.25,
 ) -> torch.Tensor:
-    """Apply physical red-orange film halation and optional neutral optical bloom in linear light."""
+    """Multi-layer physical Fresnel backscatter Halation + Aura + optical Bloom in linear light.
+
+    Photons penetrating top Blue & middle Green emulsion layers reflect off the rear film base
+    (governed by TIR angle & remjet absorption), re-exposing the deep Red layer tightly while
+    intense highlights penetrate upward into the Green layer (warm amber inner core -> crimson halo).
+    Supports threshold-free physical mode when `halation_threshold <= 0.02`.
+    """
     hal_s = max(float(halation_strength), 0.0)
     blm_s = max(float(bloom_strength), 0.0)
     if hal_s <= 1e-5 and blm_s <= 1e-5:
         return linear_bchw
 
     t = float(halation_threshold)
-    t_lin = (max(t, 0.0) ** 2.2) if t <= 1.0 else t
+    t_lin = 0.0 if t <= 0.02 else ((t ** 2.2) if t <= 1.0 else t)
 
     out = linear_bchw
 
-    if hal_s > 1e-5:
-        # Smooth softplus excess above perceptual-to-linear threshold; weighted toward R/G specular light
+    if hal_s > 1e-5 and linear_bchw.shape[1] == 3:
+        # Wavelength transmission reaching rear substrate through B/G/R layers
         luma = (
-            0.35 * linear_bchw[:, 0:1]
-            + 0.55 * linear_bchw[:, 1:2]
+            0.38 * linear_bchw[:, 0:1]
+            + 0.52 * linear_bchw[:, 1:2]
             + 0.10 * linear_bchw[:, 2:3]
         )
-        excess = F.softplus((luma - t_lin) * 10.0) / 10.0
-        scatter = _multi_scale_scatter(excess, float(halation_radius))
-        tint = linear_bchw.new_tensor(halation_tint).view(1, 3, 1, 1)
-        out = out + hal_s * scatter * tint
+        if t_lin <= 1e-5:
+            excess = luma.clamp(min=0.0)
+        else:
+            excess = F.softplus((luma - t_lin) * 10.0) / 10.0
+
+        # Tier 1: Tight Fresnel/TIR core (inner amber-red core + wider deep red fringe)
+        core_rad = max(2.0, float(halation_radius))
+        red_scatter = _multi_scale_scatter(excess, core_rad * 1.15)
+        # Green re-exposure only from stronger specular core (tighter inner penetration radius)
+        green_penetration = _multi_scale_scatter(excess * (excess / (excess + 0.55)), core_rad * 0.65)
+        tint_r, tint_g, tint_b = float(halation_tint[0]), float(halation_tint[1]), float(halation_tint[2])
+        halo_rgb = torch.cat(
+            [
+                tint_r * red_scatter,
+                tint_g * (0.45 * red_scatter + 0.90 * green_penetration),
+                tint_b * red_scatter,
+            ],
+            dim=1,
+        )
+
+        # Tier 2: Wide multiple-bounce substrate Aura
+        aura = max(float(halation_aura), 0.0)
+        if aura > 1e-5:
+            aura_scatter = _multi_scale_scatter(excess, min(core_rad * 2.6, 160.0))
+            tint_t = linear_bchw.new_tensor((tint_r, tint_g * 0.75, tint_b * 0.6)).view(1, 3, 1, 1)
+            halo_rgb = halo_rgb + (0.45 * aura) * aura_scatter * tint_t
+
+        out = out + hal_s * halo_rgb
+    elif hal_s > 1e-5:
+        excess = linear_bchw.clamp(min=0.0) if t_lin <= 1e-5 else (F.softplus((linear_bchw - t_lin) * 10.0) / 10.0)
+        out = out + hal_s * _multi_scale_scatter(excess, max(2.0, float(halation_radius)))
 
     if blm_s > 1e-5:
-        excess_rgb = F.softplus((linear_bchw - t_lin * 0.85) * 10.0) / 10.0
+        t_blm = 0.0 if t_lin <= 1e-5 else t_lin * 0.85
+        excess_rgb = linear_bchw.clamp(min=0.0) if t_blm <= 1e-5 else (F.softplus((linear_bchw - t_blm) * 10.0) / 10.0)
         bloom = _multi_scale_scatter(excess_rgb, max(12.0, float(halation_radius) * 1.25))
         out = out + blm_s * bloom
 
     return out.clamp(min=0.0)
+
+
+def apply_callier_contrast(
+    u_density_bchw: torch.Tensor,
+    callier_factor: float = 0.0,
+) -> torch.Tensor:
+    """Simulate Callier Q-factor (directional/collimated scanner vs diffuse light micro-contrast)."""
+    q = max(float(callier_factor), 0.0)
+    if q <= 1e-5:
+        return u_density_bchw
+    u = u_density_bchw.clamp(0.0, 1.0)
+    local_mean = _separable_gaussian_blur(u, 0.85)
+    mid_weight = 4.0 * u * (1.0 - u)
+    return (u + 0.45 * q * mid_weight * (u - local_mean)).clamp(0.0, 1.0)
 
 
 def apply_scanner_acutance(
@@ -260,3 +371,149 @@ def apply_scanner_acutance(
         return x_bchw
     blurred = _separable_gaussian_blur(x_bchw, float(sigma))
     return (x_bchw + amt * (x_bchw - blurred)).clamp(min=0.0)
+
+
+def apply_film_breath(
+    linear_bchw: torch.Tensor,
+    strength: float,
+    seed: int = 12345,
+    frame_offset: int = 0,
+) -> torch.Tensor:
+    """Chunk-invariant frame-to-frame emulsion development & projection lamp flicker/breath."""
+    s = max(float(strength), 0.0)
+    if s <= 1e-5:
+        return linear_bchw
+    b = linear_bchw.shape[0]
+    fir = (0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06)
+    scales = torch.ones((b, linear_bchw.shape[1], 1, 1), device=linear_bchw.device, dtype=torch.float32)
+    for i in range(b):
+        t = int(frame_offset) + i
+        ev_jitter = 0.0
+        wb_jitter = 0.0
+        for k, wt in enumerate(fir, start=-3):
+            ev_jitter += wt * _hash_to_unit(seed ^ 0x51A7, t + k, 71)
+            wb_jitter += wt * _hash_to_unit(seed ^ 0x9C3D, t + k, 89)
+        exp_gain = 2.0 ** (0.045 * s * ev_jitter)
+        if linear_bchw.shape[1] == 3:
+            scales[i, 0, 0, 0] = exp_gain * (1.0 + 0.018 * s * wb_jitter)
+            scales[i, 1, 0, 0] = exp_gain
+            scales[i, 2, 0, 0] = exp_gain * (1.0 - 0.018 * s * wb_jitter)
+        else:
+            scales[i, :, 0, 0] = exp_gain
+    return (linear_bchw * scales).clamp(min=0.0)
+
+
+def apply_film_damage(
+    x_bchw: torch.Tensor,
+    strength: float,
+    px_per_um: float = 0.08,
+    seed: int = 12345,
+    frame_offset: int = 0,
+) -> torch.Tensor:
+    """Chunk-invariant procedural dust specks, bent lint hairs, and micro-scratches."""
+    s = min(max(float(strength), 0.0), 2.0)
+    if s <= 1e-5:
+        return x_bchw
+    b, _, h, w = x_bchw.shape
+    if h < 16 or w < 16:
+        return x_bchw
+
+    res_sc = max(min(w, h) / 1080.0, 0.35)
+    n_specks = max(2, int(round(12 * s)))
+    n_hairs = max(1, int(round(3 * s))) if s >= 0.15 else 0
+    has_scratch = s >= 0.45
+
+    mask_total = torch.ones((b, 1, h, w), device=x_bchw.device, dtype=torch.float32)
+
+    for i in range(b):
+        t = int(frame_offset) + i
+        frame_att = torch.ones((1, 1, h, w), device=x_bchw.device, dtype=torch.float32)
+
+        # Dust specks (sub-pixel optical soft spots)
+        for p in range(n_specks):
+            cx = int((0.5 * (_hash_to_unit(seed, t * 97 + p, 101) + 1.0)) * (w - 4)) + 2
+            cy = int((0.5 * (_hash_to_unit(seed, t * 97 + p, 203) + 1.0)) * (h - 4)) + 2
+            rad = (0.9 + 1.6 * (0.5 * (_hash_to_unit(seed, t * 97 + p, 307) + 1.0))) * res_sc
+            opacity = (0.35 + 0.50 * (0.5 * (_hash_to_unit(seed, t * 97 + p, 409) + 1.0))) * min(s, 1.2)
+            box = max(2, int(math.ceil(rad * 2.2)))
+            x0, x1 = max(0, cx - box), min(w, cx + box + 1)
+            y0, y1 = max(0, cy - box), min(h, cy + box + 1)
+            yy = torch.arange(y0, y1, device=x_bchw.device, dtype=torch.float32).unsqueeze(1) - cy
+            xx = torch.arange(x0, x1, device=x_bchw.device, dtype=torch.float32).unsqueeze(0) - cx
+            d2 = (xx * xx + yy * yy) / max(rad * rad, 0.25)
+            spot = 1.0 - min(opacity, 0.92) * torch.exp(-1.3 * d2)
+            frame_att[0, 0, y0:y1, x0:x1] *= spot
+
+        # Tiny bent lint fibers via 12-segment rasterization inside a local bounding box
+        for l_idx in range(n_hairs):
+            cx = (0.5 * (_hash_to_unit(seed ^ 0x1F2E, t * 31 + l_idx, 11) + 1.0)) * (w - 16) + 8
+            cy = (0.5 * (_hash_to_unit(seed ^ 0x1F2E, t * 31 + l_idx, 29) + 1.0)) * (h - 16) + 8
+            ang = _hash_to_unit(seed, t * 31 + l_idx, 43) * math.pi
+            length = (8.0 + 14.0 * abs(_hash_to_unit(seed, t * 31 + l_idx, 59))) * res_sc
+            bend = _hash_to_unit(seed, t * 31 + l_idx, 73) * length * 0.45
+            dx, dy = math.cos(ang) * length * 0.5, math.sin(ang) * length * 0.5
+            p0x, p0y = cx - dx, cy - dy
+            p2x, p2y = cx + dx, cy + dy
+            p1x, p1y = cx - math.sin(ang) * bend, cy + math.cos(ang) * bend
+
+            box = max(6, int(math.ceil(length * 0.8)) + 3)
+            x0, x1 = max(0, int(cx) - box), min(w, int(cx) + box + 1)
+            y0, y1 = max(0, int(cy) - box), min(h, int(cy) + box + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            ts = torch.linspace(0.0, 1.0, 14, device=x_bchw.device, dtype=torch.float32)
+            bx = (1 - ts) ** 2 * p0x + 2 * (1 - ts) * ts * p1x + ts * ts * p2x
+            by = (1 - ts) ** 2 * p0y + 2 * (1 - ts) * ts * p1y + ts * ts * p2y
+            yy = torch.arange(y0, y1, device=x_bchw.device, dtype=torch.float32).view(-1, 1, 1)
+            xx = torch.arange(x0, x1, device=x_bchw.device, dtype=torch.float32).view(1, -1, 1)
+            min_d2 = ((xx - bx.view(1, 1, -1)) ** 2 + (yy - by.view(1, 1, -1)) ** 2).min(dim=-1).values
+            lw = max(0.55 * res_sc, 0.55)
+            hair = 1.0 - min(0.80 * s, 0.90) * torch.exp(-min_d2 / (lw * lw))
+            frame_att[0, 0, y0:y1, x0:x1] *= hair
+
+        # Persistent subtle vertical transport micro-scratch (chunk-invariant piecewise drift)
+        if has_scratch:
+            sc_prob = 0.5 * (_hash_to_unit(seed ^ 0x7711, t // 3, 97) + 1.0)
+            if sc_prob > 0.35:
+                sx = (0.15 + 0.70 * 0.5 * (_hash_to_unit(seed ^ 0x7711, t // 3, 13) + 1.0)) * w
+                sx += _hash_to_unit(seed, t, 53) * 1.2 * res_sc
+                xs = torch.arange(w, device=x_bchw.device, dtype=torch.float32)
+                sw = max(0.75 * res_sc, 0.65)
+                col_mask = 1.0 - min(0.32 * s, 0.60) * torch.exp(-((xs - sx) ** 2) / (sw * sw))
+                frame_att[0, 0] *= col_mask.view(1, w)
+
+        mask_total[i : i + 1] = frame_att
+
+    return (x_bchw * mask_total).clamp(min=0.0)
+
+
+def apply_gate_overscan(
+    x_bchw: torch.Tensor,
+    strength: float,
+    film_format: str = "35mm 4-Perf",
+) -> torch.Tensor:
+    """Physical camera/projector film-gate frame border with format-appropriate corner rounding."""
+    s = min(max(float(strength), 0.0), 1.0)
+    if s <= 1e-5:
+        return x_bchw
+    _, _, h, w = x_bchw.shape
+    if h < 16 or w < 16:
+        return x_bchw
+
+    border_frac = 0.038 * s
+    bx = max(2.0, float(w) * border_frac)
+    by = max(2.0, float(h) * border_frac)
+    rad_mult = 2.6 if ("8mm" in film_format or "Super 8" in film_format) else (1.7 if "16mm" in film_format else 1.0)
+    corner_r = max(3.0, min(w, h) * 0.018 * rad_mult * (0.4 + 0.6 * s))
+
+    half_w = float(w) * 0.5 - bx - corner_r
+    half_h = float(h) * 0.5 - by - corner_r
+    yy = (torch.arange(h, device=x_bchw.device, dtype=torch.float32) + 0.5 - float(h) * 0.5).abs().unsqueeze(1)
+    xx = (torch.arange(w, device=x_bchw.device, dtype=torch.float32) + 0.5 - float(w) * 0.5).abs().unsqueeze(0)
+
+    qx = (xx - max(half_w, 1.0)).clamp(min=0.0)
+    qy = (yy - max(half_h, 1.0)).clamp(min=0.0)
+    sdf = torch.sqrt(qx * qx + qy * qy) - corner_r
+    softness = max(0.45, min(w, h) * 0.0020)
+    gate_mask = torch.sigmoid(-sdf / softness).view(1, 1, h, w)
+    return (x_bchw * gate_mask).clamp(min=0.0)

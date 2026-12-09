@@ -19,6 +19,7 @@ INPUT_COLOR_SPACES = (
     "ARRI LogC4",
     "Sony S-Log3",
     "DaVinci Intermediate",
+    "RED Log3G10",
     "Cineon",
 )
 OUTPUT_COLOR_SPACES = ("Match Input",) + INPUT_COLOR_SPACES
@@ -29,6 +30,7 @@ SCENE_REFERRED_SPACES = {
     "ARRI LogC4",
     "Sony S-Log3",
     "DaVinci Intermediate",
+    "RED Log3G10",
     "Cineon",
 }
 DITHER_MODES = ("8-bit", "10-bit", "Off")
@@ -218,6 +220,98 @@ class CineonTransferProfile(ColorTransferProfile):
         return ((self._REF_WHITE + torch.log10(val) * (self._GAMMA / 0.002)) / 1023.0).clamp(min=0.0)
 
 
+class REDLog3G10TransferProfile(ColorTransferProfile):
+    """RED Log3G10 (REDWideGamutRGB) exact piecewise transfer function."""
+
+    name = "RED Log3G10"
+    _A = 0.224282
+    _B = 155.975327
+    _C = 0.01
+    _G = 15.1927
+
+    def to_linear(self, x: torch.Tensor) -> torch.Tensor:
+        low = (x / self._G) - self._C
+        high = (torch.pow(10.0, (x / self._A).clamp(-10.0, 10.0)) - 1.0) / self._B - self._C
+        return torch.where(x < 0.0, low, high)
+
+    def from_linear(self, x: torch.Tensor) -> torch.Tensor:
+        x_s = x + self._C
+        low = x_s * self._G
+        high = self._A * torch.log10((x_s * self._B + 1.0).clamp(min=1e-12))
+        return torch.where(x_s < 0.0, low, high)
+
+
+def _xy_to_xyz_col(xy: tuple[float, float]) -> torch.Tensor:
+    x, y = xy
+    return torch.tensor([x / y, 1.0, (1.0 - x - y) / y], dtype=torch.float64)
+
+
+def _rgb_to_xyz_matrix_d65(
+    r_xy: tuple[float, float],
+    g_xy: tuple[float, float],
+    b_xy: tuple[float, float],
+    w_xy: tuple[float, float],
+) -> torch.Tensor:
+    """Compute 3x3 linear-RGB -> CIE XYZ (Bradford-adapted to D65) in float64."""
+    m_prim = torch.stack([_xy_to_xyz_col(r_xy), _xy_to_xyz_col(g_xy), _xy_to_xyz_col(b_xy)], dim=1)
+    w_src = _xy_to_xyz_col(w_xy)
+    s = torch.linalg.solve(m_prim, w_src)
+    rgb_to_xyz = m_prim * s.unsqueeze(0)
+
+    d65_xy = (0.3127, 0.3290)
+    if abs(w_xy[0] - d65_xy[0]) > 1e-6 or abs(w_xy[1] - d65_xy[1]) > 1e-6:
+        m_bradford = torch.tensor(
+            [
+                [0.8951, 0.2664, -0.1614],
+                [-0.7502, 1.7135, 0.0367],
+                [0.0389, -0.0685, 1.0296],
+            ],
+            dtype=torch.float64,
+        )
+        w_dst = _xy_to_xyz_col(d65_xy)
+        cone_src = m_bradford @ w_src
+        cone_dst = m_bradford @ w_dst
+        m_adapt = torch.linalg.inv(m_bradford) @ torch.diag(cone_dst / cone_src) @ m_bradford
+        rgb_to_xyz = m_adapt @ rgb_to_xyz
+    return rgb_to_xyz
+
+
+_REC709_TO_XYZ_64 = _rgb_to_xyz_matrix_d65(
+    (0.6400, 0.3300), (0.3000, 0.6000), (0.1500, 0.0600), (0.3127, 0.3290)
+)
+_XYZ_TO_REC709_64 = torch.linalg.inv(_REC709_TO_XYZ_64)
+
+REC709_TO_XYZ = _REC709_TO_XYZ_64.to(torch.float32)
+XYZ_TO_REC709 = _XYZ_TO_REC709_64.to(torch.float32)
+
+_GAMUT_SPECS = {
+    "ACEScg": ((0.7130, 0.2930), (0.1650, 0.8300), (0.1280, 0.0440), (0.32168, 0.33767)),
+    "ARRI LogC3": ((0.6840, 0.3130), (0.2210, 0.8480), (0.0861, -0.1020), (0.3127, 0.3290)),
+    "ARRI LogC4": ((0.7347, 0.2653), (0.1424, 0.8576), (0.0991, -0.0308), (0.3127, 0.3290)),
+    "Sony S-Log3": ((0.7660, 0.2750), (0.2250, 0.8000), (0.0890, -0.0870), (0.3127, 0.3290)),
+    "DaVinci Intermediate": ((0.8000, 0.3130), (0.1682, 0.9877), (0.0790, -0.1155), (0.3127, 0.3290)),
+    "RED Log3G10": ((0.780308, 0.304253), (0.121595, 1.493994), (0.095612, -0.084589), (0.3127, 0.3290)),
+}
+
+GAMUT_TO_REC709: Dict[str, torch.Tensor] = {}
+REC709_TO_GAMUT: Dict[str, torch.Tensor] = {}
+for _name, (_r, _g, _b, _w) in _GAMUT_SPECS.items():
+    _m_to_709 = _XYZ_TO_REC709_64 @ _rgb_to_xyz_matrix_d65(_r, _g, _b, _w)
+    _m_from_709 = torch.linalg.inv(_m_to_709)
+    GAMUT_TO_REC709[_name] = _m_to_709.to(torch.float32)
+    REC709_TO_GAMUT[_name] = _m_from_709.to(torch.float32)
+
+
+def _apply_3x3(x: torch.Tensor, mat: torch.Tensor) -> torch.Tensor:
+    """Apply a 3x3 color matrix to [B, 3, H, W] or [..., 3] tensors."""
+    m = mat.to(device=x.device, dtype=x.dtype)
+    if x.dim() == 4 and x.shape[1] == 3:
+        return torch.einsum("ij,bjhw->bihw", m, x)
+    if x.dim() >= 1 and x.shape[-1] == 3:
+        return torch.einsum("ij,...j->...i", m, x)
+    return x
+
+
 COLOR_TRANSFER_PROFILES: Dict[str, ColorTransferProfile] = {
     "sRGB": SRGBTransferProfile(),
     "Rec.709": Rec709TransferProfile(),
@@ -227,18 +321,29 @@ COLOR_TRANSFER_PROFILES: Dict[str, ColorTransferProfile] = {
     "ARRI LogC4": ARRILogC4TransferProfile(),
     "Sony S-Log3": SonySLog3TransferProfile(),
     "DaVinci Intermediate": DaVinciIntermediateTransferProfile(),
+    "RED Log3G10": REDLog3G10TransferProfile(),
     "Cineon": CineonTransferProfile(),
 }
 
 
 def to_linear(x: torch.Tensor, color_space: str = "sRGB") -> torch.Tensor:
     profile = COLOR_TRANSFER_PROFILES.get(color_space, COLOR_TRANSFER_PROFILES["sRGB"])
-    return profile.to_linear(x.float())
+    lin = profile.to_linear(x.float())
+    mat = GAMUT_TO_REC709.get(color_space)
+    if mat is not None:
+        # Preserve wide-gamut excursions in Linear Rec.709 D65 so downstream CIE XYZ
+        # conversion stays exact and lossless across camera color spaces.
+        lin = _apply_3x3(lin, mat)
+    return lin
 
 
 def from_linear(x: torch.Tensor, color_space: str = "sRGB") -> torch.Tensor:
     profile = COLOR_TRANSFER_PROFILES.get(color_space, COLOR_TRANSFER_PROFILES["sRGB"])
-    return profile.from_linear(x.float())
+    lin = x.float()
+    mat = REC709_TO_GAMUT.get(color_space)
+    if mat is not None:
+        lin = _apply_3x3(lin, mat)
+    return profile.from_linear(lin)
 
 
 def _expansion_alpha(strength: float) -> float:

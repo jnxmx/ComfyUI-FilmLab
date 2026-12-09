@@ -9,10 +9,11 @@ const DEFAULT_MEDIA_HEIGHT = 244;
 
 const SECTION_CHILDREN = {
     enable_grain: [
-        "quality",
-        "grain_mode",
         "grain_radius",
         "grain_strength",
+        "quality",
+        "grain_mode",
+        "print_grain_strength",
         "cloud_softness",
         "grain_dev",
         "sigma_filter",
@@ -23,23 +24,39 @@ const SECTION_CHILDREN = {
         "backend",
     ],
     enable_halation_gate: [
+        "diffusion_strength",
         "turbidity_strength",
-        "veiling_glare",
         "halation_strength",
+        "lens_vignette",
+        "film_damage",
+        "lens_diffusion_filter",
+        "veiling_glare",
         "halation_radius",
+        "halation_aura",
         "halation_threshold",
         "bloom_strength",
         "highlight_expansion",
         "pre_mtf_blur",
         "gate_weave",
+        "film_breath",
+        "gate_overscan",
+        "callier_factor",
         "scanner_acutance",
     ],
     enable_film_color: [
         "film_stock",
         "readout_mode",
-        "dir_strength",
-        "color_strength",
+        "exposure_ev",
+        "push_pull",
+        "bleach_bypass",
         "warmth",
+        "color_strength",
+        "illuminant_filter",
+        "printer_red",
+        "printer_green",
+        "printer_blue",
+        "pre_flash",
+        "dir_strength",
         "subtractive_sat_offset",
         "shadow_toe_offset",
         "black_lift_offset",
@@ -49,15 +66,16 @@ const SECTION_CHILDREN = {
 
 const DEFAULT_PARAMS = {
     film_format: "35mm 4-Perf",
-    seed: 12345,
     input_space: "sRGB",
+    seed: 12345,
     output_space: "Match Input",
     chunk_size: 8,
     enable_grain: true,
-    quality: "balanced",
-    grain_mode: "dye_clouds",
     grain_radius: 0.16,
     grain_strength: 0.65,
+    quality: "balanced",
+    grain_mode: "dye_clouds",
+    print_grain_strength: 0.35,
     cloud_softness: 1.0,
     grain_dev: 0.22,
     sigma_filter: 0.55,
@@ -67,22 +85,38 @@ const DEFAULT_PARAMS = {
     constant_planes: false,
     backend: "auto",
     enable_halation_gate: true,
+    diffusion_strength: 0.0,
     turbidity_strength: 0.75,
-    veiling_glare: 0.60,
     halation_strength: 0.28,
+    lens_vignette: 0.0,
+    film_damage: 0.0,
+    lens_diffusion_filter: "Black Pro-Mist",
+    veiling_glare: 0.60,
     halation_radius: 28.0,
+    halation_aura: 0.25,
     halation_threshold: 0.62,
     bloom_strength: 0.06,
     highlight_expansion: 0.65,
     pre_mtf_blur: 0.0,
     gate_weave: 0.60,
+    film_breath: 0.0,
+    gate_overscan: 0.0,
+    callier_factor: 0.20,
     scanner_acutance: 0.12,
     enable_film_color: true,
     film_stock: "Kodak Vision3 500T",
     readout_mode: "Scanner (Direct)",
-    dir_strength: 0.85,
-    color_strength: 0.85,
+    exposure_ev: 0.0,
+    push_pull: 0.0,
+    bleach_bypass: 0.0,
     warmth: 0.0,
+    color_strength: 0.85,
+    illuminant_filter: "Auto (Stock Balanced)",
+    printer_red: 0.0,
+    printer_green: 0.0,
+    printer_blue: 0.0,
+    pre_flash: 0.0,
+    dir_strength: 0.85,
     subtractive_sat_offset: 0.0,
     shadow_toe_offset: 0.0,
     black_lift_offset: 0.0,
@@ -402,10 +436,16 @@ function attachPreviewWidget(node) {
         cx: 0.5,
         cy: 0.5,
         bypass: false,
+        splitEnabled: false,
+        splitPct: 50,
+        scopeMode: "off", // "off" | "zones" | "parade"
         hasMedia: false,
         ownOutput: null,
         lastBlobUrl: null,
+        rawBlobUrl: null,
+        rawCacheKey: null,
         abortCtrl: null,
+        rawAbortCtrl: null,
         debounceTimer: null,
         resizeTimer: null,
         origWidth: 0,
@@ -413,6 +453,7 @@ function attachPreviewWidget(node) {
         previewHeight: MIN_EMPTY_HEIGHT,
         lastObservedVpMax: 0,
         bulkUpdating: false,
+        suppressNextClick: false,
     };
 
     const root = document.createElement("div");
@@ -499,6 +540,36 @@ function attachPreviewWidget(node) {
         "line-height:14px",
     ].join(";");
 
+    const splitBtn = document.createElement("button");
+    splitBtn.type = "button";
+    splitBtn.textContent = "Split";
+    splitBtn.title = "Draggable Raw | Film split-screen comparison";
+    splitBtn.style.cssText = [
+        "padding:1px 6px",
+        "border-radius:3px",
+        "border:1px solid #3a3a44",
+        "background:#25252c",
+        "color:#c8c8d4",
+        "font-size:10px",
+        "cursor:pointer",
+        "line-height:14px",
+    ].join(";");
+
+    const scopeBtn = document.createElement("button");
+    scopeBtn.type = "button";
+    scopeBtn.textContent = "Scope";
+    scopeBtn.title = "Cycle Colorist Scopes: Off -> Exposure Zones -> RGB Parade";
+    scopeBtn.style.cssText = [
+        "padding:1px 6px",
+        "border-radius:3px",
+        "border:1px solid #3a3a44",
+        "background:#25252c",
+        "color:#c8c8d4",
+        "font-size:10px",
+        "cursor:pointer",
+        "line-height:14px",
+    ].join(";");
+
     const resetBtn = document.createElement("button");
     resetBtn.type = "button";
     resetBtn.textContent = "Reset";
@@ -514,7 +585,7 @@ function attachPreviewWidget(node) {
         "line-height:14px",
     ].join(";");
 
-    rightControls.append(abBtn, resetBtn);
+    rightControls.append(abBtn, splitBtn, scopeBtn, resetBtn);
     header.append(modeBadge, infoLabel, rightControls);
 
     const viewport = document.createElement("div");
@@ -545,7 +616,71 @@ function attachPreviewWidget(node) {
         "cursor:zoom-in",
     ].join(";");
 
-    viewport.append(placeholder, img);
+    const rawImg = document.createElement("img");
+    rawImg.draggable = false;
+    rawImg.style.cssText = [
+        "display:none",
+        "position:absolute",
+        "inset:0",
+        "width:100%",
+        "height:100%",
+        "max-width:100%",
+        "max-height:100%",
+        "object-fit:contain",
+        "pointer-events:none",
+        "clip-path:inset(0 50% 0 0)",
+    ].join(";");
+
+    const splitLine = document.createElement("div");
+    splitLine.style.cssText = [
+        "display:none",
+        "position:absolute",
+        "top:0",
+        "bottom:0",
+        "left:50%",
+        "width:14px",
+        "margin-left:-7px",
+        "cursor:ew-resize",
+        "z-index:4",
+        "align-items:center",
+        "justify-content:center",
+    ].join(";");
+    const splitBar = document.createElement("div");
+    splitBar.style.cssText = [
+        "width:2px",
+        "height:100%",
+        "background:rgba(255,255,255,0.85)",
+        "box-shadow:0 0 4px rgba(0,0,0,0.8)",
+        "position:relative",
+    ].join(";");
+    const splitKnob = document.createElement("div");
+    splitKnob.style.cssText = [
+        "position:absolute",
+        "top:50%",
+        "left:50%",
+        "transform:translate(-50%,-50%)",
+        "width:14px",
+        "height:24px",
+        "border-radius:7px",
+        "background:#1e1e24",
+        "border:1px solid rgba(255,255,255,0.8)",
+        "box-shadow:0 1px 4px rgba(0,0,0,0.6)",
+    ].join(";");
+    splitBar.appendChild(splitKnob);
+    splitLine.appendChild(splitBar);
+
+    const scopeCanvas = document.createElement("canvas");
+    scopeCanvas.style.cssText = [
+        "display:none",
+        "position:absolute",
+        "inset:0",
+        "width:100%",
+        "height:100%",
+        "pointer-events:none",
+        "z-index:3",
+    ].join(";");
+
+    viewport.append(placeholder, img, rawImg, scopeCanvas, splitLine);
     root.append(header, viewport);
 
     // Snapshot initial widget values for Reset
@@ -563,13 +698,17 @@ function attachPreviewWidget(node) {
         if (!Array.isArray(node.widgets)) return sum;
         const nodeW = node.size?.[0] || 320;
         for (const w of node.widgets) {
-            if (!w || w === domWidget || w.hidden) continue;
+            if (!w || w === domWidget || w.hidden || w.options?.hidden) continue;
+            if (w.type === "hidden") continue;
             let h = 28;
-            if (typeof w.computedHeight === "number" && w.computedHeight > 0) {
-                h = w.computedHeight;
-            } else if (typeof w.computeSize === "function") {
+            if (typeof w.computeSize === "function") {
                 const sz = w.computeSize(nodeW);
-                if (Array.isArray(sz) && sz[1] > 0) h = sz[1];
+                if (Array.isArray(sz)) {
+                    if (sz[1] <= 0) continue;
+                    h = sz[1];
+                }
+            } else if (typeof w.computedHeight === "number" && w.computedHeight > 0) {
+                h = w.computedHeight;
             }
             sum += h + 6;
         }
@@ -636,6 +775,146 @@ function attachPreviewWidget(node) {
         }
     }
 
+    function updateSplitOverlay() {
+        const active = state.hasMedia && state.splitEnabled && Boolean(state.rawBlobUrl) && !state.bypass;
+        rawImg.style.objectFit = state.mode === "crop" ? "none" : "contain";
+        if (active) {
+            rawImg.src = state.rawBlobUrl;
+            rawImg.style.display = "block";
+            rawImg.style.clipPath = `inset(0 ${Math.max(0, Math.min(100, 100 - state.splitPct))}% 0 0)`;
+            splitLine.style.display = "flex";
+            splitLine.style.left = `${state.splitPct}%`;
+        } else {
+            rawImg.style.display = "none";
+            splitLine.style.display = "none";
+        }
+    }
+
+    function renderScopeOverlay() {
+        if (!state.hasMedia || state.scopeMode === "off" || !img.complete || !img.naturalWidth) {
+            scopeCanvas.style.display = "none";
+            return;
+        }
+        const cw = Math.max(1, viewport.clientWidth || 320);
+        const ch = Math.max(1, viewport.clientHeight || 220);
+        scopeCanvas.width = cw;
+        scopeCanvas.height = ch;
+        const ctx = scopeCanvas.getContext("2d");
+        ctx.clearRect(0, 0, cw, ch);
+        scopeCanvas.style.display = "block";
+
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        let drawX = 0;
+        let drawY = 0;
+        let drawW = cw;
+        let drawH = ch;
+        if (state.mode === "fit") {
+            const boxAsp = cw / ch;
+            const imgAsp = nw / nh;
+            if (imgAsp > boxAsp) {
+                drawH = cw / imgAsp;
+                drawY = (ch - drawH) * 0.5;
+            } else {
+                drawW = ch * imgAsp;
+                drawX = (cw - drawW) * 0.5;
+            }
+        } else {
+            drawW = Math.min(cw, nw);
+            drawH = Math.min(ch, nh);
+            drawX = (cw - drawW) * 0.5;
+            drawY = (ch - drawH) * 0.5;
+        }
+
+        if (state.scopeMode === "zones") {
+            const sw = Math.max(16, Math.round(drawW));
+            const sh = Math.max(16, Math.round(drawH));
+            const off = document.createElement("canvas");
+            off.width = sw;
+            off.height = sh;
+            const octx = off.getContext("2d");
+            if (state.mode === "crop") {
+                const sx = Math.max(0, (nw - drawW) * 0.5);
+                const sy = Math.max(0, (nh - drawH) * 0.5);
+                octx.drawImage(img, sx, sy, drawW, drawH, 0, 0, sw, sh);
+            } else {
+                octx.drawImage(img, 0, 0, sw, sh);
+            }
+            const idata = octx.getImageData(0, 0, sw, sh);
+            const px = idata.data;
+            for (let i = 0; i < px.length; i += 4) {
+                const luma = (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]) / 255.0;
+                if (luma >= 0.988) {
+                    px[i] = 255; px[i + 1] = 36; px[i + 2] = 36; px[i + 3] = 210; // Clip red
+                } else if (luma >= 0.86) {
+                    px[i] = 255; px[i + 1] = 200; px[i + 2] = 40; px[i + 3] = 155; // Highlight shoulder amber
+                } else if (luma >= 0.42 && luma <= 0.50) {
+                    px[i] = 52; px[i + 1] = 211; px[i + 2] = 102; px[i + 3] = 165; // 18% middle gray band
+                } else if (luma > 0.015 && luma <= 0.06) {
+                    px[i] = 38; px[i + 1] = 185; px[i + 2] = 235; px[i + 3] = 150; // Shadow toe cyan
+                } else if (luma <= 0.015) {
+                    px[i] = 155; px[i + 1] = 55; px[i + 2] = 245; px[i + 3] = 210; // Black crush violet
+                } else {
+                    const g = Math.round(luma * 195);
+                    px[i] = g; px[i + 1] = g; px[i + 2] = g; px[i + 3] = 95;
+                }
+            }
+            octx.putImageData(idata, 0, 0);
+            ctx.drawImage(off, drawX, drawY, drawW, drawH);
+            return;
+        }
+
+        if (state.scopeMode === "parade") {
+            const sampleN = 96;
+            const off = document.createElement("canvas");
+            off.width = sampleN;
+            off.height = sampleN;
+            const octx = off.getContext("2d");
+            octx.drawImage(img, 0, 0, sampleN, sampleN);
+            const px = octx.getImageData(0, 0, sampleN, sampleN).data;
+            const bins = 64;
+            const hr = new Uint32Array(bins);
+            const hg = new Uint32Array(bins);
+            const hb = new Uint32Array(bins);
+            for (let i = 0; i < px.length; i += 4) {
+                hr[px[i] >> 2]++;
+                hg[px[i + 1] >> 2]++;
+                hb[px[i + 2] >> 2]++;
+            }
+            let maxCnt = 1;
+            for (let k = 0; k < bins; k++) {
+                if (hr[k] > maxCnt) maxCnt = hr[k];
+                if (hg[k] > maxCnt) maxCnt = hg[k];
+                if (hb[k] > maxCnt) maxCnt = hb[k];
+            }
+            const pw = Math.min(156, Math.max(108, Math.round(cw * 0.42)));
+            const ph = Math.min(72, Math.max(48, Math.round(ch * 0.28)));
+            const px0 = cw - pw - 6;
+            const py0 = ch - ph - 6;
+            ctx.fillStyle = "rgba(12, 12, 16, 0.78)";
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+            ctx.lineWidth = 1;
+            ctx.fillRect(px0, py0, pw, ph);
+            ctx.strokeRect(px0 + 0.5, py0 + 0.5, pw - 1, ph - 1);
+
+            const drawCurve = (arr, color) => {
+                ctx.beginPath();
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 1.4;
+                for (let k = 0; k < bins; k++) {
+                    const vx = px0 + 3 + (k / (bins - 1)) * (pw - 6);
+                    const vy = py0 + ph - 3 - Math.sqrt(arr[k] / maxCnt) * (ph - 6);
+                    if (k === 0) ctx.moveTo(vx, vy);
+                    else ctx.lineTo(vx, vy);
+                }
+                ctx.stroke();
+            };
+            drawCurve(hr, "rgba(255, 90, 90, 0.92)");
+            drawCurve(hg, "rgba(95, 235, 130, 0.92)");
+            drawCurve(hb, "rgba(95, 165, 255, 0.92)");
+        }
+    }
+
     function updateHeaderVisuals(cropBoxStr) {
         if (state.mode === "crop") {
             modeBadge.textContent = "100% CROP (1:1)";
@@ -663,6 +942,27 @@ function attachPreviewWidget(node) {
             abBtn.style.borderColor = "#3a3a44";
         }
 
+        splitBtn.style.background = state.splitEnabled ? "#264663" : "#25252c";
+        splitBtn.style.borderColor = state.splitEnabled ? "#4d89bf" : "#3a3a44";
+        splitBtn.style.color = state.splitEnabled ? "#fff" : "#c8c8d4";
+
+        if (state.scopeMode === "zones") {
+            scopeBtn.textContent = "Zones";
+            scopeBtn.style.background = "#2e4b36";
+            scopeBtn.style.borderColor = "#519966";
+            scopeBtn.style.color = "#fff";
+        } else if (state.scopeMode === "parade") {
+            scopeBtn.textContent = "Parade";
+            scopeBtn.style.background = "#3d335c";
+            scopeBtn.style.borderColor = "#7e68bd";
+            scopeBtn.style.color = "#fff";
+        } else {
+            scopeBtn.textContent = "Scope";
+            scopeBtn.style.background = "#25252c";
+            scopeBtn.style.borderColor = "#3a3a44";
+            scopeBtn.style.color = "#c8c8d4";
+        }
+
         if (state.origWidth && state.origHeight) {
             if (state.mode === "crop" && cropBoxStr) {
                 const [x0, y0, x1, y1] = cropBoxStr.split(",");
@@ -673,6 +973,7 @@ function attachPreviewWidget(node) {
         } else if (!state.hasMedia) {
             infoLabel.textContent = "Ready";
         }
+        updateSplitOverlay();
     }
 
     function clearPreview() {
@@ -680,20 +981,77 @@ function attachPreviewWidget(node) {
             state.abortCtrl.abort();
             state.abortCtrl = null;
         }
+        if (state.rawAbortCtrl) {
+            state.rawAbortCtrl.abort();
+            state.rawAbortCtrl = null;
+        }
         if (state.lastBlobUrl) {
             URL.revokeObjectURL(state.lastBlobUrl);
             state.lastBlobUrl = null;
         }
+        if (state.rawBlobUrl) {
+            URL.revokeObjectURL(state.rawBlobUrl);
+            state.rawBlobUrl = null;
+        }
+        state.rawCacheKey = null;
         const wasMedia = state.hasMedia;
         state.hasMedia = false;
         img.style.display = "none";
         img.removeAttribute("src");
+        rawImg.style.display = "none";
+        rawImg.removeAttribute("src");
+        splitLine.style.display = "none";
+        scopeCanvas.style.display = "none";
         placeholder.style.display = "flex";
         state.origWidth = 0;
         state.origHeight = 0;
         updateHeaderVisuals();
         if (wasMedia) {
             relayoutNodeSize(true);
+        }
+    }
+
+    async function ensureRawSplitFrame(source, mode, cx, cy, cropSize, fitTargetSize) {
+        const srcKey = source.data_url ? `d:${source.data_url.slice(-48)}` : `${source.type}:${source.subfolder}/${source.filename}`;
+        const cacheKey = `${srcKey}|${mode}|${cx.toFixed(4)}|${cy.toFixed(4)}|${cropSize}|${fitTargetSize}`;
+        if (state.rawCacheKey === cacheKey && state.rawBlobUrl) {
+            updateSplitOverlay();
+            return;
+        }
+        if (state.rawAbortCtrl) {
+            state.rawAbortCtrl.abort();
+        }
+        state.rawAbortCtrl = new AbortController();
+        try {
+            const resp = await api.fetchApi("/newson_grain/preview", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    node_class: node.comfyClass || node.type,
+                    params: {},
+                    source,
+                    mode,
+                    cx,
+                    cy,
+                    crop_size: cropSize,
+                    max_fit_size: fitTargetSize,
+                    bypass: true,
+                }),
+                signal: state.rawAbortCtrl.signal,
+            });
+            if (!resp.ok) return;
+            const blob = await resp.blob();
+            const nextRawUrl = URL.createObjectURL(blob);
+            if (state.rawBlobUrl) {
+                URL.revokeObjectURL(state.rawBlobUrl);
+            }
+            state.rawBlobUrl = nextRawUrl;
+            state.rawCacheKey = cacheKey;
+            updateSplitOverlay();
+        } catch (err) {
+            if (err?.name !== "AbortError") {
+                updateSplitOverlay();
+            }
         }
     }
 
@@ -714,6 +1072,7 @@ function attachPreviewWidget(node) {
         }
 
         abBtn.style.display = usingOwnOutput ? "none" : "inline-block";
+        splitBtn.style.display = usingOwnOutput ? "none" : "inline-block";
 
         if (state.abortCtrl) {
             state.abortCtrl.abort();
@@ -724,6 +1083,10 @@ function attachPreviewWidget(node) {
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const fitTargetSize = Math.min(1024, Math.max(384, Math.round(vpMax * dpr)));
         const cropSize = Math.min(512, Math.max(200, Math.round(vpMax)));
+
+        if (state.splitEnabled && !usingOwnOutput) {
+            ensureRawSplitFrame(source, state.mode, state.cx, state.cy, cropSize, fitTargetSize);
+        }
 
         const body = {
             node_class: node.comfyClass || node.type,
@@ -763,6 +1126,7 @@ function attachPreviewWidget(node) {
             }
             state.lastBlobUrl = nextUrl;
 
+            img.onload = () => renderScopeOverlay();
             img.src = nextUrl;
             img.style.display = "block";
             placeholder.style.display = "none";
@@ -770,6 +1134,7 @@ function attachPreviewWidget(node) {
         } catch (err) {
             if (err?.name === "AbortError") return;
             if (source.data_url) {
+                img.onload = () => renderScopeOverlay();
                 img.src = source.data_url;
                 img.style.display = "block";
                 placeholder.style.display = "none";
@@ -788,8 +1153,29 @@ function attachPreviewWidget(node) {
         }, delayMs);
     }
 
+    splitLine.addEventListener("pointerdown", (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        state.suppressNextClick = true;
+        const onMove = (mEv) => {
+            const rect = viewport.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            const pct = ((mEv.clientX - rect.left) / rect.width) * 100.0;
+            state.splitPct = Math.max(2, Math.min(98, pct));
+            updateSplitOverlay();
+        };
+        const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            setTimeout(() => { state.suppressNextClick = false; }, 30);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+    });
+
     img.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        if (state.suppressNextClick) return;
         if (!img.naturalWidth) return;
         if (state.mode === "fit") {
             const { cx, cy } = computeImageClickNormalized(img, ev.clientX, ev.clientY);
@@ -815,6 +1201,24 @@ function attachPreviewWidget(node) {
         state.bypass = !state.bypass;
         updateHeaderVisuals();
         scheduleRefresh(0);
+    });
+
+    splitBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.splitEnabled = !state.splitEnabled;
+        updateHeaderVisuals();
+        if (state.splitEnabled) {
+            scheduleRefresh(0);
+        }
+    });
+
+    scopeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const order = ["off", "zones", "parade"];
+        const idx = (order.indexOf(state.scopeMode) + 1) % order.length;
+        state.scopeMode = order[idx];
+        updateHeaderVisuals();
+        renderScopeOverlay();
     });
 
     resetBtn.addEventListener("click", (ev) => {
