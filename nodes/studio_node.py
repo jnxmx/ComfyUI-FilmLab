@@ -56,7 +56,10 @@ class FilmLabEmulation:
                 "film_format": (list(FILM_FORMATS.keys()), {"default": "35mm 4-Perf"}),
                 "input_space": (list(NODE_INPUT_COLOR_SPACES), {"default": "Auto (Detect)"}),
                 "seed": ("INT", {"default": 12345, "min": 0, "max": 0x7FFFFFFF}),
-                "output_space": (list(OUTPUT_COLOR_SPACES), {"default": "sRGB", "advanced": True}),
+                "output_space": (list(OUTPUT_COLOR_SPACES), {
+                    "default": "sRGB",
+                    "tooltip": "Output color space. Keep 'sRGB' for standard Preview Image / Save Image; use 'Match Input' or an HDR/Log space only when feeding HDR-aware nodes.",
+                }),
                 "chunk_size": ("INT", {"default": 8, "min": 1, "max": 32, "advanced": True}),
                 # Section 1: Grain
                 "enable_grain": ("BOOLEAN", {"default": True, "label_on": "Grain: ON", "label_off": "Grain: OFF"}),

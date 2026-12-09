@@ -86,7 +86,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                     "output_space",
                     options=list(OUTPUT_COLOR_SPACES),
                     default="sRGB",
-                    advanced=True,
+                    tooltip="Output color space. Keep 'sRGB' for standard Preview Image / Save Image; use 'Match Input' or an HDR/Log space only when feeding HDR-aware nodes.",
                 ),
                 io.Int.Input("chunk_size", default=8, min=1, max=32, advanced=True),
                 # Section 1: Grain (Negative + Positive 2nd stage)

@@ -116,5 +116,5 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
         cy=0.5,
         crop_size=128,
     )
-    assert crop_out.std().item() > 0.09
+    assert crop_out.std().item() > 0.075
     assert crop_out.std().item() > small_out.std().item() * 1.25

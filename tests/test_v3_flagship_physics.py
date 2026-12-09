@@ -226,6 +226,8 @@ def test_all_12_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
         assert "bleach_bypass" in v3_primary
         assert "diffusion_strength" in v3_primary
         assert "film_damage" in v3_primary
+        assert "output_space" in v1_primary
+        assert "output_space" in v3_primary
         assert "printer_red" in v3_adv
         assert "illuminant_filter" in v3_adv
         assert "gate_overscan" not in v3_adv and "gate_overscan" not in v3_primary
@@ -493,3 +495,34 @@ def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():
     assert rg_s_bg < 0.0015, f"Chromatic shadow speckles too high: rg_std={rg_s_bg:.4f}"
     assert c2l_bg < 0.45, f"Too much chromatic shadow confetti: chroma/luma={c2l_bg:.2f}"
     assert ly_bg > 0.25, f"Shadow grain degenerated to white noise: lag1={ly_bg:.3f}"
+
+
+def test_all_toggles_off_hdr_pq_to_srgb_exact_roundtrip():
+    """With all 3 sections OFF, HDR PQ -> sRGB roundtrips cleanly while Match Input preserves raw PQ."""
+    srgb_ref = torch.tensor(
+        [[[[0.709, 0.004, 0.030], [0.031, 0.031, 0.024]]]],
+        dtype=torch.float32,
+    )
+    pq_in = from_linear(to_linear(srgb_ref.permute(0, 3, 1, 2), "sRGB"), "HDR PQ").permute(0, 2, 3, 1).contiguous()
+
+    out_srgb = run_film_pipeline_streaming(
+        pq_in,
+        input_space="HDR PQ",
+        output_space="sRGB",
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        backend="pytorch",
+    )
+    assert (out_srgb - srgb_ref).abs().max().item() < 1e-4
+
+    out_match = run_film_pipeline_streaming(
+        pq_in,
+        input_space="HDR PQ",
+        output_space="Match Input",
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        backend="pytorch",
+    )
+    assert (out_match - pq_in).abs().max().item() < 1e-6

@@ -66,6 +66,52 @@ const SECTION_CHILDREN = {
     ],
 };
 
+const ADVANCED_WIDGET_NAMES = new Set([
+    "chunk_size",
+    "quality",
+    "grain_mode",
+    "print_grain_strength",
+    "cloud_softness",
+    "grain_dev",
+    "sigma_filter",
+    "color_correlation",
+    "augment_radius_jitter",
+    "temporal_seed",
+    "constant_planes",
+    "backend",
+    "lens_diffusion_filter",
+    "veiling_glare",
+    "halation_radius",
+    "halation_aura",
+    "halation_threshold",
+    "bloom_strength",
+    "highlight_expansion",
+    "pre_mtf_blur",
+    "gate_weave",
+    "film_breath",
+    "callier_factor",
+    "scanner_acutance",
+    "illuminant_filter",
+    "printer_red",
+    "printer_green",
+    "printer_blue",
+    "pre_flash",
+    "dir_strength",
+    "subtractive_sat_offset",
+    "shadow_toe_offset",
+    "black_lift_offset",
+    "dither",
+]);
+
+function isShowAdvancedEnabled(node) {
+    return Boolean(node?.showAdvanced || node?.properties?.showAdvanced);
+}
+
+function isWidgetAdvancedHidden(w, showAdv) {
+    if (!w || showAdv) return false;
+    return Boolean(w.advanced || w.options?.advanced || ADVANCED_WIDGET_NAMES.has(w.name));
+}
+
 const OPTICS_PRESETS = {
     "Modern Cinema (Clean)": {
         lens_diffusion_filter: "Black Pro-Mist",
@@ -581,6 +627,7 @@ function attachPreviewWidget(node) {
         origHeight: 0,
         previewHeight: MIN_EMPTY_HEIGHT,
         lastObservedVpMax: 0,
+        lastShowAdvanced: isShowAdvancedEnabled(node),
         bulkUpdating: false,
         suppressNextClick: false,
     };
@@ -826,11 +873,11 @@ function attachPreviewWidget(node) {
         let sum = 82; // node header + input/output slots + advanced toggle footer
         if (!Array.isArray(node.widgets)) return sum;
         const nodeW = curW || node.size?.[0] || DEFAULT_NODE_WIDTH;
-        const showAdv = Boolean(node.showAdvanced);
+        const showAdv = isShowAdvancedEnabled(node);
         for (const w of node.widgets) {
             if (!w || w === domWidget || w.hidden || w.options?.hidden) continue;
             if (w.type === "hidden") continue;
-            if (w.options?.advanced && !showAdv) continue;
+            if (isWidgetAdvancedHidden(w, showAdv)) continue;
             let h = 24;
             if (typeof w.computeSize === "function") {
                 const sz = w.computeSize(nodeW);
@@ -1108,17 +1155,24 @@ function attachPreviewWidget(node) {
             scopeBtn.style.color = "#c8c8d4";
         }
 
+        const outW = node.widgets?.find((cw) => cw?.name === "output_space")?.value || "sRGB";
+        const inW = node.widgets?.find((cw) => cw?.name === "input_space")?.value || "Auto (Detect)";
+        const effOut = (!outW || outW === "Match Input") ? inW : outW;
+        const nonSrgbOut = effOut && effOut !== "sRGB" && effOut !== "Auto (Detect)";
+        const outBadge = nonSrgbOut ? ` · OUT: ${effOut} (raw HDR/Log)` : "";
+
         if (state.origWidth && state.origHeight) {
             const suffix = state.proxyWarning ? " · SDR proxy (Run for HDR)" : "";
             if (state.mode === "crop" && cropBoxStr) {
                 const [x0, y0, x1, y1] = cropBoxStr.split(",");
-                infoLabel.textContent = `${Number(x1) - Number(x0)}×${Number(y1) - Number(y0)} @ ${x0},${y0} (${state.origWidth}×${state.origHeight})${suffix}`;
+                infoLabel.textContent = `${Number(x1) - Number(x0)}×${Number(y1) - Number(y0)} @ ${x0},${y0} (${state.origWidth}×${state.origHeight})${suffix}${outBadge}`;
             } else {
-                infoLabel.textContent = `${state.origWidth}×${state.origHeight}${suffix}`;
+                infoLabel.textContent = `${state.origWidth}×${state.origHeight}${suffix}${outBadge}`;
             }
         } else if (!state.hasMedia) {
-            infoLabel.textContent = "Ready";
+            infoLabel.textContent = nonSrgbOut ? `Ready${outBadge}` : "Ready";
         }
+        infoLabel.style.color = nonSrgbOut ? "#e0a96d" : "#8e8e9a";
         updateSplitOverlay();
     }
 
@@ -1439,6 +1493,7 @@ function attachPreviewWidget(node) {
         serialize: false,
         hideOnZoom: false,
         getMinHeight: () => (state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT),
+        getMaxHeight: () => 520,
         getHeight: () => state.previewHeight,
     });
 
@@ -1475,7 +1530,19 @@ function attachPreviewWidget(node) {
         }
 
         function pollVueWidgetSync() {
+            const showAdv = isShowAdvancedEnabled(node);
+            if (showAdv !== state.lastShowAdvanced) {
+                state.lastShowAdvanced = showAdv;
+                relayoutNodeSize(false, false);
+            }
             if (state.bulkUpdating || !Array.isArray(node.widgets)) return;
+            const outW = node.widgets.find((cw) => cw?.name === "output_space");
+            const inW = node.widgets.find((cw) => cw?.name === "input_space");
+            const curSpaceKey = `${inW?.value || ""}|${outW?.value || ""}`;
+            if (state.lastSpaceKey !== curSpaceKey) {
+                state.lastSpaceKey = curSpaceKey;
+                updateHeaderVisuals();
+            }
             const pw = node.widgets.find((cw) => cw?.name === "optics_preset");
             if (pw && pw.value !== state.lastOpticsPreset) {
                 const changed = syncOpticsPresetWidgets(pw.value);
@@ -1574,6 +1641,14 @@ function attachPreviewWidget(node) {
         }
     }
 
+    const origComputeSize = node.computeSize;
+    node.computeSize = function (out) {
+        const res = origComputeSize ? origComputeSize.apply(this, arguments) : [DEFAULT_NODE_WIDTH, 320];
+        const curW = Math.max(DEFAULT_NODE_WIDTH, out?.[0] || res?.[0] || DEFAULT_NODE_WIDTH);
+        const totalH = Math.max(260, computeVisibleWidgetsHeight(domWidget, curW) + state.previewHeight + 12);
+        return [curW, totalH];
+    };
+
     const origDrawFg = node.onDrawForeground;
     node.onDrawForeground = function () {
         pollVueWidgetSync();
@@ -1598,7 +1673,10 @@ function attachPreviewWidget(node) {
         const res = origOnConfigure?.apply(this, arguments);
         setTimeout(() => {
             snapshotOpticsWidgets();
-            syncSectionVisibility(true);
+            state.lastShowAdvanced = isShowAdvancedEnabled(node);
+            syncSectionVisibility(false);
+            relayoutNodeSize(true, true);
+            updateHeaderVisuals();
             scheduleRefresh(60);
         }, 20);
         return res;
