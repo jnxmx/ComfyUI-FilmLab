@@ -429,9 +429,14 @@ def evaluate_spectral_readout_exact(
     bb = min(max(float(bleach_bypass), 0.0), 1.0)
     raw_mask = _default_orange_mask_for_profile(stock_profile, is_reversal, is_bw) if orange_mask is None else float(orange_mask)
     mask_s = min(max(raw_mask, 0.0), 1.0) if (not is_reversal and not is_bw) else 0.0
-    is_scanner = ("Scanner" in readout_mode) or is_reversal
-    shoulder_knee = 1.20 if hdr_headroom else 0.64
-    shoulder_ceil = 12.0 if hdr_headroom else 1.12
+    is_scanner = (
+        ("Scanner" in readout_mode)
+        or ("Frontier" in readout_mode)
+        or ("Noritsu" in readout_mode)
+        or is_reversal
+    )
+    shoulder_knee = 1.20 if hdr_headroom else 0.75
+    shoulder_ceil = 12.0 if hdr_headroom else 0.998
 
     def _apply_readout_split_and_matrix(
         vals: torch.Tensor,
@@ -461,14 +466,14 @@ def evaluate_spectral_readout_exact(
         l_trim = 0.025 * ((pr + pg + pb) / 3.0)
         bw_exp_cap = 2.5 if hdr_headroom else 1.5
         if is_scanner:
-            gamma_bw = 0.51 if "Frontier" in readout_mode else (0.58 if "Noritsu" in readout_mode else 0.55)
+            gamma_bw = 0.65 if "Frontier" in readout_mode else (0.74 if "Noritsu" in readout_mode else 0.70)
             rel_d = (luma_u - 0.5) * (2.02 * (1.0 + 0.30 * bb)) + l_trim
             out_l = 0.18 * torch.pow(10.0, (rel_d / gamma_bw).clamp(-4.0, bw_exp_cap))
             rel_d0 = -0.5 * (2.02 * (1.0 + 0.30 * bb)) + l_trim
             out_l0 = 0.18 * torch.pow(10.0, torch.tensor(rel_d0 / gamma_bw, device=u.device).clamp(-4.0, bw_exp_cap))
             out_l = _soft_highlight_shoulder(_apply_shadow_zero_anchor(out_l, out_l0, luma_u), knee=shoulder_knee, ceiling=shoulder_ceil)
         else:
-            contrast_bw = (2.75 if "Endura" in readout_mode else (2.80 if "3513" in readout_mode else 2.95)) * (1.0 + 0.25 * bb)
+            contrast_bw = (2.75 if "Endura" in readout_mode else (2.88 if "3513" in readout_mode else 3.05)) * (1.0 + 0.25 * bb)
             dmax_bw = 2.65 if "Endura" in readout_mode else 2.85
             slope_bw = 0.92 if "Endura" in readout_mode else 0.78
             log_e_p = (0.5 - luma_u) * 2.2 - l_trim
@@ -528,7 +533,7 @@ def evaluate_spectral_readout_exact(
             out = _apply_shadow_zero_anchor(out, out0, u)
         else:
             neg_exp_cap = 2.5 if hdr_headroom else 2.0
-            scan_gamma = 0.49 if scanner_kind == "Frontier" else (0.58 if scanner_kind == "Noritsu" else 0.54)
+            scan_gamma = 0.65 if scanner_kind == "Frontier" else (0.70 if scanner_kind == "Noritsu" else 0.68)
             trans_ref = _scan_trans(d_ref)
             trans_neg = _scan_trans(d_neg)
             scan_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
@@ -558,17 +563,17 @@ def evaluate_spectral_readout_exact(
 
     # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513) or RA-4 Paper (Endura)
     if "3513" in readout_mode:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.70, 2.80, 1.78
-        print_mat = ((0.99, 0.00, 0.01), (-0.03, 1.06, -0.03), (0.00, 0.02, 0.98))
+        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.86, 2.84, 1.78
+        print_mat = ((0.98, 0.00, 0.02), (-0.03, 1.07, -0.04), (0.00, 0.03, 0.97))
         sh_tint_p, hi_tint_p, sh_lift_p = (-0.06, 0.04, 0.06), (-0.02, 0.01, 0.02), 0.0004
     elif "Endura" in readout_mode or "RA-4" in readout_mode:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 2.75, 2.72, 2.15
+        print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 2.82, 2.76, 2.15
         print_mat = ((1.03, 0.00, -0.03), (0.00, 1.01, -0.01), (-0.02, -0.01, 1.03))
         sh_tint_p, hi_tint_p, sh_lift_p = (0.01, 0.00, -0.01), (0.03, 0.01, -0.03), 0.0018
     else:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 2.88, 2.88, 1.82
-        print_mat = ((1.07, -0.06, -0.01), (-0.02, 1.03, -0.01), (-0.04, -0.01, 1.05))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.05, 0.02, 0.06), (0.04, 0.01, -0.05), 0.0004
+        print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 2.98, 2.92, 1.82
+        print_mat = ((1.05, -0.04, -0.01), (-0.02, 1.03, -0.01), (-0.04, -0.01, 1.05))
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.05, 0.02, 0.06), (0.025, 0.005, -0.045), 0.0004
 
     w_print = _narrowband_scanner_weights(wl, scanner_kind="Direct")
     w_obs = _observer_weights(wl)
@@ -625,7 +630,7 @@ def _build_readout_lut_3d(
     printer_lights_q: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     bleach_q: float = 0.0,
     orange_mask_q: float = 0.0,
-    lut_size: int = 33,
+    lut_size: int = 49,
     hdr_headroom: bool = False,
 ) -> torch.Tensor:
     """Build cached [N, N, N, 3] log1p-encoded 3D Beer-Lambert spectral readout LUT on CPU."""

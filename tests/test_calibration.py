@@ -1,0 +1,148 @@
+"""Strict calibration regression tests for tone curves, HDR highlight protection, formats, grain, and optics presets."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from film_lab.chemistry import exposure_to_normalized_density
+from film_lab.color_srgb import from_linear, to_linear
+from film_lab.dispatch import run_film_pipeline_streaming
+from film_lab.optics import OPTICS_PRESET_NAMES, OPTICS_PRESETS
+from film_lab.presets import FILM_FORMAT_SPECS, FILM_STOCK_PRESETS, get_film_format_spec
+from film_lab.spectral import READOUT_MODES, evaluate_spectral_readout_exact
+
+
+def _midtone_linear_gamma(stock_name: str, readout_mode: str) -> float:
+    stock = FILM_STOCK_PRESETS[stock_name]
+    srgb_pts = torch.tensor([0.25, 0.65], dtype=torch.float32)
+    lin_pts = to_linear(srgb_pts.view(1, 1, 2, 1).expand(1, 3, 2, 1), "sRGB")
+    u_n3 = exposure_to_normalized_density(lin_pts, stock)[0, :, :, 0].t()
+    out_lin = evaluate_spectral_readout_exact(
+        u_n3,
+        stock.spectral_profile,
+        stock.is_reversal,
+        stock.bw,
+        readout_mode,
+        stock.hd_dmin,
+        stock.hd_dmax,
+        hdr_headroom=False,
+    )
+    return math.log(max(out_lin[1, 1].item(), 1e-6) / max(out_lin[0, 1].item(), 1e-6)) / math.log(
+        lin_pts[0, 1, 1, 0].item() / lin_pts[0, 1, 0, 0].item()
+    )
+
+
+def test_readout_mode_gamma_ordering_and_neutrality():
+    """Scanners sit cleanly below print contrast; Scanner (Direct) stays neutral (~1.08), never harsher than 2383 Print."""
+    g_noritsu = _midtone_linear_gamma("Kodak Vision3 500T", "Scanner (Noritsu HS-1800)")
+    g_direct = _midtone_linear_gamma("Kodak Vision3 500T", "Scanner (Direct)")
+    g_frontier = _midtone_linear_gamma("Kodak Vision3 500T", "Scanner (Frontier SP-3000)")
+    g_endura = _midtone_linear_gamma("Kodak Vision3 500T", "Kodak Endura Paper (RA-4)")
+    g_3513 = _midtone_linear_gamma("Kodak Vision3 500T", "Fuji 3513 Print")
+    g_2383 = _midtone_linear_gamma("Kodak Vision3 500T", "Kodak 2383 Print")
+
+    assert g_noritsu < g_direct < g_frontier
+    assert g_direct < g_endura <= g_3513 < g_2383
+    assert 0.96 <= g_direct <= 1.12, f"Scanner (Direct) gamma drifted: {g_direct:.3f}"
+    assert 1.12 <= g_2383 <= 1.32, f"Kodak 2383 gamma drifted: {g_2383:.3f}"
+
+    g_bw_direct = _midtone_linear_gamma("Kodak Tri-X 400 (B&W)", "Scanner (Direct)")
+    assert 1.10 <= g_bw_direct <= 1.38, f"Tri-X 400 Scanner (Direct) gamma too harsh: {g_bw_direct:.3f}"
+
+
+@pytest.mark.parametrize("readout_mode", READOUT_MODES)
+def test_hdr_highlights_650_nits_preserve_srgb_detail(readout_mode: str):
+    """HDR highlights at 1.5x, 3.2x (650 nits), and 6.0x linear roll off strictly monotonically below sRGB 0.996."""
+    hdr = torch.tensor([1.5, 3.2, 6.0], dtype=torch.float32).view(1, 1, 3, 1).expand(1, 8, 3, 3).contiguous()
+    out = run_film_pipeline_streaming(
+        hdr,
+        input_space="Linear",
+        output_space="sRGB",
+        film_stock="Kodak Vision3 500T",
+        readout_mode=readout_mode,
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        dither="Off",
+        backend="pytorch",
+    )
+    vals = [out[0, 4, i, :].mean().item() for i in range(3)]
+    assert vals[0] < vals[1] < vals[2] < 0.996, f"{readout_mode} clipped HDR highlights: {vals}"
+
+
+def test_film_format_cleanup_and_monotonic_grain_calibration():
+    """Five physical formats + Custom (no duplicate 8mm), realistic 35mm RMS, and clear size progression."""
+    assert list(FILM_FORMAT_SPECS.keys()) == [
+        "65mm IMAX",
+        "35mm VistaVision",
+        "35mm 4-Perf",
+        "Super 16mm",
+        "Super 8",
+        "Custom (Pixels)",
+    ]
+    assert get_film_format_spec("8mm").name == "Super 8"
+
+    patch = torch.full((1, 80, 80, 3), 0.50, dtype=torch.float32)
+    stats = {}
+    for fmt in ("65mm IMAX", "35mm VistaVision", "35mm 4-Perf", "Super 16mm", "Super 8"):
+        out = run_film_pipeline_streaming(
+            patch,
+            film_format=fmt,
+            quality="fast",
+            backend="pytorch",
+            reference_frame_width=1184,
+            dither="Off",
+        )
+        c = out[:, 12:-12, 12:-12, :]
+        rms = c.std().item()
+        p = c[0, :, :, 1] - c[0, :, :, 1].mean()
+        lag1 = (p[:, :-1] * p[:, 1:]).mean().item() / (p.var().item() + 1e-8)
+        stats[fmt] = (rms, lag1)
+
+    assert (
+        stats["65mm IMAX"][0]
+        < stats["35mm VistaVision"][0]
+        < stats["35mm 4-Perf"][0]
+        < stats["Super 16mm"][0]
+        < stats["Super 8"][0]
+    ), f"Non-monotonic grain RMS across formats: {stats}"
+
+    rms_35 = stats["35mm 4-Perf"][0]
+    assert 3.5 / 255.0 <= rms_35 <= 6.5 / 255.0, f"35mm 4-Perf default RMS out of range: {rms_35 * 255:.2f}/255"
+    assert stats["Super 8"][1] > stats["35mm 4-Perf"][1] > 0.22, f"Grain spatial size broken: {stats}"
+
+
+def test_all_optics_presets_execute_and_differentiate():
+    """All 8 OPTICS_PRESETS produce valid finite images with clear optical differentiation."""
+    img = torch.full((1, 64, 64, 3), 0.25, dtype=torch.float32)
+    img[:, 24:40, 24:40, :] = 0.92  # bright highlight target for halation/diffusion
+
+    outputs = {}
+    for preset in OPTICS_PRESET_NAMES:
+        assert preset in OPTICS_PRESETS
+        out = run_film_pipeline_streaming(
+            img,
+            optics_preset=preset,
+            enable_grain=False,
+            enable_halation_gate=True,
+            enable_film_color=True,
+            dither="Off",
+            backend="pytorch",
+            reference_frame_width=1184,
+        )
+        assert torch.isfinite(out).all()
+        assert out.min().item() >= 0.0 and out.max().item() <= 1.0
+        outputs[preset] = out
+
+    # Night Neon should create more halation spill adjacent to bright square than Studio Technical
+    halo_neon = outputs["Night Neon (Heavy Halation)"][:, 16:22, 24:40, 0].mean().item()
+    halo_studio = outputs["Studio Technical (Crisp)"][:, 16:22, 24:40, 0].mean().item()
+    assert halo_neon > halo_studio + 0.015, f"Night Neon halation too weak vs Studio ({halo_neon:.4f} vs {halo_studio:.4f})"
+
+    # Vintage 1970s Prime should darken corners more than Modern Cinema due to lens_vignette
+    corner_vintage = outputs["Vintage 1970s Prime"][:, 2, 2, :].mean().item()
+    corner_modern = outputs["Modern Cinema (Clean)"][:, 2, 2, :].mean().item()
+    assert corner_vintage < corner_modern - 0.01, f"Vintage vignette not darkening corner ({corner_vintage:.4f} vs {corner_modern:.4f})"

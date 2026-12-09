@@ -11,7 +11,7 @@ if __package__ and "." in __package__:
         OUTPUT_COLOR_SPACES,
     )
     from ..film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
-    from ..film_lab.optics import LENS_DIFFUSION_FILTERS
+    from ..film_lab.optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES
     from ..film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
@@ -27,7 +27,7 @@ else:
         OUTPUT_COLOR_SPACES,
     )
     from film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
-    from film_lab.optics import LENS_DIFFUSION_FILTERS
+    from film_lab.optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES
     from film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
@@ -98,7 +98,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "grain_radius",
-                    default=0.22,
+                    default=0.15,
                     min=0.01,
                     max=1.50,
                     step=0.01,
@@ -106,7 +106,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "grain_strength",
-                    default=0.65,
+                    default=0.45,
                     min=0.0,
                     max=1.0,
                     step=0.02,
@@ -197,6 +197,12 @@ class FilmLabEmulationV3(io.ComfyNode):
                     default=True,
                     display_name="Optics, Halation & Gate",
                     tooltip="Enable or disable pre-lens diffusion, lens vignette, Frieser turbidity, Fresnel halation, bloom, and celluloid gate/damage.",
+                ),
+                io.Combo.Input(
+                    "optics_preset",
+                    options=list(OPTICS_PRESET_NAMES),
+                    default="Modern Cinema (Clean)",
+                    tooltip="Lens diffusion, halation, vignette, and camera gate optical character preset.",
                 ),
                 io.Float.Input(
                     "diffusion_strength",
@@ -307,7 +313,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "gate_weave",
-                    default=0.60,
+                    default=0.50,
                     min=0.0,
                     max=3.0,
                     step=0.05,
@@ -497,8 +503,8 @@ class FilmLabEmulationV3(io.ComfyNode):
         output_space="sRGB",
         chunk_size=8,
         enable_grain=True,
-        grain_radius=0.22,
-        grain_strength=0.65,
+        grain_radius=0.15,
+        grain_strength=0.45,
         quality="balanced",
         grain_mode="dye_clouds",
         print_grain_strength=0.35,
@@ -511,6 +517,7 @@ class FilmLabEmulationV3(io.ComfyNode):
         constant_planes=False,
         backend="auto",
         enable_halation_gate=True,
+        optics_preset="Modern Cinema (Clean)",
         diffusion_strength=0.0,
         turbidity_strength=0.75,
         halation_strength=0.28,
@@ -524,7 +531,7 @@ class FilmLabEmulationV3(io.ComfyNode):
         bloom_strength=0.06,
         highlight_expansion=0.65,
         pre_mtf_blur=0.0,
-        gate_weave=0.60,
+        gate_weave=0.50,
         film_breath=0.0,
         callier_factor=0.20,
         scanner_acutance=0.08,
@@ -568,6 +575,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                 print_grain_strength=print_grain_strength,
                 cloud_softness=cloud_softness,
                 color_correlation=color_correlation,
+                optics_preset=optics_preset,
                 highlight_expansion=highlight_expansion,
                 lens_diffusion_filter=lens_diffusion_filter,
                 diffusion_strength=diffusion_strength,

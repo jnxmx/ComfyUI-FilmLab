@@ -26,7 +26,7 @@ from .color_srgb import (
     to_linear,
 )
 from .dispatch import render_stochastic_grain, run_film_pipeline_streaming
-from .optics import apply_halation_and_bloom, apply_pre_mtf
+from .optics import OPTICS_PRESETS, apply_halation_and_bloom, apply_pre_mtf
 from .presets import FILM_STOCK_PRESETS
 
 logger = logging.getLogger("ComfyUI-FilmLab")
@@ -170,7 +170,7 @@ def render_preview_tensor(
         eff_in_space = detect_input_color_space(patch) if input_space == "Auto (Detect)" else input_space
         eff_out_space = eff_in_space if (not raw_out_space or raw_out_space == "Match Input") else raw_out_space
         film_format = str(p.get("film_format", "35mm 4-Perf"))
-        grain_radius = float(p.get("grain_radius", 0.22))
+        grain_radius = float(p.get("grain_radius", 0.15))
         if film_format == "Custom (Pixels)":
             grain_radius = max(0.005, grain_radius * rad_scale)
 
@@ -179,6 +179,10 @@ def render_preview_tensor(
         be = str(p.get("backend", backend))
 
         if node_class == "FilmLabEmulation":
+            opt_cfg = OPTICS_PRESETS.get(str(p.get("optics_preset", "Custom (Manual)")), {})
+            def _opt(key: str, default: Any) -> Any:
+                return p[key] if key in p else opt_cfg.get(key, default)
+
             out_patch = run_film_pipeline_streaming(
                 patch,
                 enable_grain=bool(p.get("enable_grain", True)),
@@ -193,25 +197,26 @@ def render_preview_tensor(
                 grain_radius=grain_radius,
                 grain_dev=float(p.get("grain_dev", 0.22)),
                 sigma_filter=float(p.get("sigma_filter", 0.65)),
-                grain_strength=float(p.get("grain_strength", 0.65)),
+                grain_strength=float(p.get("grain_strength", 0.45)),
                 print_grain_strength=float(p.get("print_grain_strength", 0.35)),
                 cloud_softness=float(p.get("cloud_softness", 1.0)),
                 color_correlation=float(p.get("color_correlation", 0.68)),
+                optics_preset="Custom (Manual)",
                 highlight_expansion=float(p.get("highlight_expansion", 0.65)),
-                lens_diffusion_filter=str(p.get("lens_diffusion_filter", "Black Pro-Mist")),
-                diffusion_strength=float(p.get("diffusion_strength", 0.0)),
-                lens_vignette=float(p.get("lens_vignette", 0.0)),
-                halation_strength=float(p.get("halation_strength", 0.28)),
-                halation_radius=max(2.0, float(p.get("halation_radius", 28.0))),
-                halation_aura=float(p.get("halation_aura", 0.25)),
-                halation_threshold=float(p.get("halation_threshold", 0.62)),
-                bloom_strength=float(p.get("bloom_strength", 0.06)),
-                turbidity_strength=float(p.get("turbidity_strength", 0.75)),
-                veiling_glare=float(p.get("veiling_glare", 0.60)),
-                pre_mtf_blur=float(p.get("pre_mtf_blur", 0.0)),
+                lens_diffusion_filter=str(_opt("lens_diffusion_filter", "Black Pro-Mist")),
+                diffusion_strength=float(_opt("diffusion_strength", 0.0)),
+                lens_vignette=float(_opt("lens_vignette", 0.0)),
+                halation_strength=float(_opt("halation_strength", 0.28)),
+                halation_radius=max(2.0, float(_opt("halation_radius", 28.0))),
+                halation_aura=float(_opt("halation_aura", 0.25)),
+                halation_threshold=float(_opt("halation_threshold", 0.62)),
+                bloom_strength=float(_opt("bloom_strength", 0.06)),
+                turbidity_strength=float(_opt("turbidity_strength", 0.75)),
+                veiling_glare=float(_opt("veiling_glare", 0.60)),
+                pre_mtf_blur=float(_opt("pre_mtf_blur", 0.0)),
                 gate_weave=0.0,
                 film_breath=0.0,
-                film_damage=float(p.get("film_damage", 0.0)),
+                film_damage=float(_opt("film_damage", 0.0)),
                 gate_overscan=0.0,
                 callier_factor=float(p.get("callier_factor", 0.20)),
                 exposure_ev=float(p.get("exposure_ev", 0.0)),
@@ -227,7 +232,7 @@ def render_preview_tensor(
                 subtractive_sat_offset=float(p.get("subtractive_sat_offset", 0.0)),
                 shadow_toe_offset=float(p.get("shadow_toe_offset", 0.0)),
                 black_lift_offset=float(p.get("black_lift_offset", 0.0)),
-                scanner_acutance=float(p.get("scanner_acutance", 0.08)),
+                scanner_acutance=float(_opt("scanner_acutance", 0.08)),
                 dither="Off",
                 seed=seed,
                 temporal_seed="fixed",

@@ -24,6 +24,7 @@ const SECTION_CHILDREN = {
         "backend",
     ],
     enable_halation_gate: [
+        "optics_preset",
         "diffusion_strength",
         "turbidity_strength",
         "halation_strength",
@@ -63,6 +64,131 @@ const SECTION_CHILDREN = {
     ],
 };
 
+const OPTICS_PRESETS = {
+    "Modern Cinema (Clean)": {
+        lens_diffusion_filter: "Black Pro-Mist",
+        diffusion_strength: 0.0,
+        turbidity_strength: 0.75,
+        halation_strength: 0.28,
+        halation_radius: 28.0,
+        halation_aura: 0.25,
+        halation_threshold: 0.62,
+        bloom_strength: 0.06,
+        lens_vignette: 0.0,
+        veiling_glare: 0.60,
+        pre_mtf_blur: 0.0,
+        gate_weave: 0.50,
+        film_breath: 0.0,
+        film_damage: 0.0,
+        scanner_acutance: 0.08,
+    },
+    "Black Pro-Mist 1/4": {
+        lens_diffusion_filter: "Black Pro-Mist",
+        diffusion_strength: 0.45,
+        turbidity_strength: 0.80,
+        halation_strength: 0.35,
+        halation_radius: 30.0,
+        halation_aura: 0.30,
+        halation_threshold: 0.55,
+        bloom_strength: 0.14,
+        lens_vignette: 0.15,
+        veiling_glare: 0.75,
+        pre_mtf_blur: 0.10,
+        gate_weave: 0.50,
+        film_breath: 0.0,
+        film_damage: 0.0,
+        scanner_acutance: 0.06,
+    },
+    "Glimmerglass (Dreamy Glow)": {
+        lens_diffusion_filter: "Glimmerglass",
+        diffusion_strength: 0.65,
+        turbidity_strength: 0.85,
+        halation_strength: 0.32,
+        halation_radius: 34.0,
+        halation_aura: 0.40,
+        halation_threshold: 0.50,
+        bloom_strength: 0.22,
+        lens_vignette: 0.12,
+        veiling_glare: 0.80,
+        pre_mtf_blur: 0.05,
+        gate_weave: 0.40,
+        film_breath: 0.0,
+        film_damage: 0.0,
+        scanner_acutance: 0.06,
+    },
+    "Vintage 1970s Prime": {
+        lens_diffusion_filter: "Hollywood Black Magic",
+        diffusion_strength: 0.25,
+        turbidity_strength: 1.05,
+        halation_strength: 0.40,
+        halation_radius: 32.0,
+        halation_aura: 0.35,
+        halation_threshold: 0.52,
+        bloom_strength: 0.18,
+        lens_vignette: 0.55,
+        veiling_glare: 1.40,
+        pre_mtf_blur: 0.35,
+        gate_weave: 0.75,
+        film_breath: 0.08,
+        film_damage: 0.0,
+        scanner_acutance: 0.04,
+    },
+    "Night Neon (Heavy Halation)": {
+        lens_diffusion_filter: "Black Pro-Mist",
+        diffusion_strength: 0.35,
+        turbidity_strength: 0.85,
+        halation_strength: 0.85,
+        halation_radius: 44.0,
+        halation_aura: 0.75,
+        halation_threshold: 0.38,
+        bloom_strength: 0.24,
+        lens_vignette: 0.25,
+        veiling_glare: 0.90,
+        pre_mtf_blur: 0.0,
+        gate_weave: 0.50,
+        film_breath: 0.0,
+        film_damage: 0.0,
+        scanner_acutance: 0.08,
+    },
+    "Archival / Home Movie": {
+        lens_diffusion_filter: "Black Pro-Mist",
+        diffusion_strength: 0.20,
+        turbidity_strength: 1.25,
+        halation_strength: 0.45,
+        halation_radius: 36.0,
+        halation_aura: 0.40,
+        halation_threshold: 0.50,
+        bloom_strength: 0.15,
+        lens_vignette: 0.65,
+        veiling_glare: 1.60,
+        pre_mtf_blur: 0.45,
+        gate_weave: 1.60,
+        film_breath: 0.35,
+        film_damage: 0.55,
+        scanner_acutance: 0.02,
+    },
+    "Studio Technical (Crisp)": {
+        lens_diffusion_filter: "Black Pro-Mist",
+        diffusion_strength: 0.0,
+        turbidity_strength: 0.35,
+        halation_strength: 0.10,
+        halation_radius: 18.0,
+        halation_aura: 0.10,
+        halation_threshold: 0.75,
+        bloom_strength: 0.0,
+        lens_vignette: 0.0,
+        veiling_glare: 0.15,
+        pre_mtf_blur: 0.0,
+        gate_weave: 0.0,
+        film_breath: 0.0,
+        film_damage: 0.0,
+        scanner_acutance: 0.14,
+    },
+    "Custom (Manual)": {},
+};
+
+const OPTICS_PRESET_FIELDS = new Set(Object.keys(OPTICS_PRESETS["Modern Cinema (Clean)"]));
+
 const DEFAULT_PARAMS = {
     film_format: "35mm 4-Perf",
     input_space: "Auto (Detect)",
@@ -70,8 +196,8 @@ const DEFAULT_PARAMS = {
     output_space: "sRGB",
     chunk_size: 8,
     enable_grain: true,
-    grain_radius: 0.22,
-    grain_strength: 0.65,
+    grain_radius: 0.15,
+    grain_strength: 0.45,
     quality: "balanced",
     grain_mode: "dye_clouds",
     print_grain_strength: 0.35,
@@ -84,6 +210,7 @@ const DEFAULT_PARAMS = {
     constant_planes: false,
     backend: "auto",
     enable_halation_gate: true,
+    optics_preset: "Modern Cinema (Clean)",
     diffusion_strength: 0.0,
     turbidity_strength: 0.75,
     halation_strength: 0.28,
@@ -97,7 +224,7 @@ const DEFAULT_PARAMS = {
     bloom_strength: 0.06,
     highlight_expansion: 0.65,
     pre_mtf_blur: 0.0,
-    gate_weave: 0.60,
+    gate_weave: 0.50,
     film_breath: 0.0,
     callier_factor: 0.20,
     scanner_acutance: 0.08,
@@ -693,13 +820,18 @@ function attachPreviewWidget(node) {
         }
     }
 
-    function computeOtherWidgetsHeight(domWidget) {
+    function computeVisibleWidgetsHeight(domWidget, curW) {
+        const rawAuto = node.computeSize?.([curW, 0]);
+        if (Array.isArray(rawAuto) && rawAuto[1] > 0) {
+            return Math.max(80, rawAuto[1] - state.previewHeight);
+        }
         let sum = 76; // node header + input/output slots + container padding
         if (!Array.isArray(node.widgets)) return sum;
-        const nodeW = node.size?.[0] || 320;
+        const nodeW = curW || node.size?.[0] || 320;
         for (const w of node.widgets) {
             if (!w || w === domWidget || w.hidden || w.options?.hidden) continue;
             if (w.type === "hidden") continue;
+            if (w.options?.advanced && !node.showAdvanced) continue;
             let h = 28;
             if (typeof w.computeSize === "function") {
                 const sz = w.computeSize(nodeW);
@@ -718,23 +850,34 @@ function attachPreviewWidget(node) {
     let domWidget = null;
 
     function applyPreviewHeight(targetH) {
-        const clamped = Math.max(MIN_EMPTY_HEIGHT, Math.round(targetH));
+        const clamped = Math.max(MIN_EMPTY_HEIGHT, Math.min(640, Math.round(targetH)));
         state.previewHeight = clamped;
         if (domWidget) {
             domWidget.computedHeight = clamped;
         }
     }
 
+    function computePreferredMediaHeight(curW) {
+        const minH = MIN_MEDIA_HEIGHT;
+        const maxH = Math.min(420, Math.round(curW * 0.95));
+        if (state.origWidth > 0 && state.origHeight > 0) {
+            const aspect = state.origWidth / state.origHeight;
+            const fitH = Math.round((curW - 16) / Math.max(aspect, 0.25)) + 26;
+            return Math.max(minH, Math.min(maxH, fitH));
+        }
+        return Math.max(minH, Math.min(maxH, DEFAULT_MEDIA_HEIGHT));
+    }
+
     function relayoutNodeSize(preferMediaHeight = false) {
         if (!domWidget) return;
         const curW = Math.max(300, node.size?.[0] || 340);
         const minH = state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT;
-        const otherH = computeOtherWidgetsHeight(domWidget);
+        const otherH = computeVisibleWidgetsHeight(domWidget, curW);
 
         let nextPreviewH = state.previewHeight;
         if (preferMediaHeight) {
             nextPreviewH = state.hasMedia
-                ? Math.max(minH, Math.min(540, Math.round(curW * 0.62)), DEFAULT_MEDIA_HEIGHT)
+                ? computePreferredMediaHeight(curW)
                 : MIN_EMPTY_HEIGHT;
         } else {
             nextPreviewH = Math.max(minH, state.previewHeight);
@@ -742,8 +885,8 @@ function attachPreviewWidget(node) {
         applyPreviewHeight(nextPreviewH);
 
         const autoSz = node.computeSize?.([curW, 0]);
-        const minTotalH = Math.max(otherH + state.previewHeight + 12, autoSz?.[1] || 0);
-        node.setSize?.([curW, minTotalH]);
+        const targetH = Math.max(otherH + state.previewHeight + 8, autoSz?.[1] || 0);
+        node.setSize?.([curW, targetH]);
         app.graph?.setDirtyCanvas?.(true, true);
     }
 
@@ -1157,8 +1300,12 @@ function attachPreviewWidget(node) {
             const oh = Number(resp.headers.get("X-FilmLab-Orig-Height") || 0);
             const cropBox = resp.headers.get("X-FilmLab-Crop-Box") || "";
             if (ow > 0 && oh > 0) {
+                const dimsChanged = ow !== state.origWidth || oh !== state.origHeight;
                 state.origWidth = ow;
                 state.origHeight = oh;
+                if (dimsChanged) {
+                    relayoutNodeSize(true);
+                }
             }
 
             const blob = await resp.blob();
@@ -1325,7 +1472,7 @@ function attachPreviewWidget(node) {
         state._ro = ro;
     }
 
-    // Hook widget callbacks for live preview + section toggle collapse/expand
+    // Hook widget callbacks for live preview + section toggle collapse/expand + optics_preset sync
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
             if (!w || w === domWidget || w.name === "filmlab_preview") continue;
@@ -1334,6 +1481,36 @@ function attachPreviewWidget(node) {
             w.callback = function (...args) {
                 const res = origCb?.apply(this, args);
                 if (!state.bulkUpdating) {
+                    if (w.name === "optics_preset") {
+                        const presetCfg = OPTICS_PRESETS[w.value];
+                        if (presetCfg && Object.keys(presetCfg).length > 0) {
+                            state.bulkUpdating = true;
+                            try {
+                                for (const [k, v] of Object.entries(presetCfg)) {
+                                    const targetW = node.widgets.find((cw) => cw?.name === k);
+                                    if (targetW) {
+                                        targetW.value = v;
+                                    }
+                                }
+                                app.graph?.setDirtyCanvas?.(true, true);
+                            } finally {
+                                state.bulkUpdating = false;
+                            }
+                            scheduleRefresh(20);
+                            return res;
+                        }
+                    } else if (OPTICS_PRESET_FIELDS.has(w.name)) {
+                        const presetW = node.widgets.find((cw) => cw?.name === "optics_preset");
+                        if (presetW && presetW.value !== "Custom (Manual)") {
+                            state.bulkUpdating = true;
+                            try {
+                                presetW.value = "Custom (Manual)";
+                                app.graph?.setDirtyCanvas?.(true, true);
+                            } finally {
+                                state.bulkUpdating = false;
+                            }
+                        }
+                    }
                     if (isToggle) {
                         syncSectionVisibility(false);
                     }
@@ -1348,9 +1525,10 @@ function attachPreviewWidget(node) {
     node.onResize = function (size) {
         const res = origOnResize?.apply(this, arguments);
         if (Array.isArray(size) && domWidget) {
+            const curW = Math.max(300, size[0] || node.size?.[0] || 340);
             const minH = state.hasMedia ? MIN_MEDIA_HEIGHT : MIN_EMPTY_HEIGHT;
-            const otherH = computeOtherWidgetsHeight(domWidget);
-            const avail = Math.max(minH, size[1] - otherH - 12);
+            const otherH = computeVisibleWidgetsHeight(domWidget, curW);
+            const avail = Math.max(minH, Math.min(size[1] - otherH - 8, 640));
             applyPreviewHeight(avail);
         }
         return res;

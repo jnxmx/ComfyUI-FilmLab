@@ -5,6 +5,7 @@ from .dispatch import (
     render_stochastic_grain,
     run_film_pipeline_streaming,
 )
+from .optics import OPTICS_PRESET_NAMES, OPTICS_PRESETS
 from .presets import (
     FILM_FORMATS,
     FILM_STOCK_PRESETS,
@@ -21,6 +22,8 @@ __all__ = [
     "FILM_FORMATS",
     "FILM_STOCK_PRESETS",
     "GRAIN_MODES",
+    "OPTICS_PRESETS",
+    "OPTICS_PRESET_NAMES",
     "QUALITY_PRESETS",
     "FilmStockPreset",
     "QualityPreset",

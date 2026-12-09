@@ -12,7 +12,7 @@ if __package__ and "." in __package__:
         detect_input_color_space,
     )
     from ..film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
-    from ..film_lab.optics import LENS_DIFFUSION_FILTERS
+    from ..film_lab.optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES
     from ..film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
@@ -29,7 +29,7 @@ else:
         detect_input_color_space,
     )
     from film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
-    from film_lab.optics import LENS_DIFFUSION_FILTERS
+    from film_lab.optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES
     from film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
@@ -60,8 +60,8 @@ class FilmLabEmulation:
                 "chunk_size": ("INT", {"default": 8, "min": 1, "max": 32, "advanced": True}),
                 # Section 1: Grain
                 "enable_grain": ("BOOLEAN", {"default": True, "label_on": "Grain: ON", "label_off": "Grain: OFF"}),
-                "grain_radius": ("FLOAT", {"default": 0.22, "min": 0.01, "max": 1.50, "step": 0.01}),
-                "grain_strength": ("FLOAT", {"default": 0.65, "min": 0.0, "max": 1.0, "step": 0.02}),
+                "grain_radius": ("FLOAT", {"default": 0.15, "min": 0.01, "max": 1.50, "step": 0.01}),
+                "grain_strength": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 1.0, "step": 0.02}),
                 "quality": (list(QUALITY_PRESETS.keys()), {"default": "balanced", "advanced": True}),
                 "grain_mode": (list(GRAIN_MODES), {"default": "dye_clouds", "advanced": True}),
                 "print_grain_strength": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 1.0, "step": 0.05, "advanced": True}),
@@ -75,6 +75,7 @@ class FilmLabEmulation:
                 "backend": (list(BACKENDS), {"default": "auto", "advanced": True}),
                 # Section 2: Optics, Halation & Gate
                 "enable_halation_gate": ("BOOLEAN", {"default": True, "label_on": "Optics & Halation: ON", "label_off": "Optics & Halation: OFF"}),
+                "optics_preset": (list(OPTICS_PRESET_NAMES), {"default": "Modern Cinema (Clean)"}),
                 "diffusion_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05}),
                 "turbidity_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 2.5, "step": 0.05}),
                 "halation_strength": ("FLOAT", {"default": 0.28, "min": 0.0, "max": 2.0, "step": 0.02}),
@@ -88,7 +89,7 @@ class FilmLabEmulation:
                 "bloom_strength": ("FLOAT", {"default": 0.06, "min": 0.0, "max": 1.0, "step": 0.02, "advanced": True}),
                 "highlight_expansion": ("FLOAT", {"default": 0.65, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
                 "pre_mtf_blur": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.05, "advanced": True}),
-                "gate_weave": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
+                "gate_weave": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
                 "film_breath": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
                 "callier_factor": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.05, "advanced": True}),
                 "scanner_acutance": ("FLOAT", {"default": 0.08, "min": 0.0, "max": 1.0, "step": 0.02, "advanced": True}),
@@ -126,8 +127,8 @@ class FilmLabEmulation:
         output_space: str = "sRGB",
         chunk_size: int = 8,
         enable_grain: bool = True,
-        grain_radius: float = 0.22,
-        grain_strength: float = 0.65,
+        grain_radius: float = 0.15,
+        grain_strength: float = 0.45,
         quality: str = "balanced",
         grain_mode: str = "dye_clouds",
         print_grain_strength: float = 0.35,
@@ -140,6 +141,7 @@ class FilmLabEmulation:
         constant_planes: bool = False,
         backend: str = "auto",
         enable_halation_gate: bool = True,
+        optics_preset: str = "Modern Cinema (Clean)",
         diffusion_strength: float = 0.0,
         turbidity_strength: float = 0.75,
         halation_strength: float = 0.28,
@@ -153,7 +155,7 @@ class FilmLabEmulation:
         bloom_strength: float = 0.06,
         highlight_expansion: float = 0.65,
         pre_mtf_blur: float = 0.0,
-        gate_weave: float = 0.60,
+        gate_weave: float = 0.50,
         film_breath: float = 0.0,
         callier_factor: float = 0.20,
         scanner_acutance: float = 0.08,
@@ -198,6 +200,7 @@ class FilmLabEmulation:
             print_grain_strength=print_grain_strength,
             cloud_softness=cloud_softness,
             color_correlation=color_correlation,
+            optics_preset=optics_preset,
             highlight_expansion=highlight_expansion,
             lens_diffusion_filter=lens_diffusion_filter,
             diffusion_strength=diffusion_strength,

@@ -26,6 +26,7 @@ from .color_srgb import (
 from .grain_reference import compute_cell_size, film_lab_grain_forward_pytorch
 from .grain_triton import HAS_TRITON, film_lab_grain_forward_triton
 from .optics import (
+    OPTICS_PRESETS,
     _separable_gaussian_blur,
     apply_callier_contrast,
     apply_film_breath,
@@ -48,10 +49,11 @@ from .presets import (
     build_qmc_offset_table,
     compute_campbell_area_factor,
     compute_lognormal_params,
+    get_film_format_spec,
     get_px_per_um,
     resolve_grain_radius,
 )
-from .spectral import apply_spectral_capture, apply_spectral_readout
+from .spectral import _soft_highlight_shoulder, apply_spectral_capture, apply_spectral_readout
 
 logger = logging.getLogger("ComfyUI-FilmLab")
 
@@ -262,12 +264,12 @@ def _run_grain_plane_kernel(
 
 def render_stochastic_grain(
     linear_bchw: torch.Tensor,
-    grain_radius: float = 0.22,
+    grain_radius: float = 0.15,
     grain_dev: float = 0.22,
     sigma_filter: float = 0.65,
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
-    grain_strength: float = 1.0,
+    grain_strength: float = 0.45,
     color_correlation: float = 0.68,
     dye_channel_mult: Tuple[float, float, float] = (1.0, 0.85, 1.20),
     film_format: str = "35mm 4-Perf",
@@ -293,11 +295,12 @@ def render_stochastic_grain(
         else float(sigma_filter)
     )
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
+    fmt_spec = get_film_format_spec(film_format)
     eff_rad = resolve_grain_radius(grain_radius, film_format, ref_w)
 
     # Selwyn's Granularity Law anti-undersampling floor (sigma_D proportional to r):
-    # keeps QMC sample rays overlapping grains cleanly when eff_rad < 0.24 px.
-    r_selwyn_floor = 0.24
+    # keeps QMC sample rays overlapping grains cleanly when eff_rad < 0.22 px.
+    r_selwyn_floor = 0.22
     if eff_rad < r_selwyn_floor:
         kernel_rad = r_selwyn_floor
         selwyn_atten = max(eff_rad / r_selwyn_floor, 0.0)
@@ -334,9 +337,11 @@ def render_stochastic_grain(
         )
         if eff_sigma > 1e-4:
             # Continuous optical scanner aperture PSF suppresses 1px QMC Nyquist white noise
-            sigma_recon = min(0.62 * eff_sigma, 0.65)
+            # and gently scales dye-cloud cluster size when moving up to 16mm / Super 8 gauges.
+            sigma_recon = min(0.62 * eff_sigma + 0.35 * max(eff_rad - 0.14, 0.0), 1.15)
+            sigma_comp = min(sigma_recon, 0.65)
             d_lum_s = _separable_gaussian_blur(luma_g - luma, sigma_recon) * math.sqrt(
-                1.0 + 3.2 * sigma_recon * sigma_recon
+                1.0 + 3.2 * sigma_comp * sigma_comp
             )
             luma_g = (luma + d_lum_s).clamp(0.0, 1.0)
         if c == 1:
@@ -436,8 +441,9 @@ def render_stochastic_grain(
             grained_base = (g_lum + w_chroma * d_chroma).clamp(0.0, 1.0)
 
     grain_delta = grained_base - u_base
-    if selwyn_atten < 1.0 - 1e-6:
-        grain_delta = grain_delta * selwyn_atten
+    grain_scale_amp = selwyn_atten * fmt_spec.grain_strength_mult
+    if abs(grain_scale_amp - 1.0) > 1e-6:
+        grain_delta = grain_delta * grain_scale_amp
     if sublayer_rolloff:
         # Silver-halide latent-image shadow toe threshold + slow-sublayer highlight rolloff
         toe_env = u_base / (u_base + 0.065)
@@ -473,13 +479,14 @@ def run_film_pipeline_streaming(
     illuminant_filter: str = "Auto (Stock Balanced)",
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
-    grain_radius: float = 0.22,
+    grain_radius: float = 0.15,
     grain_dev: float = 0.22,
     sigma_filter: float = 0.65,
-    grain_strength: float = 0.65,
+    grain_strength: float = 0.45,
     print_grain_strength: float = 0.35,
     cloud_softness: float = 1.0,
     color_correlation: float = 0.68,
+    optics_preset: str = "Custom (Manual)",
     highlight_expansion: float = 0.65,
     lens_diffusion_filter: str = "Black Pro-Mist",
     diffusion_strength: float = 0.0,
@@ -492,7 +499,7 @@ def run_film_pipeline_streaming(
     turbidity_strength: float = 0.75,
     veiling_glare: float = 0.60,
     pre_mtf_blur: float = 0.0,
-    gate_weave: float = 0.60,
+    gate_weave: float = 0.50,
     film_breath: float = 0.0,
     film_damage: float = 0.0,
     gate_overscan: float = 0.0,
@@ -548,9 +555,35 @@ def run_film_pipeline_streaming(
     stock: FilmStockPreset = FILM_STOCK_PRESETS.get(
         film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"]
     )
-    fmt_spec = FILM_FORMAT_SPECS.get(film_format, FILM_FORMAT_SPECS["35mm 4-Perf"])
+    fmt_spec = get_film_format_spec(film_format)
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
     px_per_um = get_px_per_um(film_format, ref_w)
+    # Apply optional named Optics preset without clobbering explicitly overridden kwargs
+    opt_cfg = OPTICS_PRESETS.get(optics_preset, {})
+    if opt_cfg and optics_preset != "Modern Cinema (Clean)":
+        _opt_def = OPTICS_PRESETS["Modern Cinema (Clean)"]
+
+        def _pick_opt(key: str, cur_val):
+            def_val = _opt_def[key]
+            if isinstance(def_val, str):
+                return str(opt_cfg[key]) if cur_val == def_val else cur_val
+            return float(opt_cfg[key]) if abs(float(cur_val) - float(def_val)) < 1e-6 else cur_val
+
+        lens_diffusion_filter = _pick_opt("lens_diffusion_filter", lens_diffusion_filter)
+        diffusion_strength = _pick_opt("diffusion_strength", diffusion_strength)
+        turbidity_strength = _pick_opt("turbidity_strength", turbidity_strength)
+        halation_strength = _pick_opt("halation_strength", halation_strength)
+        halation_radius = _pick_opt("halation_radius", halation_radius)
+        halation_aura = _pick_opt("halation_aura", halation_aura)
+        halation_threshold = _pick_opt("halation_threshold", halation_threshold)
+        bloom_strength = _pick_opt("bloom_strength", bloom_strength)
+        lens_vignette = _pick_opt("lens_vignette", lens_vignette)
+        veiling_glare = _pick_opt("veiling_glare", veiling_glare)
+        pre_mtf_blur = _pick_opt("pre_mtf_blur", pre_mtf_blur)
+        gate_weave = _pick_opt("gate_weave", gate_weave)
+        film_breath = _pick_opt("film_breath", film_breath)
+        film_damage = _pick_opt("film_damage", film_damage)
+        scanner_acutance = _pick_opt("scanner_acutance", scanner_acutance)
     # In FIT preview `ref_w == fw` (already downscaled); in 1:1 CROP `ref_w == orig_w` (native 1:1 pixels).
     # Therefore `px_per_um` and `res_scale = ref_w / 1920.0` are exact in Run, FIT, and 1:1 CROP!
     res_scale = max(float(ref_w) / 1920.0, 0.1)
@@ -829,6 +862,8 @@ def run_film_pipeline_streaming(
                             x_base = (x_pre_color * bw_w).sum(dim=1, keepdim=True).expand_as(x_pre_color)
                         else:
                             x_base = x_pre_color
+                        if not hdr_out_headroom:
+                            x_base = _soft_highlight_shoulder(x_base, knee=0.75, ceiling=0.998)
                         x_graded = x_base + float(color_strength) * (x_film_clean - x_base)
                         x = (x_graded + grain_delta).clamp(min=0.0)
                     else:

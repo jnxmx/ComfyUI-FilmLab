@@ -28,6 +28,7 @@ class FilmFormatSpec:
     grain_scale: Optional[float]
     weave_um: float
     veiling_glare: float
+    grain_strength_mult: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -76,13 +77,16 @@ class FilmStockPreset:
 
 
 FILM_FORMAT_SPECS: Dict[str, FilmFormatSpec] = {
-    "35mm 4-Perf": FilmFormatSpec("35mm 4-Perf", 24.89, 1.0, 3.0, 0.004),
-    "Super 16mm": FilmFormatSpec("Super 16mm", 12.52, 1.65, 5.5, 0.008),
-    "Super 8": FilmFormatSpec("Super 8", 5.79, 2.35, 10.5, 0.014),
-    "8mm": FilmFormatSpec("8mm", 4.50, 2.6, 14.0, 0.018),
-    "35mm VistaVision": FilmFormatSpec("35mm VistaVision", 36.00, 0.72, 2.2, 0.003),
-    "65mm IMAX": FilmFormatSpec("65mm IMAX", 70.41, 0.55, 1.5, 0.002),
-    "Custom (Pixels)": FilmFormatSpec("Custom (Pixels)", None, None, 3.0, 0.004),
+    "65mm IMAX": FilmFormatSpec("65mm IMAX", 70.41, 0.50, 1.5, 0.002, 0.78),
+    "35mm VistaVision": FilmFormatSpec("35mm VistaVision", 36.00, 0.78, 2.2, 0.003, 0.90),
+    "35mm 4-Perf": FilmFormatSpec("35mm 4-Perf", 24.89, 1.00, 3.0, 0.004, 1.00),
+    "Super 16mm": FilmFormatSpec("Super 16mm", 12.52, 1.85, 5.5, 0.008, 0.96),
+    "Super 8": FilmFormatSpec("Super 8", 5.79, 3.20, 10.5, 0.014, 1.18),
+    "Custom (Pixels)": FilmFormatSpec("Custom (Pixels)", None, None, 3.0, 0.004, 1.00),
+}
+
+LEGACY_FORMAT_ALIASES: Dict[str, str] = {
+    "8mm": "Super 8",
 }
 
 FILM_FORMATS: Dict[str, Optional[float]] = {
@@ -90,9 +94,15 @@ FILM_FORMATS: Dict[str, Optional[float]] = {
 }
 
 
+def get_film_format_spec(film_format: str) -> FilmFormatSpec:
+    """Resolve a film format string (including legacy aliases) to its physical spec."""
+    resolved = LEGACY_FORMAT_ALIASES.get(film_format, film_format)
+    return FILM_FORMAT_SPECS.get(resolved, FILM_FORMAT_SPECS["35mm 4-Perf"])
+
+
 def get_px_per_um(film_format: str, frame_width: int) -> float:
     """Return physical pixels per micrometer for a film gate width at `frame_width` px."""
-    spec = FILM_FORMAT_SPECS.get(film_format, FILM_FORMAT_SPECS["35mm 4-Perf"])
+    spec = get_film_format_spec(film_format)
     gate_mm = spec.gate_width_mm if spec.gate_width_mm is not None else 24.89
     return max(float(frame_width) / (1000.0 * gate_mm), 1e-4)
 
@@ -516,7 +526,7 @@ def resolve_grain_radius(
 ) -> float:
     """Scale grain radius proportionally to frame width unless Custom (Pixels) is chosen."""
     rad = max(float(grain_radius), 1e-4)
-    scale = FILM_FORMATS.get(film_format, None)
+    scale = get_film_format_spec(film_format).grain_scale
     if scale is None:
         return rad
     return max(rad * (float(frame_width) / reference_width) * scale, 1e-4)
