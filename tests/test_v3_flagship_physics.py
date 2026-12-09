@@ -467,8 +467,10 @@ def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():
     dark_bg = torch.full((1, 128, 128, 3), 0.05, dtype=torch.float32)
     dim_skin = torch.tensor([0.38, 0.35, 0.33], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 128, 128, 3).contiguous()
 
-    def _stats(patch: torch.Tensor):
-        out = run_film_pipeline_streaming(patch, reference_frame_width=1024, backend="pytorch", seed=42)
+    def _stats(patch: torch.Tensor, dither: str = "Off"):
+        out = run_film_pipeline_streaming(
+            patch, reference_frame_width=1024, backend="pytorch", seed=42, dither=dither
+        )
         r, g, b = out[0, ..., 0], out[0, ..., 1], out[0, ..., 2]
         y = 0.2126 * r + 0.7152 * g + 0.0722 * b
         yc = y - y.mean()
@@ -482,17 +484,19 @@ def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():
         lag1_c = (rg_pure[:, :-1] * rg_pure[:, 1:]).mean().item() / max(rg_pure.var().item(), 1e-12)
         return y_std, rg_std, rg_std / max(y_std, 1e-8), lag1_y, lag1_c
 
-    y_s_bg, rg_s_bg, c2l_bg, ly_bg, _ = _stats(dark_bg)
-    y_s_sk, rg_s_sk, c2l_sk, ly_sk, lc_sk = _stats(dim_skin)
+    y_s_bg, rg_s_bg, c2l_bg, ly_bg, _ = _stats(dark_bg, dither="Off")
+    _, rg_s_bg_dither, _, _, _ = _stats(dark_bg, dither="8-bit")
+    y_s_sk, rg_s_sk, c2l_sk, ly_sk, lc_sk = _stats(dim_skin, dither="Off")
 
     # Low-light skin: visible organic grain, restrained diffused dye chroma, clumped autocorrelation
-    assert y_s_sk > 0.012
+    assert y_s_sk > 0.0065
     assert c2l_sk < 0.38, f"Too much digital chromatic noise on skin: chroma/luma={c2l_sk:.2f}"
     assert ly_sk > 0.35, f"Luma grain lacks spatial clumping: lag1={ly_sk:.3f}"
     assert lc_sk > 0.65, f"Dye chroma clouds lack lateral diffusion: lag1_chroma={lc_sk:.3f}"
 
     # Deep shadow background: < 0.4 of one 8-bit code value, no rainbow noise, positive clumping
     assert rg_s_bg < 0.0015, f"Chromatic shadow speckles too high: rg_std={rg_s_bg:.4f}"
+    assert rg_s_bg_dither < 0.0015, f"Achromatic TPDF dither introduced chromatic speckles: rg_std={rg_s_bg_dither:.4f}"
     assert c2l_bg < 0.45, f"Too much chromatic shadow confetti: chroma/luma={c2l_bg:.2f}"
     assert ly_bg > 0.25, f"Shadow grain degenerated to white noise: lag1={ly_bg:.3f}"
 

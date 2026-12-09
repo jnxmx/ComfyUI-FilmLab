@@ -237,6 +237,21 @@ const OPTICS_PRESETS = {
 
 const OPTICS_PRESET_FIELDS = new Set(Object.keys(OPTICS_PRESETS["Modern Cinema (Clean)"]));
 
+const STOCK_GRAIN_PRESETS = {
+    "Clean (Grain Only)": { grain_radius: 0.11, grain_strength: 0.28, grain_dev: 0.20 },
+    "Kodak Vision3 500T": { grain_radius: 0.13, grain_strength: 0.32, grain_dev: 0.25 },
+    "CineStill 800T (Remjet Off)": { grain_radius: 0.15, grain_strength: 0.38, grain_dev: 0.28 },
+    "Kodak Vision3 250D": { grain_radius: 0.10, grain_strength: 0.26, grain_dev: 0.20 },
+    "Kodak Portra 400": { grain_radius: 0.11, grain_strength: 0.28, grain_dev: 0.22 },
+    "Kodak Ektar 100": { grain_radius: 0.07, grain_strength: 0.20, grain_dev: 0.15 },
+    "Kodak Gold 200": { grain_radius: 0.12, grain_strength: 0.28, grain_dev: 0.24 },
+    "Fujifilm Eterna 250D": { grain_radius: 0.10, grain_strength: 0.26, grain_dev: 0.20 },
+    "Kodak Ektachrome E100": { grain_radius: 0.08, grain_strength: 0.22, grain_dev: 0.15 },
+    "Fujichrome Velvia 50": { grain_radius: 0.06, grain_strength: 0.18, grain_dev: 0.12 },
+    "Kodak Tri-X 400 (B&W)": { grain_radius: 0.15, grain_strength: 0.38, grain_dev: 0.32 },
+    "Ilford HP5 Plus (B&W)": { grain_radius: 0.13, grain_strength: 0.34, grain_dev: 0.28 },
+};
+
 const DEFAULT_PARAMS = {
     film_format: "35mm 4-Perf",
     input_space: "Auto (Detect)",
@@ -244,8 +259,8 @@ const DEFAULT_PARAMS = {
     output_space: "sRGB",
     chunk_size: 8,
     enable_grain: true,
-    grain_radius: 0.15,
-    grain_strength: 0.45,
+    grain_radius: 0.13,
+    grain_strength: 0.32,
     quality: "balanced",
     grain_mode: "dye_clouds",
     print_grain_strength: 0.35,
@@ -1505,8 +1520,32 @@ function attachPreviewWidget(node) {
                 const fw = node.widgets?.find((cw) => cw?.name === field);
                 if (fw) state.lastOpticsSnapshot[field] = fw.value;
             }
+            const sw = node.widgets?.find((cw) => cw?.name === "film_stock");
+            state.lastFilmStock = sw ? sw.value : "Kodak Vision3 500T";
+            const fmtW = node.widgets?.find((cw) => cw?.name === "film_format");
+            state.lastFilmFormat = fmtW ? fmtW.value : "35mm 4-Perf";
         }
         snapshotOpticsWidgets();
+
+        function syncFilmStockGrainWidgets(stockName) {
+            const cfg = STOCK_GRAIN_PRESETS[stockName];
+            state.lastFilmStock = stockName;
+            if (!cfg || !Array.isArray(node.widgets)) return false;
+            state.bulkUpdating = true;
+            try {
+                for (const [k, v] of Object.entries(cfg)) {
+                    const targetW = node.widgets.find((cw) => cw?.name === k);
+                    if (targetW) {
+                        targetW.value = v;
+                    }
+                }
+                node.setDirtyCanvas?.(true, true);
+                app.graph?.setDirtyCanvas?.(true, true);
+            } finally {
+                state.bulkUpdating = false;
+            }
+            return true;
+        }
 
         function syncOpticsPresetWidgets(newPresetName) {
             const presetCfg = OPTICS_PRESETS[newPresetName];
@@ -1542,6 +1581,18 @@ function attachPreviewWidget(node) {
             if (state.lastSpaceKey !== curSpaceKey) {
                 state.lastSpaceKey = curSpaceKey;
                 updateHeaderVisuals();
+            }
+            const sw = node.widgets.find((cw) => cw?.name === "film_stock");
+            if (sw && sw.value !== state.lastFilmStock) {
+                syncFilmStockGrainWidgets(sw.value);
+                scheduleRefresh(20);
+                return;
+            }
+            const fmtW = node.widgets.find((cw) => cw?.name === "film_format");
+            if (fmtW && fmtW.value !== state.lastFilmFormat) {
+                state.lastFilmFormat = fmtW.value;
+                scheduleRefresh(20);
+                return;
             }
             const pw = node.widgets.find((cw) => cw?.name === "optics_preset");
             if (pw && pw.value !== state.lastOpticsPreset) {
@@ -1612,7 +1663,15 @@ function attachPreviewWidget(node) {
             w.callback = function (...args) {
                 const res = origCb?.apply(this, args);
                 if (!state.bulkUpdating) {
-                    if (w.name === "optics_preset") {
+                    if (w.name === "film_stock") {
+                        syncFilmStockGrainWidgets(w.value);
+                        scheduleRefresh(20);
+                        return res;
+                    } else if (w.name === "film_format") {
+                        state.lastFilmFormat = w.value;
+                        scheduleRefresh(20);
+                        return res;
+                    } else if (w.name === "optics_preset") {
                         syncOpticsPresetWidgets(w.value);
                         scheduleRefresh(20);
                         return res;

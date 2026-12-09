@@ -264,12 +264,12 @@ def _run_grain_plane_kernel(
 
 def render_stochastic_grain(
     linear_bchw: torch.Tensor,
-    grain_radius: float = 0.15,
+    grain_radius: float = 0.13,
     grain_dev: float = 0.22,
     sigma_filter: float = 0.65,
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
-    grain_strength: float = 0.45,
+    grain_strength: float = 0.32,
     color_correlation: float = 0.68,
     dye_channel_mult: Tuple[float, float, float] = (1.0, 0.85, 1.20),
     film_format: str = "35mm 4-Perf",
@@ -314,16 +314,14 @@ def render_stochastic_grain(
 
     def _run_luminance() -> torch.Tensor:
         if c == 1:
-            luma = u_base
+            carrier = u_base
         else:
-            luma = (
-                0.2126 * u_base[:, 0:1]
-                + 0.7152 * u_base[:, 1:2]
-                + 0.0722 * u_base[:, 2:3]
-            ).clamp(0.0, 1.0)
+            # Max-channel carrier prevents saturated primaries (red/blue) from dividing by
+            # low Rec.709 luma (0.2126*R / 0.0722*B) and exploding 3.5x-13.8x in amplitude.
+            carrier = u_base.amax(dim=1, keepdim=True).clamp(0.0, 1.0)
 
-        luma_g = _run_grain_plane_kernel(
-            luma,
+        carrier_g = _run_grain_plane_kernel(
+            carrier,
             rad=kernel_rad,
             dev=grain_dev,
             sigma_filter=eff_sigma,
@@ -340,14 +338,15 @@ def render_stochastic_grain(
             # and gently scales dye-cloud cluster size when moving up to 16mm / Super 8 gauges.
             sigma_recon = min(0.62 * eff_sigma + 0.35 * max(eff_rad - 0.14, 0.0), 1.15)
             sigma_comp = min(sigma_recon, 0.65)
-            d_lum_s = _separable_gaussian_blur(luma_g - luma, sigma_recon) * math.sqrt(
+            d_lum_s = _separable_gaussian_blur(carrier_g - carrier, sigma_recon) * math.sqrt(
                 1.0 + 3.2 * sigma_comp * sigma_comp
             )
-            luma_g = (luma + d_lum_s).clamp(0.0, 1.0)
+            carrier_g = (carrier + d_lum_s).clamp(0.0, 1.0)
         if c == 1:
-            return luma_g
-        ratio = torch.where(luma > 1e-4, luma_g / luma.clamp(min=1e-4), torch.ones_like(luma))
-        return torch.where(luma > 1e-4, (u_base * ratio).clamp(min=0.0), luma_g.expand_as(u_base))
+            return carrier_g
+        d_carrier = carrier_g - carrier
+        scale_c = torch.where(carrier > 1e-4, u_base / carrier.clamp(min=1e-4), torch.ones_like(u_base))
+        return (u_base + d_carrier * scale_c).clamp(0.0, 1.0)
 
     def _run_dye_clouds() -> torch.Tensor:
         if c != 3:
@@ -479,10 +478,10 @@ def run_film_pipeline_streaming(
     illuminant_filter: str = "Auto (Stock Balanced)",
     quality: str = "balanced",
     grain_mode: str = "dye_clouds",
-    grain_radius: float = 0.15,
+    grain_radius: float = 0.13,
     grain_dev: float = 0.22,
     sigma_filter: float = 0.65,
-    grain_strength: float = 0.45,
+    grain_strength: float = 0.32,
     print_grain_strength: float = 0.35,
     cloud_softness: float = 1.0,
     color_correlation: float = 0.68,

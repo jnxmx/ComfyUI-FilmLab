@@ -98,7 +98,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "grain_radius",
-                    default=0.15,
+                    default=0.13,
                     min=0.01,
                     max=1.50,
                     step=0.01,
@@ -106,7 +106,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "grain_strength",
-                    default=0.45,
+                    default=0.32,
                     min=0.0,
                     max=1.0,
                     step=0.02,
@@ -503,8 +503,8 @@ class FilmLabEmulationV3(io.ComfyNode):
         output_space="sRGB",
         chunk_size=8,
         enable_grain=True,
-        grain_radius=0.15,
-        grain_strength=0.45,
+        grain_radius=0.13,
+        grain_strength=0.32,
         quality="balanced",
         grain_mode="dye_clouds",
         print_grain_strength=0.35,

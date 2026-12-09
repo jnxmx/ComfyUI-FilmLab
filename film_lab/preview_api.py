@@ -170,7 +170,7 @@ def render_preview_tensor(
         eff_in_space = detect_input_color_space(patch) if input_space == "Auto (Detect)" else input_space
         eff_out_space = eff_in_space if (not raw_out_space or raw_out_space == "Match Input") else raw_out_space
         film_format = str(p.get("film_format", "35mm 4-Perf"))
-        grain_radius = float(p.get("grain_radius", 0.15))
+        grain_radius = float(p.get("grain_radius", 0.13))
         if film_format == "Custom (Pixels)":
             grain_radius = max(0.005, grain_radius * rad_scale)
 
@@ -208,7 +208,7 @@ def render_preview_tensor(
                 grain_radius=grain_radius,
                 grain_dev=float(p.get("grain_dev", 0.22)),
                 sigma_filter=float(p.get("sigma_filter", 0.65)),
-                grain_strength=float(p.get("grain_strength", 0.45)),
+                grain_strength=float(p.get("grain_strength", 0.32)),
                 print_grain_strength=float(p.get("print_grain_strength", 0.35)),
                 cloud_softness=float(p.get("cloud_softness", 1.0)),
                 color_correlation=float(p.get("color_correlation", 0.68)),

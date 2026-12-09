@@ -112,7 +112,7 @@ def test_film_format_cleanup_and_monotonic_grain_calibration():
     ), f"Non-monotonic grain RMS across formats: {stats}"
 
     rms_35 = stats["35mm 4-Perf"][0]
-    assert 3.5 / 255.0 <= rms_35 <= 6.5 / 255.0, f"35mm 4-Perf default RMS out of range: {rms_35 * 255:.2f}/255"
+    assert 2.0 / 255.0 <= rms_35 <= 4.8 / 255.0, f"35mm 4-Perf default RMS out of range: {rms_35 * 255:.2f}/255"
     assert stats["Super 8"][1] > stats["35mm 4-Perf"][1] > 0.22, f"Grain spatial size broken: {stats}"
 
 
@@ -215,3 +215,69 @@ def test_clean_grain_only_matches_film_stock_shadow_and_midtone_scaling():
     assert clean_dark < 2.5, f"Clean (Grain Only) dark shadow grain amplified too hard: {clean_dark:.2f}/255"
     ratio = clean_mid / max(v3_mid, 1e-4)
     assert 0.65 <= ratio <= 1.35, f"Clean vs Vision3 500T midtone grain mismatch: {clean_mid:.2f} vs {v3_mid:.2f} ({ratio:.2f}x)"
+
+
+def test_saturated_primary_grain_does_not_explode():
+    """Saturated reds/blues must not exceed ~1.35x neutral midtone grain amplitude."""
+    colors = {
+        "mid_gray": [0.45, 0.45, 0.45],
+        "red_petal": [0.71, 0.01, 0.03],
+        "blue_sky": [0.08, 0.22, 0.80],
+    }
+    res = {}
+    for name, col in colors.items():
+        patch = torch.tensor(col, dtype=torch.float32).view(1, 1, 1, 3).expand(1, 64, 64, 3).contiguous()
+        c0 = run_film_pipeline_streaming(
+            patch,
+            film_format="35mm 4-Perf",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            film_stock="Kodak Vision3 500T",
+            reference_frame_width=1920,
+            dither="Off",
+            backend="pytorch",
+        )
+        cg = run_film_pipeline_streaming(
+            patch,
+            film_format="35mm 4-Perf",
+            enable_grain=True,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            film_stock="Kodak Vision3 500T",
+            grain_radius=0.13,
+            grain_strength=0.32,
+            reference_frame_width=1920,
+            dither="Off",
+            backend="pytorch",
+            seed=42,
+        )
+        d = (cg[:, 8:-8, 8:-8, :] - c0[:, 8:-8, 8:-8, :]) * 255.0
+        y_d = 0.2126 * d[0, ..., 0] + 0.7152 * d[0, ..., 1] + 0.0722 * d[0, ..., 2]
+        res[name] = (
+            d[0, ..., 0].std().item(),
+            d[0, ..., 1].std().item(),
+            d[0, ..., 2].std().item(),
+            y_d.std().item(),
+        )
+
+    y_mid = res["mid_gray"][3]
+    r_red = res["red_petal"][0]
+    b_blue = res["blue_sky"][2]
+    assert r_red < 6.0, f"Red petal R_std exploded: {r_red:.2f}/255"
+    assert r_red <= 1.35 * y_mid, f"Red petal grain {r_red:.2f} exceeded 1.35x mid_gray {y_mid:.2f}"
+    assert b_blue <= 1.35 * y_mid, f"Blue sky grain {b_blue:.2f} exceeded 1.35x mid_gray {y_mid:.2f}"
+
+
+def test_all_film_stocks_have_calibrated_grain_defaults():
+    """All 12 film stocks expose calibrated radius/strength presets ordered monotonically by ISO speed."""
+    for name, stock in FILM_STOCK_PRESETS.items():
+        assert 0.04 <= stock.default_radius <= 0.18, f"{name} radius out of range: {stock.default_radius}"
+        assert 0.15 <= stock.default_strength <= 0.45, f"{name} strength out of range: {stock.default_strength}"
+
+    velvia = FILM_STOCK_PRESETS["Fujichrome Velvia 50"]
+    v250d = FILM_STOCK_PRESETS["Kodak Vision3 250D"]
+    v500t = FILM_STOCK_PRESETS["Kodak Vision3 500T"]
+    cs800t = FILM_STOCK_PRESETS["CineStill 800T (Remjet Off)"]
+    assert velvia.default_radius < v250d.default_radius < v500t.default_radius < cs800t.default_radius
+    assert velvia.default_strength < v250d.default_strength < v500t.default_strength < cs800t.default_strength
