@@ -891,12 +891,16 @@ def run_film_pipeline_streaming(
                                 backend=backend,
                                 reference_frame_width=ref_w,
                                 cloud_kappa=eff_kappa,
-                                sublayer_rolloff=False,
+                                sublayer_rolloff=True,
                             )
                             x = torch.expm1(u_hdr_g.clamp(min=0.0) * log_hdr_scale)
                         else:
-                            x = render_stochastic_grain(
-                                x,
+                            # Render Clean/color-disabled grain in perceptual sRGB density space so
+                            # linear->sRGB gamma never amplifies deep-shadow grain by ~12.9x.
+                            x_sdr = from_linear(x.clamp(0.0, 1.0), "sRGB")
+                            spec_ex = (x - 1.0).clamp(min=0.0)
+                            u_sdr_g = render_stochastic_grain(
+                                x_sdr,
                                 grain_radius=eff_radius,
                                 grain_dev=grain_dev,
                                 sigma_filter=sigma_filter,
@@ -913,8 +917,9 @@ def run_film_pipeline_streaming(
                                 backend=backend,
                                 reference_frame_width=ref_w,
                                 cloud_kappa=eff_kappa,
-                                sublayer_rolloff=False,
+                                sublayer_rolloff=True,
                             )
+                            x = to_linear(u_sdr_g.clamp(0.0, 1.0), "sRGB") + spec_ex
                 # Stage 7: Film Damage (Dust/Lint/Scratches), Scanner Acutance, Gate Overscan & Output Encode
                 if enable_halation_gate and float(film_damage) > 1e-5:
                     x = apply_film_damage(x, film_damage, px_per_um=px_per_um, seed=seed, frame_offset=start)

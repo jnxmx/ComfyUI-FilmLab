@@ -195,3 +195,23 @@ def test_preview_respects_optics_preset_even_when_sliders_at_default():
     halo_modern = prev_modern[:, 14:20, 24:40, 0].mean().item()
     halo_neon = prev_neon[:, 14:20, 24:40, 0].mean().item()
     assert halo_neon > halo_modern + 0.05, f"Preview ignored optics_preset halation ({halo_neon:.4f} vs {halo_modern:.4f})"
+
+
+def test_clean_grain_only_matches_film_stock_shadow_and_midtone_scaling():
+    """Clean (Grain Only) runs in perceptual density space with sublayer rolloff so shadows aren't 5x louder."""
+    dark = torch.full((1, 80, 80, 3), 0.05, dtype=torch.float32)
+    mid = torch.full((1, 80, 80, 3), 0.50, dtype=torch.float32)
+
+    clean_dark = run_film_pipeline_streaming(
+        dark, film_stock="Clean (Grain Only)", quality="fast", backend="pytorch", reference_frame_width=1010, dither="Off"
+    )[:, 12:-12, 12:-12, :].std().item() * 255.0
+    clean_mid = run_film_pipeline_streaming(
+        mid, film_stock="Clean (Grain Only)", quality="fast", backend="pytorch", reference_frame_width=1010, dither="Off"
+    )[:, 12:-12, 12:-12, :].std().item() * 255.0
+    v3_mid = run_film_pipeline_streaming(
+        mid, film_stock="Kodak Vision3 500T", quality="fast", backend="pytorch", reference_frame_width=1010, dither="Off"
+    )[:, 12:-12, 12:-12, :].std().item() * 255.0
+
+    assert clean_dark < 2.5, f"Clean (Grain Only) dark shadow grain amplified too hard: {clean_dark:.2f}/255"
+    ratio = clean_mid / max(v3_mid, 1e-4)
+    assert 0.65 <= ratio <= 1.35, f"Clean vs Vision3 500T midtone grain mismatch: {clean_mid:.2f} vs {v3_mid:.2f} ({ratio:.2f}x)"
