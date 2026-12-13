@@ -200,3 +200,16 @@ def test_web_subdir_modules_do_not_use_broken_scripts_imports():
         text = js_file.read_text(encoding="utf-8")
         assert "scripts/app.js" not in text, f"{js_file.name} imports scripts/app.js"
         assert "scripts/api.js" not in text, f"{js_file.name} imports scripts/api.js"
+
+
+def test_preview_nan_sanitization_and_gpu_render_lock():
+    """_tensor_to_png_bytes sanitizes NaN/Inf cleanly and GPU route serialization lock exists."""
+    from film_lab import preview_api
+
+    assert hasattr(preview_api, "_GPU_RENDER_LOCK")
+    bad = torch.tensor(
+        [[[[float("nan"), float("inf"), float("-inf")], [0.2, 0.5, 0.8]]]],
+        dtype=torch.float32,
+    )
+    png_bytes = preview_api._tensor_to_png_bytes(bad)
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")

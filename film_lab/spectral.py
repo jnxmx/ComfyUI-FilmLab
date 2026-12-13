@@ -581,15 +581,15 @@ def evaluate_spectral_readout_exact(
     if "3513" in readout_mode:
         print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.90, 2.86, 1.78
         print_mat = ((0.93, 0.02, 0.05), (-0.04, 1.11, -0.07), (-0.01, 0.05, 0.96))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.065, 0.035, 0.055), (-0.065, 0.035, 0.055), 0.0005
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.065, 0.035, 0.055), (-0.065, 0.035, 0.055), 0.0
     elif "Endura" in readout_mode or "RA-4" in readout_mode:
         print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 2.82, 2.76, 2.15
         print_mat = ((1.03, 0.00, -0.03), (0.00, 1.01, -0.01), (-0.02, -0.01, 1.03))
-        sh_tint_p, hi_tint_p, sh_lift_p = (0.01, 0.00, -0.01), (0.03, 0.01, -0.03), 0.0018
+        sh_tint_p, hi_tint_p, sh_lift_p = (0.01, 0.00, -0.01), (0.03, 0.01, -0.03), 0.0
     else:
         print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 3.06, 2.96, 1.82
         print_mat = ((1.02, -0.02, 0.00), (-0.01, 1.02, -0.01), (-0.02, 0.01, 1.01))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.055, 0.020, 0.065), (0.045, 0.010, -0.055), 0.0008
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.055, 0.020, 0.065), (0.045, 0.010, -0.055), 0.0
 
     w_print = _narrowband_scanner_weights(wl, scanner_kind="Direct")
     w_obs = _observer_weights(wl)

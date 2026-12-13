@@ -38,6 +38,7 @@ logger = logging.getLogger("ComfyUI-FilmLab")
 
 _ROUTES_REGISTERED = False
 _CACHE_LOCK = threading.Lock()
+_GPU_RENDER_LOCK = threading.Lock()
 _SOURCE_CACHE: "OrderedDict[str, torch.Tensor]" = OrderedDict()
 _TENSOR_CACHE: "OrderedDict[str, torch.Tensor]" = OrderedDict()
 _MAX_CACHE_ITEMS = 8
@@ -441,7 +442,7 @@ def render_option_gallery(
         ]
 
     if field_name == "film_format":
-        g_strength = max(float(p.get("grain_strength", 0.32)), 0.34)
+        g_strength = max(float(p.get("grain_strength", 0.32)), 0.36)
         return [
             _render_grain_crop_item(
                 crop_patch,
@@ -810,7 +811,7 @@ def _encode_png_stdlib(width: int, height: int, rgb_bytes: bytes) -> bytes:
 
 
 def _tensor_to_png_bytes(tensor_bhwc: torch.Tensor) -> bytes:
-    rgb0 = tensor_bhwc[0].float()
+    rgb0 = torch.nan_to_num(tensor_bhwc[0].float(), nan=0.0, posinf=1.0, neginf=0.0)
     if rgb0.numel() > 0 and float(rgb0.max().item()) > 1.05:
         tm = rgb0.clamp(min=0.0)
         tm = tm / (1.0 + 0.35 * tm)
@@ -956,19 +957,20 @@ def register_preview_routes() -> None:
                 bypass = bool(payload.get("bypass", False))
 
                 def _work() -> Tuple[bytes, Tuple[int, int], Tuple[int, int, int, int]]:
-                    src_tensor = _load_source_image(source)
-                    prev_tensor, orig_hw, crop_box = render_preview_tensor(
-                        src_tensor,
-                        node_class=node_class,
-                        params=params,
-                        mode=mode,
-                        cx=cx,
-                        cy=cy,
-                        crop_size=crop_size,
-                        max_fit_size=max_fit_size,
-                        bypass=bypass,
-                    )
-                    return _tensor_to_png_bytes(prev_tensor), orig_hw, crop_box
+                    with _GPU_RENDER_LOCK:
+                        src_tensor = _load_source_image(source)
+                        prev_tensor, orig_hw, crop_box = render_preview_tensor(
+                            src_tensor,
+                            node_class=node_class,
+                            params=params,
+                            mode=mode,
+                            cx=cx,
+                            cy=cy,
+                            crop_size=crop_size,
+                            max_fit_size=max_fit_size,
+                            bypass=bypass,
+                        )
+                        return _tensor_to_png_bytes(prev_tensor), orig_hw, crop_box
 
                 png_bytes, (oh, ow), (x0, y0, x1, y1) = await asyncio.to_thread(_work)
                 return web.Response(
@@ -994,8 +996,9 @@ def register_preview_routes() -> None:
                 thumb_width = int(payload.get("thumb_width", 192))
 
                 def _work():
-                    src_tensor = _load_source_image(source)
-                    return render_stock_gallery(src_tensor, params=params, thumb_width=thumb_width)
+                    with _GPU_RENDER_LOCK:
+                        src_tensor = _load_source_image(source)
+                        return render_stock_gallery(src_tensor, params=params, thumb_width=thumb_width)
 
                 stocks = await asyncio.to_thread(_work)
                 return web.json_response({"stocks": stocks}, headers={"Cache-Control": "no-store"})
@@ -1013,8 +1016,9 @@ def register_preview_routes() -> None:
                 thumb_width = int(payload.get("thumb_width", 192))
 
                 def _work():
-                    src_tensor = _load_source_image(source)
-                    return render_option_gallery(src_tensor, field_name=field, params=params, thumb_width=thumb_width)
+                    with _GPU_RENDER_LOCK:
+                        src_tensor = _load_source_image(source)
+                        return render_option_gallery(src_tensor, field_name=field, params=params, thumb_width=thumb_width)
 
                 items = await asyncio.to_thread(_work)
                 return web.json_response({"field": field, "items": items}, headers={"Cache-Control": "no-store"})

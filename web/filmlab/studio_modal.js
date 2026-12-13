@@ -675,6 +675,7 @@ export function openFullscreenStudio(node, state, actions) {
     });
     fsFetchBtn.addEventListener("click", async (ev) => {
         await actions.fetchUpstream(Boolean(ev.shiftKey));
+        pickerThumbs.clear();
         syncAllControls();
         renderFsPreview();
     });

@@ -13,6 +13,8 @@ import torch
 
 from .chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
 from .color_srgb import (
+    _from_perceptual,
+    _to_perceptual,
     apply_stock_hue_response,
     apply_stock_zonal_tint,
     apply_subtractive_saturation,
@@ -58,6 +60,7 @@ from .presets import (
     get_px_per_um,
     resolve_grain_radius,
 )
+from .print_media import apply_optical_print_medium, is_print_readout
 from .spectral import _soft_highlight_shoulder, apply_spectral_capture, apply_spectral_readout
 
 logger = logging.getLogger("ComfyUI-FilmLab")
@@ -781,7 +784,8 @@ def run_film_pipeline_streaming(
                     else:
                         u_dens_grained = u_dens_clean
 
-                    is_print_medium = ("Print" in readout_mode) or ("Paper" in readout_mode)
+                    is_print_medium = is_print_readout(readout_mode)
+                    neg_readout_mode = "Scanner (Direct)" if is_print_medium else readout_mode
                     # Callier Q-factor for collimated optical scanners (boosted on Frontier SP-3000)
                     base_callier = 0.22 if "Frontier" in readout_mode else 0.0
                     eff_callier = base_callier + (float(callier_factor) if enable_halation_gate else 0.0)
@@ -821,45 +825,53 @@ def run_film_pipeline_streaming(
                         y = apply_stock_zonal_tint(y, stock, black_lift_offset=black_lift_offset)
                         return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
 
+                    def _apply_paired_or_split(
+                        fn: Callable[[torch.Tensor], torch.Tensor],
+                        first: torch.Tensor,
+                        second: torch.Tensor,
+                        max_elems: int = 16_000_000,
+                    ) -> Tuple[torch.Tensor, torch.Tensor]:
+                        """Batch two tensors to amortize kernel overhead while bounding 4K VRAM peak."""
+                        if first.numel() <= max_elems:
+                            return fn(torch.cat([first, second], dim=0)).chunk(2, dim=0)
+                        return fn(first), fn(second)
+
                     if has_grain:
-                        # Batch clean and grained Beer-Lambert density-to-light lookups when chunk is <=16M elements
-                        # (below ~1.5GB peak at 4K), keeping sequential path for massive 4K frames.
-                        if u_dens_clean.numel() <= 16_000_000:
-                            y_both_lut = apply_spectral_readout(
-                                torch.cat([u_dens_clean, u_dens_grained], dim=0),
+                        y_clean_lut, y_grain_lut = _apply_paired_or_split(
+                            lambda dens: apply_spectral_readout(
+                                dens,
                                 stock,
-                                readout_mode=readout_mode,
+                                readout_mode=neg_readout_mode,
                                 warmth=warmth,
                                 printer_lights=p_lights,
                                 bleach_bypass=bleach_bypass,
                                 hdr_headroom=hdr_out_headroom,
+                            ),
+                            u_dens_clean,
+                            u_dens_grained,
+                        )
+                        x_neg_clean = _finalize_stock_color(y_clean_lut)
+                        if is_print_medium:
+                            x_neg_grain = (x_neg_clean + (y_grain_lut - y_clean_lut)).clamp(min=0.0)
+                            x_film_clean, x_film_grain = _apply_paired_or_split(
+                                lambda img_t: apply_optical_print_medium(
+                                    img_t,
+                                    readout_mode,
+                                    bleach_bypass=bleach_bypass,
+                                    hdr_headroom=hdr_out_headroom,
+                                    is_bw=stock.bw,
+                                ),
+                                x_neg_clean,
+                                x_neg_grain,
                             )
-                            y_clean_lut, y_grain_lut = y_both_lut.chunk(2, dim=0)
+                            grain_delta = x_film_grain - x_film_clean
                         else:
-                            y_clean_lut = apply_spectral_readout(
-                                u_dens_clean,
-                                stock,
-                                readout_mode=readout_mode,
-                                warmth=warmth,
-                                printer_lights=p_lights,
-                                bleach_bypass=bleach_bypass,
-                                hdr_headroom=hdr_out_headroom,
-                            )
-                            y_grain_lut = apply_spectral_readout(
-                                u_dens_grained,
-                                stock,
-                                readout_mode=readout_mode,
-                                warmth=warmth,
-                                printer_lights=p_lights,
-                                bleach_bypass=bleach_bypass,
-                                hdr_headroom=hdr_out_headroom,
-                            )
-                        x_film_clean = _finalize_stock_color(y_clean_lut)
-                        grain_delta = y_grain_lut - y_clean_lut
+                            x_film_clean = x_neg_clean
+                            grain_delta = y_grain_lut - y_clean_lut
                         if is_print_medium and float(print_grain_strength) > 1e-5:
                             print_rad = max(0.08, eff_radius * 0.48)
                             print_s = min(1.0, float(grain_strength) * float(print_grain_strength) * 0.50)
-                            y_macro = _separable_gaussian_blur(y_clean_lut.clamp(0.0, 1.0), 1.0)
+                            y_macro = _separable_gaussian_blur(x_film_clean.clamp(0.0, 1.0), 1.0)
                             y_p_grained = render_stochastic_grain(
                                 y_macro,
                                 grain_radius=print_rad,
@@ -885,13 +897,21 @@ def run_film_pipeline_streaming(
                         y_clean_lut = apply_spectral_readout(
                             u_dens_clean,
                             stock,
-                            readout_mode=readout_mode,
+                            readout_mode=neg_readout_mode,
                             warmth=warmth,
                             printer_lights=p_lights,
                             bleach_bypass=bleach_bypass,
                             hdr_headroom=hdr_out_headroom,
                         )
                         x_film_clean = _finalize_stock_color(y_clean_lut)
+                        if is_print_medium:
+                            x_film_clean = apply_optical_print_medium(
+                                x_film_clean,
+                                readout_mode,
+                                bleach_bypass=bleach_bypass,
+                                hdr_headroom=hdr_out_headroom,
+                                is_bw=stock.bw,
+                            )
                         grain_delta = 0.0
 
                     if abs(float(color_strength) - 1.0) > 1e-5:
@@ -904,7 +924,10 @@ def run_film_pipeline_streaming(
                             x_base = compress_rgb_gamut(
                                 _soft_highlight_shoulder(x_base, knee=0.72, ceiling=0.996)
                             )
-                        x_graded = x_base + float(color_strength) * (x_film_clean - x_base)
+                        # Blend in perceptual space so color_strength < 1.0 never injects linear fog into deep print blacks
+                        s_base = _to_perceptual(x_base)
+                        s_film = _to_perceptual(x_film_clean)
+                        x_graded = _from_perceptual(s_base + float(color_strength) * (s_film - s_base))
                         x = (x_graded + grain_delta).clamp(min=0.0)
                     else:
                         x = (x_film_clean + grain_delta).clamp(min=0.0)

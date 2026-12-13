@@ -522,3 +522,90 @@ def test_dehancer_grounded_stock_colorimetry_and_neutral_invariance():
         backend="pytorch",
     )
     assert (clean - portrait_sw).abs().max().item() < 1e-5
+
+
+def test_print_media_deepen_shadows_vs_scanner_direct():
+    """Optical print media crush negative base+fog into deeper shadows and higher contrast than flat Scanner (Direct)."""
+    ramp = torch.zeros((1, 8, 24, 3), dtype=torch.float32)
+    ramp[:, :, 0:8, :] = 0.06   # Deep shadow / sweater
+    ramp[:, :, 8:16, :] = 0.22  # Dark background
+    ramp[:, :, 16:24, :] = 0.78  # Upper midtone highlight
+
+    pairs = (
+        ("Kodak Ultramax 400", "Kodak Endura Paper (RA-4)"),
+        ("Fujifilm Eterna 500T", "Fuji 3513 Print"),
+        ("Kodak Vision3 500T", "Kodak 2383 Print"),
+    )
+    for stock_name, print_mode in pairs:
+        for cs in (0.85, 1.0):
+            base = run_film_pipeline_streaming(
+                ramp,
+                film_stock=stock_name,
+                readout_mode="Scanner (Direct)",
+                enable_grain=False,
+                enable_halation_gate=False,
+                enable_film_color=True,
+                color_strength=cs,
+                dither="Off",
+                backend="pytorch",
+            )
+            printed = run_film_pipeline_streaming(
+                ramp,
+                film_stock=stock_name,
+                readout_mode=print_mode,
+                enable_grain=False,
+                enable_halation_gate=False,
+                enable_film_color=True,
+                color_strength=cs,
+                dither="Off",
+                backend="pytorch",
+            )
+            sh_base = base[:, :, 2:6, :].mean().item()
+            sh_print = printed[:, :, 2:6, :].mean().item()
+            bg_base = base[:, :, 10:14, :].mean().item()
+            bg_print = printed[:, :, 10:14, :].mean().item()
+            hi_print = printed[:, :, 18:22, :].mean().item()
+            hi_base = base[:, :, 18:22, :].mean().item()
+            assert sh_print < sh_base - 0.012, f"{stock_name}+{print_mode} (cs={cs}): shadow {sh_print:.3f} not deeper than {sh_base:.3f}"
+            assert bg_print < bg_base - 0.018, f"{stock_name}+{print_mode} (cs={cs}): dark bg {bg_print:.3f} not deeper than {bg_base:.3f}"
+            assert (hi_print - sh_print) > (hi_base - sh_base), f"{stock_name}+{print_mode} (cs={cs}): print did not increase contrast"
+
+
+def test_print_media_preserve_bw_achromaticity():
+    """B&W negatives printed onto color print stocks/papers stay strictly monochrome."""
+    img = torch.linspace(0.05, 0.95, 12, dtype=torch.float32).view(1, 1, 12, 1).expand(1, 8, 12, 3).contiguous()
+    for pm in ("Fuji 3513 Print", "Kodak 2383 Print", "Kodak Endura Paper (RA-4)"):
+        out = run_film_pipeline_streaming(
+            img,
+            film_stock="Kodak Tri-X 400 (B&W)",
+            readout_mode=pm,
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=1.0,
+            dither="Off",
+            backend="pytorch",
+        )
+        spread = (out.amax(dim=-1) - out.amin(dim=-1)).max().item()
+        assert spread < 1e-4, f"{pm} introduced color cast on B&W print: spread={spread:.6f}"
+
+
+def test_print_media_hdr_headroom_monotonic():
+    """Output in Linear preserves strictly monotonic >1.0 HDR highlight headroom for all print media."""
+    hdr = torch.tensor([0.5, 1.5, 3.2, 6.0], dtype=torch.float32).view(1, 1, 4, 1).expand(1, 4, 4, 3).contiguous()
+    for pm in ("Fuji 3513 Print", "Kodak 2383 Print", "Kodak Endura Paper (RA-4)"):
+        out = run_film_pipeline_streaming(
+            hdr,
+            film_stock="Kodak Vision3 500T",
+            readout_mode=pm,
+            input_space="Linear",
+            output_space="Linear",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=1.0,
+            dither="Off",
+            backend="pytorch",
+        )
+        vals = [out[0, 2, i, :].mean().item() for i in range(4)]
+        assert 1.0 < vals[1] < vals[2] < vals[3], f"{pm} HDR headroom not monotonic >1.0: {vals}"
