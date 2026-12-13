@@ -1,4 +1,4 @@
-import { api } from "../../scripts/api.js";
+import { getApi } from "./runtime.js";
 import { PICKER_DEFS } from "./constants.js";
 
 function getSourceKey(source) {
@@ -200,7 +200,7 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
             cache.set(key, hit);
             return hit;
         }
-        const resp = await api.fetchApi("/filmlab/option_gallery", {
+        const resp = await getApi().fetchApi("/filmlab/option_gallery", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ field, source, params, thumb_width: thumbWidth }),

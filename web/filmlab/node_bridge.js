@@ -1,5 +1,4 @@
-import { app } from "../../scripts/app.js";
-import { api } from "../../scripts/api.js";
+import { getApi, getApp } from "./runtime.js";
 import {
     ADVANCED_WIDGET_NAMES,
     DEFAULT_NODE_WIDTH,
@@ -84,6 +83,7 @@ function mediaElementToDataUrl(el) {
 }
 
 function extractMediaFromNode(upNode, onAsyncReady) {
+    const app = getApp();
     const nodeOut = app.nodeOutputs?.[String(upNode.id)];
     for (const key of ["filmlab_preview", "images", "gifs", "videos"]) {
         if (nodeOut?.[key]?.length) {
@@ -146,6 +146,7 @@ function extractMediaFromNode(upNode, onAsyncReady) {
 }
 
 export function getMediaInputLinks(node) {
+    const app = getApp();
     if (!node?.inputs?.length || !app.graph?.links) return [];
     const links = [];
     for (const inp of node.inputs) {
@@ -158,6 +159,7 @@ export function getMediaInputLinks(node) {
 }
 
 export function resolveUpstreamSource(node, onAsyncReady) {
+    const app = getApp();
     if (!node || !app.graph) return null;
     const visited = new Set([node.id]);
     const queue = [];
@@ -180,6 +182,7 @@ export function resolveUpstreamSource(node, onAsyncReady) {
 }
 
 export function collectUpstreamNodeIds(node) {
+    const app = getApp();
     const ids = new Set();
     if (!node || !app.graph) return ids;
     const queue = [];
@@ -247,6 +250,8 @@ function writeWidgetValue(node, w, value, fireCallback = true) {
 export function attachFilmLabNode(node) {
     if (node._filmlabAttached) return;
     node._filmlabAttached = true;
+    const app = getApp();
+    const api = getApi();
     ensureStudioStyles();
 
     node.properties = node.properties || {};
@@ -755,4 +760,9 @@ export function attachFilmLabNode(node) {
     relayoutNodeSize(true);
     syncSectionVisibility();
     updateStatusBar();
+    setTimeout(() => {
+        relayoutNodeSize(true);
+        syncSectionVisibility();
+        updateStatusBar();
+    }, 80);
 }

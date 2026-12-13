@@ -183,3 +183,20 @@ def test_load_source_image_blocks_path_traversal(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="Invalid source path"):
         _load_source_image({"filename": "../etc/passwd", "type": "input"})
+
+
+def test_web_subdir_modules_do_not_use_broken_scripts_imports():
+    """Modules inside web/filmlab/ must never import ../../scripts/* (resolves to 404 /extensions/scripts/* in ComfyUI)."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    entry = (root / "web" / "filmlab_preview.js").read_text(encoding="utf-8")
+    assert '../../scripts/app.js' in entry
+    assert '../../scripts/api.js' in entry
+
+    sub_files = sorted((root / "web" / "filmlab").glob("*.js"))
+    assert len(sub_files) >= 5
+    for js_file in sub_files:
+        text = js_file.read_text(encoding="utf-8")
+        assert "scripts/app.js" not in text, f"{js_file.name} imports scripts/app.js"
+        assert "scripts/api.js" not in text, f"{js_file.name} imports scripts/api.js"

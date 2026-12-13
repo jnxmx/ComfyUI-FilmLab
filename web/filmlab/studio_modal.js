@@ -1,4 +1,4 @@
-import { api } from "../../scripts/api.js";
+import { getApi } from "./runtime.js";
 import { DEFAULT_PARAMS, OPTICS_PRESET_FIELDS, PICKER_DEFS, STOCK_GRAIN_FIELDS, STUDIO_COLUMNS } from "./constants.js";
 import { createGalleryController, createSegmentedEnumControl } from "./studio_gallery.js";
 import { ensureStudioStyles } from "./studio_styles.js";
@@ -533,7 +533,7 @@ export function openFullscreenStudio(node, state, actions) {
         const cropSize = Math.min(960, Math.max(420, Math.round(Math.min(rect.width || 800, rect.height || 600))));
         const params = actions.buildPreviewParams(source);
         try {
-            const resp = await api.fetchApi("/filmlab/preview", {
+            const resp = await getApi().fetchApi("/filmlab/preview", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({

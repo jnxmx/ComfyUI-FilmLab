@@ -1,7 +1,10 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { TARGET_NODES } from "./filmlab/constants.js";
+import { setComfyRuntime } from "./filmlab/runtime.js";
 import { attachFilmLabNode, collectUpstreamNodeIds } from "./filmlab/node_bridge.js";
+
+setComfyRuntime({ app, api });
 
 app.registerExtension({
     name: "ComfyUI.FilmLab.LivePreview",
