@@ -349,3 +349,27 @@ def test_hdr_to_sdr_shadow_midtone_parity_and_headroom():
         enable_film_color=True,
     )
     assert hdr_lin_out.max().item() > 1.20, f"Linear HDR headroom lost: {hdr_lin_out.max().item():.4f}"
+
+
+def test_reversal_velvia_no_neon_clipping_or_shadow_crush():
+    """Reversal slide readout preserves shadow/highlight ramp and vibrant colors without neon clipping."""
+    sh_img = torch.full((1, 16, 16, 3), 0.15, dtype=torch.float32)
+    hi_img = torch.full((1, 16, 16, 3), 0.85, dtype=torch.float32)
+    orange_img = torch.tensor([214.0 / 255.0, 126.0 / 255.0, 44.0 / 255.0], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 16, 16, 3).contiguous()
+    for stock_name in ("Fujichrome Velvia 50", "Kodak Ektachrome E100", "Fujichrome Provia 100F"):
+        kw = dict(
+            film_stock=stock_name,
+            readout_mode="Scanner (Direct)",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=1.0,
+            dither="Off",
+            backend="pytorch",
+        )
+        sh = float(run_film_pipeline_streaming(sh_img, **kw)[0, 8, 8, :].mean())
+        hi = float(run_film_pipeline_streaming(hi_img, **kw)[0, 8, 8, :].mean())
+        r_o, g_o, b_o = run_film_pipeline_streaming(orange_img, **kw)[0, 8, 8, :].tolist()
+        assert sh >= 0.095, f"{stock_name} crushed 15% shadow: {sh:.4f}"
+        assert hi <= 0.94, f"{stock_name} clipped 85% highlight: {hi:.4f}"
+        assert r_o < 0.985 and g_o > 0.28 and b_o > 0.09, f"{stock_name} neon-clipped Orange: {[r_o, g_o, b_o]}"

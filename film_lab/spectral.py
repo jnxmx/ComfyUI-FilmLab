@@ -224,11 +224,11 @@ def _cmy_dye_absorption(dye_set: str, wl: torch.Tensor) -> torch.Tensor:
     and Kodak Endura RA-4 reflective photographic paper.
     """
     if dye_set == "print_2383":
-        eps_c = _skew_gauss(wl, 650.0, 36.0, 34.0) + 0.08 * _gauss(wl, 530.0, 28.0) + 0.04 * _gauss(wl, 445.0, 24.0)
+        eps_c = _skew_gauss(wl, 636.0, 38.0, 34.0) + 0.08 * _gauss(wl, 530.0, 28.0) + 0.04 * _gauss(wl, 445.0, 24.0)
         eps_m = _skew_gauss(wl, 546.0, 28.0, 26.0) + 0.09 * _gauss(wl, 440.0, 26.0) + 0.02 * _gauss(wl, 650.0, 24.0)
         eps_y = _skew_gauss(wl, 442.0, 28.0, 28.0) + 0.06 * _gauss(wl, 522.0, 24.0)
     elif dye_set == "print_3513":
-        eps_c = _skew_gauss(wl, 646.0, 35.0, 34.0) + 0.09 * _gauss(wl, 526.0, 28.0) + 0.03 * _gauss(wl, 445.0, 22.0)
+        eps_c = _skew_gauss(wl, 634.0, 38.0, 34.0) + 0.09 * _gauss(wl, 526.0, 28.0) + 0.03 * _gauss(wl, 445.0, 22.0)
         eps_m = _skew_gauss(wl, 548.0, 28.0, 27.0) + 0.08 * _gauss(wl, 442.0, 25.0) + 0.03 * _gauss(wl, 655.0, 24.0)
         eps_y = _skew_gauss(wl, 445.0, 28.0, 28.0) + 0.05 * _gauss(wl, 520.0, 22.0)
     elif dye_set == "print_endura":
@@ -536,7 +536,7 @@ def evaluate_spectral_readout_exact(
             trans_rev = torch.pow(10.0, -d_wl_rev.clamp(0.0, 6.0))
             rev_ref = (trans_ref @ w_scan.t()).clamp(min=1e-6)
             rel_d = torch.log10(((trans_rev @ w_scan.t()).clamp(min=1e-6)) / rev_ref) + trim_scan
-            slope_rev = 1.12 * (1.0 + 0.18 * bb)
+            slope_rev = 0.96 * (1.0 + 0.18 * bb)
             out = 0.18 * torch.pow(10.0, (rel_d * slope_rev).clamp(-4.0, rev_exp_cap))
 
             d_rev0 = d_min_t + d_span
@@ -579,17 +579,17 @@ def evaluate_spectral_readout_exact(
 
     # Mode B: Two-stage Negative -> Cinema Print Stock (Kodak 2383 / Fuji 3513) or RA-4 Paper (Endura)
     if "3513" in readout_mode:
-        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.86, 2.84, 1.78
-        print_mat = ((0.96, 0.01, 0.03), (-0.03, 1.08, -0.05), (-0.01, 0.04, 0.97))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.06, 0.04, 0.06), (-0.03, 0.015, 0.035), 0.0004
+        print_dye_set, contrast, dmax_p, d_match_p = "print_3513", 2.90, 2.86, 1.78
+        print_mat = ((0.93, 0.02, 0.05), (-0.04, 1.11, -0.07), (-0.01, 0.05, 0.96))
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.065, 0.035, 0.055), (-0.065, 0.035, 0.055), 0.0005
     elif "Endura" in readout_mode or "RA-4" in readout_mode:
         print_dye_set, contrast, dmax_p, d_match_p = "print_endura", 2.82, 2.76, 2.15
         print_mat = ((1.03, 0.00, -0.03), (0.00, 1.01, -0.01), (-0.02, -0.01, 1.03))
         sh_tint_p, hi_tint_p, sh_lift_p = (0.01, 0.00, -0.01), (0.03, 0.01, -0.03), 0.0018
     else:
         print_dye_set, contrast, dmax_p, d_match_p = "print_2383", 3.06, 2.96, 1.82
-        print_mat = ((1.05, -0.04, -0.01), (-0.02, 1.03, -0.01), (-0.04, -0.01, 1.05))
-        sh_tint_p, hi_tint_p, sh_lift_p = (-0.05, 0.02, 0.06), (0.04, 0.008, -0.055), 0.0004
+        print_mat = ((1.02, -0.02, 0.00), (-0.01, 1.02, -0.01), (-0.02, 0.01, 1.01))
+        sh_tint_p, hi_tint_p, sh_lift_p = (-0.055, 0.020, 0.065), (0.045, 0.010, -0.055), 0.0008
 
     w_print = _narrowband_scanner_weights(wl, scanner_kind="Direct")
     w_obs = _observer_weights(wl)
