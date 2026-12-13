@@ -14,6 +14,7 @@ from functools import lru_cache
 from typing import Dict, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from .color_srgb import REC709_TO_XYZ, _apply_3x3
 from .presets import FilmStockPreset
@@ -178,16 +179,28 @@ def _stock_spectral_sensitivity(profile_name: str, wl: torch.Tensor) -> torch.Te
     """
     params: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float]] = {
         "vision3_500t": ((636.0, 19.0, 18.0), (542.0, 20.0, 18.0), (452.0, 19.0, 18.0), 0.34),
+        "vision3_50d": ((633.0, 18.0, 17.0), (543.0, 19.0, 18.0), (454.0, 18.0, 17.0), 0.35),
+        "vision3_200t": ((635.0, 19.0, 18.0), (542.0, 19.0, 18.0), (453.0, 19.0, 18.0), 0.34),
         "cinestill_800t": ((642.0, 20.0, 18.0), (539.0, 21.0, 18.0), (450.0, 19.0, 18.0), 0.30),
+        "cinestill_50d": ((635.0, 18.0, 17.0), (542.0, 19.0, 18.0), (453.0, 18.0, 17.0), 0.34),
         "vision3_250d": ((632.0, 19.0, 18.0), (543.0, 20.0, 18.0), (454.0, 19.0, 18.0), 0.34),
+        "portra_160": ((627.0, 19.0, 18.0), (544.0, 19.0, 18.0), (455.0, 18.0, 18.0), 0.36),
         "portra_400": ((628.0, 20.0, 18.0), (544.0, 20.0, 19.0), (455.0, 19.0, 18.0), 0.36),
+        "portra_800": ((631.0, 20.0, 19.0), (543.0, 20.0, 19.0), (453.0, 19.0, 18.0), 0.34),
         "ektar_100": ((638.0, 17.0, 16.0), (540.0, 18.0, 17.0), (451.0, 17.0, 16.0), 0.42),
         "gold_200": ((629.0, 20.0, 19.0), (546.0, 20.0, 19.0), (454.0, 19.0, 18.0), 0.28),
+        "ultramax_400": ((631.0, 20.0, 19.0), (545.0, 20.0, 19.0), (453.0, 19.0, 18.0), 0.30),
         "eterna_250d": ((636.0, 19.0, 18.0), (534.0, 21.0, 18.0), (453.0, 19.0, 18.0), 0.36),
+        "eterna_500t": ((637.0, 19.0, 18.0), (535.0, 21.0, 18.0), (452.0, 19.0, 18.0), 0.36),
+        "pro_400h": ((633.0, 19.0, 18.0), (536.0, 20.0, 18.0), (454.0, 19.0, 18.0), 0.38),
+        "superia_400": ((635.0, 19.0, 18.0), (535.0, 20.0, 18.0), (452.0, 19.0, 18.0), 0.38),
         "ektachrome_e100": ((634.0, 17.0, 16.0), (540.0, 17.0, 17.0), (452.0, 16.0, 16.0), 0.38),
+        "provia_100f": ((635.0, 16.0, 16.0), (539.0, 17.0, 17.0), (452.0, 16.0, 16.0), 0.40),
         "velvia_50": ((638.0, 15.0, 15.0), (538.0, 16.0, 16.0), (450.0, 15.0, 15.0), 0.44),
         "trix_400": ((610.0, 48.0, 36.0), (540.0, 52.0, 48.0), (460.0, 44.0, 44.0), 0.0),
+        "double_x_5222": ((612.0, 46.0, 36.0), (542.0, 50.0, 46.0), (462.0, 42.0, 42.0), 0.0),
         "hp5_plus": ((605.0, 46.0, 38.0), (542.0, 50.0, 48.0), (462.0, 44.0, 44.0), 0.0),
+        "delta_100": ((608.0, 45.0, 36.0), (541.0, 48.0, 46.0), (460.0, 42.0, 42.0), 0.0),
     }
     p_r, p_g, p_b, notch = params.get(profile_name, params["vision3_500t"])
     s_r = _skew_gauss(wl, *p_r)
@@ -398,7 +411,7 @@ def _soft_highlight_shoulder(y: torch.Tensor, knee: float = 0.58, ceiling: float
 def _default_orange_mask_for_profile(stock_profile: str, is_reversal: bool, is_bw: bool) -> float:
     if is_reversal or is_bw:
         return 0.0
-    if any(k in stock_profile for k in ("portra", "ektar", "gold")):
+    if any(k in stock_profile for k in ("portra", "ektar", "gold", "ultramax", "pro_400h", "superia")):
         return 0.34
     return 0.26
 
@@ -438,8 +451,8 @@ def evaluate_spectral_readout_exact(
         or ("Noritsu" in readout_mode)
         or is_reversal
     )
-    shoulder_knee = 1.20 if hdr_headroom else 0.75
-    shoulder_ceil = 12.0 if hdr_headroom else 0.998
+    shoulder_knee = 1.20 if hdr_headroom else 0.72
+    shoulder_ceil = 12.0 if hdr_headroom else 0.996
 
     def _apply_readout_split_and_matrix(
         vals: torch.Tensor,
@@ -657,63 +670,40 @@ def _build_readout_lut_3d(
     return torch.log1p(vals.clamp(min=0.0)).view(lut_size, lut_size, lut_size, 3).contiguous()
 
 
-def apply_tetrahedral_lut_3d(
-    u_bchw: torch.Tensor,
-    lut_nnn3: torch.Tensor,
+@lru_cache(maxsize=64)
+def _build_readout_lut_vol(
+    stock_profile: str,
+    is_reversal: bool,
+    is_bw: bool,
+    readout_mode: str,
+    dmin: Tuple[float, float, float],
+    dmax: Tuple[float, float, float],
+    warmth_q: float,
+    printer_lights_q: Tuple[float, float, float],
+    bleach_q: float,
+    orange_mask_q: float,
+    lut_size: int,
+    hdr_headroom: bool,
+    device_type: str,
+    device_index: int,
 ) -> torch.Tensor:
-    """Exact 6-tetrahedra 3D LUT interpolation on [B, 3, H, W] in [0, 1] -> [B, 3, H, W]."""
-    b, _, h, w = u_bchw.shape
-    n = lut_nnn3.shape[0]
-    lut = lut_nnn3.to(device=u_bchw.device, dtype=torch.float32)
-    lut_flat = lut.view(-1, 3)
-
-    u = u_bchw.float().clamp(0.0, 1.0)
-    r = u[:, 0].reshape(-1) * (n - 1)
-    g = u[:, 1].reshape(-1) * (n - 1)
-    bl = u[:, 2].reshape(-1) * (n - 1)
-
-    r0 = torch.floor(r).to(torch.int64).clamp(0, n - 2)
-    g0 = torch.floor(g).to(torch.int64).clamp(0, n - 2)
-    b0 = torch.floor(bl).to(torch.int64).clamp(0, n - 2)
-    r1 = r0 + 1
-    g1 = g0 + 1
-    b1 = b0 + 1
-
-    fr = (r - r0.float()).unsqueeze(-1)
-    fg = (g - g0.float()).unsqueeze(-1)
-    fb = (bl - b0.float()).unsqueeze(-1)
-
-    stride_r = n * n
-    stride_g = n
-
-    def _gather(ri: torch.Tensor, gi: torch.Tensor, bi: torch.Tensor) -> torch.Tensor:
-        return lut_flat[ri * stride_r + gi * stride_g + bi]
-
-    c000 = _gather(r0, g0, b0)
-    c111 = _gather(r1, g1, b1)
-    c100 = _gather(r1, g0, b0)
-    c010 = _gather(r0, g1, b0)
-    c001 = _gather(r0, g0, b1)
-    c110 = _gather(r1, g1, b0)
-    c101 = _gather(r1, g0, b1)
-    c011 = _gather(r0, g1, b1)
-
-    fr_ge_fg = fr >= fg
-    fg_ge_fb = fg >= fb
-    fr_ge_fb = fr >= fb
-
-    t1 = c000 + fr * (c100 - c000) + fg * (c110 - c100) + fb * (c111 - c110)
-    t2 = c000 + fr * (c100 - c000) + fb * (c101 - c100) + fg * (c111 - c101)
-    t3 = c000 + fb * (c001 - c000) + fr * (c101 - c001) + fg * (c111 - c101)
-    t4 = c000 + fg * (c010 - c000) + fr * (c110 - c010) + fb * (c111 - c110)
-    t5 = c000 + fg * (c010 - c000) + fb * (c011 - c010) + fr * (c111 - c011)
-    t6 = c000 + fb * (c001 - c000) + fg * (c011 - c001) + fr * (c111 - c011)
-
-    res_r_ge_g = torch.where(fg_ge_fb, t1, torch.where(fr_ge_fb, t2, t3))
-    res_g_gt_r = torch.where(fr_ge_fb, t4, torch.where(fg_ge_fb, t5, t6))
-    out = torch.where(fr_ge_fg, res_r_ge_g, res_g_gt_r)
-
-    return out.view(b, h, w, 3).permute(0, 3, 1, 2).contiguous()
+    lut = _build_readout_lut_3d(
+        stock_profile=stock_profile,
+        is_reversal=is_reversal,
+        is_bw=is_bw,
+        readout_mode=readout_mode,
+        dmin=dmin,
+        dmax=dmax,
+        warmth_q=warmth_q,
+        printer_lights_q=printer_lights_q,
+        bleach_q=bleach_q,
+        orange_mask_q=orange_mask_q,
+        lut_size=lut_size,
+        hdr_headroom=hdr_headroom,
+    )
+    dev = torch.device(device_type, device_index) if device_type == "cuda" else torch.device(device_type)
+    # 5D grid_sample layout: [1, C=3, D=R, H=G, W=B]
+    return lut.permute(3, 0, 1, 2).unsqueeze(0).to(device=dev, dtype=torch.float32).contiguous()
 
 
 def apply_spectral_readout(
@@ -730,7 +720,8 @@ def apply_spectral_readout(
     pl_q = tuple(round(float(v), 2) for v in printer_lights)
     bb_q = round(min(max(float(bleach_bypass), 0.0), 1.0), 3)
     mask_q = round(min(max(float(stock.orange_mask_strength), 0.0), 1.0), 3)
-    lut = _build_readout_lut_3d(
+    dev_idx = u_density_bchw.device.index if u_density_bchw.device.index is not None else 0
+    vol = _build_readout_lut_vol(
         stock_profile=stock.spectral_profile,
         is_reversal=stock.is_reversal,
         is_bw=stock.bw,
@@ -743,5 +734,18 @@ def apply_spectral_readout(
         orange_mask_q=mask_q,
         lut_size=49,
         hdr_headroom=bool(hdr_headroom),
+        device_type=u_density_bchw.device.type,
+        device_index=dev_idx,
     )
-    return torch.expm1(apply_tetrahedral_lut_3d(u_density_bchw, lut)).clamp(min=0.0)
+    b = u_density_bchw.shape[0]
+    u = u_density_bchw.float().clamp(0.0, 1.0)
+    # CRITICAL: F.grid_sample expects (x=W=B, y=H=G, z=D=R)
+    grid = u.flip(1).permute(0, 2, 3, 1).mul(2.0).sub_(1.0).unsqueeze(1)
+    log_y = F.grid_sample(
+        vol.expand(b, -1, -1, -1, -1),
+        grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    ).squeeze(2)
+    return torch.expm1(log_y).clamp_(min=0.0)

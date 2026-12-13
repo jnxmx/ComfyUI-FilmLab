@@ -200,17 +200,18 @@ def test_celluloid_video_chunking_equivalence():
 
 
 def test_all_12_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyPatch):
-    """Ensure 12 distinct stocks + 6 readouts are valid and schemas default to Auto input / sRGB output without gate_overscan."""
-    assert len(FILM_STOCK_PRESETS) == 12
+    """Ensure 24 distinct stocks + 6 readouts are valid, output node flags are set, and collapsed UI stays concise."""
+    assert len(FILM_STOCK_PRESETS) == 24
     assert len(READOUT_MODES) == 6
     assert len(ILLUMINANT_FILTERS) == 5
 
     # Check V1 schema
+    assert getattr(FilmLabEmulation, "OUTPUT_NODE", False) is True
     v1_req = FilmLabEmulation.INPUT_TYPES()["required"]
     v1_primary = [k for k, v in v1_req.items() if not (v[1] if len(v) > 1 else {}).get("advanced", False)]
     v1_adv = [k for k, v in v1_req.items() if (v[1] if len(v) > 1 else {}).get("advanced", False)]
-    assert 16 <= len(v1_primary) <= 24
-    assert len(v1_adv) >= 20
+    assert 11 <= len(v1_primary) <= 20
+    assert len(v1_adv) >= 24
     assert v1_req["output_space"][1]["default"] == "sRGB"
 
     # Check V3 schema
@@ -219,20 +220,21 @@ def test_all_12_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyP
     v3_mod = importlib.import_module("nodes.v3_nodes")
     try:
         schema = v3_mod.V3_NODES[0].define_schema()
+        assert getattr(schema, "is_output_node", False) is True
         v3_adv = [inp["id"] for inp in schema.inputs if inp.get("advanced", False)]
         v3_primary = [inp["id"] for inp in schema.inputs if not inp.get("advanced", False)]
         assert "exposure_ev" in v3_primary
-        assert "push_pull" in v3_primary
-        assert "bleach_bypass" in v3_primary
-        assert "diffusion_strength" in v3_primary
-        assert "film_damage" in v3_primary
+        assert "warmth" in v3_primary
+        assert "color_strength" in v3_primary
+        assert "halation_strength" in v3_primary
+        assert "lens_vignette" in v3_primary
         assert "output_space" in v1_primary
         assert "output_space" in v3_primary
-        assert "printer_red" in v3_adv
-        assert "illuminant_filter" in v3_adv
+        for adv_key in ("push_pull", "bleach_bypass", "diffusion_strength", "turbidity_strength", "film_damage", "printer_red", "illuminant_filter", "print_grain_strength"):
+            assert adv_key in v3_adv
+            assert adv_key in v1_adv
         assert "gate_overscan" not in v3_adv and "gate_overscan" not in v3_primary
         assert "gate_overscan" not in v1_req
-        assert "print_grain_strength" in v3_adv
         input_space_schema = next(inp for inp in schema.inputs if inp["id"] == "input_space")
         output_space_schema = next(inp for inp in schema.inputs if inp["id"] == "output_space")
         assert input_space_schema["default"] == "Auto (Detect)"

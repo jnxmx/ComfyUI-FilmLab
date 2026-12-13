@@ -16,12 +16,14 @@ from .color_srgb import (
     apply_subtractive_saturation,
     apply_tpdf_dither,
     compress_highlights,
+    compress_rgb_gamut,
     detect_input_color_space,
     expand_highlights,
     from_linear,
     is_scene_referred,
     is_unbounded_linear,
     to_linear,
+    tone_map_hdr_to_sdr,
 )
 from .grain_reference import compute_cell_size, film_lab_grain_forward_pytorch
 from .grain_triton import HAS_TRITON, film_lab_grain_forward_triton
@@ -543,7 +545,7 @@ def run_film_pipeline_streaming(
     compute_device = _get_compute_device(orig_device)
 
     eff_in_space = (
-        detect_input_color_space(images_bhwc, video_color_space=video_color_space)
+        detect_input_color_space(images_bhwc[:1], video_color_space=video_color_space)
         if input_space == "Auto (Detect)"
         else input_space
     )
@@ -707,7 +709,8 @@ def run_film_pipeline_streaming(
 
                 # Stage 4, 5 & 6: Spectral Capture -> H&D -> Lab Push/Pull & DIR -> Grain -> Print/Scan
                 if use_physical_color:
-                    x_pre_color = x
+                    need_blend_base = abs(float(color_strength) - 1.0) > 1e-5
+                    x_pre_color = x if need_blend_base else None
                     e_emulsion = apply_spectral_capture(x, stock, illuminant_filter=illuminant_filter)
                     u_dens_clean = exposure_to_normalized_density(
                         e_emulsion,
@@ -759,8 +762,14 @@ def run_film_pipeline_streaming(
                     base_callier = 0.22 if "Frontier" in readout_mode else 0.0
                     eff_callier = base_callier + (float(callier_factor) if enable_halation_gate else 0.0)
                     if (not is_print_medium) and eff_callier > 1e-5:
-                        u_dens_clean = apply_callier_contrast(u_dens_clean, eff_callier)
-                        u_dens_grained = apply_callier_contrast(u_dens_grained, eff_callier)
+                        if has_grain:
+                            c_both = apply_callier_contrast(
+                                torch.cat([u_dens_clean, u_dens_grained], dim=0), eff_callier
+                            )
+                            u_dens_clean, u_dens_grained = c_both.chunk(2, dim=0)
+                        else:
+                            u_dens_clean = apply_callier_contrast(u_dens_clean, eff_callier)
+                            u_dens_grained = u_dens_clean
 
                     # Optical printer lens MTF mildly softens coarse negative grain before printing
                     if is_print_medium and has_grain:
@@ -800,32 +809,42 @@ def run_film_pipeline_streaming(
                         eff_lift = stock.black_lift + float(black_lift_offset)
                         if abs(eff_lift) > 1e-5:
                             y = y * (1.0 - eff_lift) + eff_lift
-                        return y.clamp(min=0.0)
-
-                    y_clean_lut = apply_spectral_readout(
-                        u_dens_clean,
-                        stock,
-                        readout_mode=readout_mode,
-                        warmth=warmth,
-                        printer_lights=p_lights,
-                        bleach_bypass=bleach_bypass,
-                        hdr_headroom=hdr_out_headroom,
-                    )
-                    x_film_clean = _finalize_stock_color(y_clean_lut)
+                        return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
 
                     if has_grain:
-                        # Compute physical Beer-Lambert density-to-light grain delta directly
-                        # before nonlinear subtractive saturation so log chroma stretching never
-                        # amplifies per-pixel RGB grain into digital colored sensor noise.
-                        y_grain_lut = apply_spectral_readout(
-                            u_dens_grained,
-                            stock,
-                            readout_mode=readout_mode,
-                            warmth=warmth,
-                            printer_lights=p_lights,
-                            bleach_bypass=bleach_bypass,
-                            hdr_headroom=hdr_out_headroom,
-                        )
+                        # Batch clean and grained Beer-Lambert density-to-light lookups when chunk is <=16M elements
+                        # (below ~1.5GB peak at 4K), keeping sequential path for massive 4K frames.
+                        if u_dens_clean.numel() <= 16_000_000:
+                            y_both_lut = apply_spectral_readout(
+                                torch.cat([u_dens_clean, u_dens_grained], dim=0),
+                                stock,
+                                readout_mode=readout_mode,
+                                warmth=warmth,
+                                printer_lights=p_lights,
+                                bleach_bypass=bleach_bypass,
+                                hdr_headroom=hdr_out_headroom,
+                            )
+                            y_clean_lut, y_grain_lut = y_both_lut.chunk(2, dim=0)
+                        else:
+                            y_clean_lut = apply_spectral_readout(
+                                u_dens_clean,
+                                stock,
+                                readout_mode=readout_mode,
+                                warmth=warmth,
+                                printer_lights=p_lights,
+                                bleach_bypass=bleach_bypass,
+                                hdr_headroom=hdr_out_headroom,
+                            )
+                            y_grain_lut = apply_spectral_readout(
+                                u_dens_grained,
+                                stock,
+                                readout_mode=readout_mode,
+                                warmth=warmth,
+                                printer_lights=p_lights,
+                                bleach_bypass=bleach_bypass,
+                                hdr_headroom=hdr_out_headroom,
+                            )
+                        x_film_clean = _finalize_stock_color(y_clean_lut)
                         grain_delta = y_grain_lut - y_clean_lut
                         if is_print_medium and float(print_grain_strength) > 1e-5:
                             print_rad = max(0.08, eff_radius * 0.48)
@@ -853,6 +872,16 @@ def run_film_pipeline_streaming(
                             )
                             grain_delta = grain_delta + (y_p_grained - y_macro)
                     else:
+                        y_clean_lut = apply_spectral_readout(
+                            u_dens_clean,
+                            stock,
+                            readout_mode=readout_mode,
+                            warmth=warmth,
+                            printer_lights=p_lights,
+                            bleach_bypass=bleach_bypass,
+                            hdr_headroom=hdr_out_headroom,
+                        )
+                        x_film_clean = _finalize_stock_color(y_clean_lut)
                         grain_delta = 0.0
 
                     if abs(float(color_strength) - 1.0) > 1e-5:
@@ -862,7 +891,9 @@ def run_film_pipeline_streaming(
                         else:
                             x_base = x_pre_color
                         if not hdr_out_headroom:
-                            x_base = _soft_highlight_shoulder(x_base, knee=0.75, ceiling=0.998)
+                            x_base = compress_rgb_gamut(
+                                _soft_highlight_shoulder(x_base, knee=0.72, ceiling=0.996)
+                            )
                         x_graded = x_base + float(color_strength) * (x_film_clean - x_base)
                         x = (x_graded + grain_delta).clamp(min=0.0)
                     else:
@@ -928,6 +959,15 @@ def run_film_pipeline_streaming(
                     x = apply_gate_overscan(x, gate_overscan, film_format=film_format)
                 if eff_hi_exp > 1e-6 and not use_physical_color:
                     x = compress_highlights(x, eff_hi_exp)
+                if not hdr_out_headroom:
+                    if use_physical_color:
+                        x = compress_rgb_gamut(x)
+                    elif eff_hi_exp > 1e-6:
+                        x = compress_rgb_gamut(x)
+                    elif is_scene_referred(eff_in_space):
+                        x = tone_map_hdr_to_sdr(x, knee=0.58, ceiling=0.985)
+                    elif enable_halation_gate or enable_grain:
+                        x = compress_rgb_gamut(x)
 
                 x = from_linear(x, eff_out_space)
                 if enable_film_color and not unbounded_out:

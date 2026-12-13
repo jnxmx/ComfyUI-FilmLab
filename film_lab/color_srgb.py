@@ -276,6 +276,50 @@ class HDRLogC3TransferProfile(ARRILogC3TransferProfile):
 
     name = "HDR LogC3"
 
+    def to_linear(self, encoded: torch.Tensor) -> torch.Tensor:
+        return super().to_linear(encoded.clamp(0.0, 1.0))
+
+
+def compress_rgb_gamut(linear_bchw: torch.Tensor) -> torch.Tensor:
+    """Desaturate out-of-gamut RGB values smoothly while preserving Rec.709 luminance."""
+    if linear_bchw.shape[1] != 3:
+        return linear_bchw.clamp(0.0, 1.0)
+    weights = linear_bchw.new_tensor((0.2126, 0.7152, 0.0722)).view(1, 3, 1, 1)
+    luminance = (linear_bchw * weights).sum(dim=1, keepdim=True).clamp(0.0, 1.0)
+    chroma = linear_bchw - luminance
+    tiny = torch.finfo(linear_bchw.dtype).tiny
+    minimum = linear_bchw.amin(dim=1, keepdim=True)
+    maximum = linear_bchw.amax(dim=1, keepdim=True)
+    upper = (1.0 - luminance) / (maximum - luminance).clamp_min(tiny)
+    lower = luminance / (luminance - minimum).clamp_min(tiny)
+    saturation = torch.minimum(upper, lower).clamp(0.0, 1.0)
+    in_gamut = (minimum >= -1e-5) & (maximum <= 1.00001)
+    return torch.where(in_gamut, linear_bchw, torch.addcmul(luminance, chroma, saturation)).clamp(0.0, 1.0)
+
+
+def tone_map_hdr_to_sdr(
+    linear_bchw: torch.Tensor,
+    knee: float = 0.58,
+    ceiling: float = 0.985,
+) -> torch.Tensor:
+    """C1-smooth channel-peak-aware HDR-to-SDR highlight rolloff with gamut compression."""
+    x = linear_bchw.clamp(min=0.0)
+    if x.shape[1] != 3:
+        excess = (x - knee).clamp(min=0.0)
+        span = max(ceiling - knee, 1e-4)
+        return torch.where(x > knee, knee + span * (excess / (excess + span)), x).clamp(0.0, 1.0)
+    weights = x.new_tensor((0.2126, 0.7152, 0.0722)).view(1, 3, 1, 1)
+    lum = (x * weights).sum(dim=1, keepdim=True)
+    max_c = x.amax(dim=1, keepdim=True)
+    # Blend luminance with max-RGB so saturated HDR primaries (e.g. R=1.3, G=B=0.02) roll off
+    # smoothly instead of hitting gamut compression unattenuated and shifting toward pink/pastel.
+    metric = 0.35 * lum + 0.65 * max_c
+    span = max(ceiling - knee, 1e-4)
+    excess = (metric - knee).clamp(min=0.0)
+    mapped = torch.where(metric > knee, knee + span * (excess / (excess + span)), metric)
+    scale = torch.where(metric > 1e-6, mapped / metric.clamp_min(1e-6), torch.ones_like(metric))
+    return compress_rgb_gamut(x * scale)
+
 
 class ARRILogC4TransferProfile(ColorTransferProfile):
     """ARRI LogC4 exact piecewise transfer function."""

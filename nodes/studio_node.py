@@ -47,6 +47,7 @@ class FilmLabEmulation:
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("image",)
     FUNCTION = "emulate_film"
+    OUTPUT_NODE = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -79,11 +80,11 @@ class FilmLabEmulation:
                 # Section 2: Optics, Halation & Gate
                 "enable_halation_gate": ("BOOLEAN", {"default": True, "label_on": "Optics & Halation: ON", "label_off": "Optics & Halation: OFF"}),
                 "optics_preset": (list(OPTICS_PRESET_NAMES), {"default": "Modern Cinema (Clean)"}),
-                "diffusion_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05}),
-                "turbidity_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 2.5, "step": 0.05}),
+                "diffusion_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05, "advanced": True}),
+                "turbidity_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 2.5, "step": 0.05, "advanced": True}),
                 "halation_strength": ("FLOAT", {"default": 0.28, "min": 0.0, "max": 2.0, "step": 0.02}),
                 "lens_vignette": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "film_damage": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "film_damage": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
                 "lens_diffusion_filter": (list(LENS_DIFFUSION_FILTERS), {"default": "Black Pro-Mist", "advanced": True}),
                 "veiling_glare": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
                 "halation_radius": ("FLOAT", {"default": 28.0, "min": 2.0, "max": 120.0, "step": 1.0, "advanced": True}),
@@ -101,8 +102,8 @@ class FilmLabEmulation:
                 "film_stock": (list(FILM_STOCK_PRESETS.keys()), {"default": "Kodak Vision3 500T"}),
                 "readout_mode": (list(READOUT_MODES), {"default": "Scanner (Direct)"}),
                 "exposure_ev": ("FLOAT", {"default": 0.0, "min": -3.0, "max": 3.0, "step": 0.1}),
-                "push_pull": ("FLOAT", {"default": 0.0, "min": -2.0, "max": 3.0, "step": 0.25}),
-                "bleach_bypass": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "push_pull": ("FLOAT", {"default": 0.0, "min": -2.0, "max": 3.0, "step": 0.25, "advanced": True}),
+                "bleach_bypass": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "advanced": True}),
                 "warmth": ("FLOAT", {"default": 0.0, "min": -1.0, "max": 1.0, "step": 0.02}),
                 "color_strength": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.5, "step": 0.02}),
                 "illuminant_filter": (list(ILLUMINANT_FILTERS), {"default": "Auto (Stock Balanced)", "advanced": True}),

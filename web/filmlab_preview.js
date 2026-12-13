@@ -79,6 +79,9 @@ const ADVANCED_WIDGET_NAMES = new Set([
     "temporal_seed",
     "constant_planes",
     "backend",
+    "diffusion_strength",
+    "turbidity_strength",
+    "film_damage",
     "lens_diffusion_filter",
     "veiling_glare",
     "halation_radius",
@@ -91,6 +94,8 @@ const ADVANCED_WIDGET_NAMES = new Set([
     "film_breath",
     "callier_factor",
     "scanner_acutance",
+    "push_pull",
+    "bleach_bypass",
     "illuminant_filter",
     "printer_red",
     "printer_green",
@@ -250,6 +255,18 @@ const STOCK_GRAIN_PRESETS = {
     "Fujichrome Velvia 50": { grain_radius: 0.06, grain_strength: 0.18, grain_dev: 0.12 },
     "Kodak Tri-X 400 (B&W)": { grain_radius: 0.15, grain_strength: 0.38, grain_dev: 0.32 },
     "Ilford HP5 Plus (B&W)": { grain_radius: 0.13, grain_strength: 0.34, grain_dev: 0.28 },
+    "Kodak Vision3 50D": { grain_radius: 0.07, grain_strength: 0.22, grain_dev: 0.18 },
+    "Kodak Vision3 200T": { grain_radius: 0.10, grain_strength: 0.28, grain_dev: 0.22 },
+    "CineStill 50D (Remjet Off)": { grain_radius: 0.08, grain_strength: 0.25, grain_dev: 0.20 },
+    "Fujifilm Eterna 500T": { grain_radius: 0.13, grain_strength: 0.31, grain_dev: 0.24 },
+    "Kodak Portra 160": { grain_radius: 0.08, grain_strength: 0.23, grain_dev: 0.19 },
+    "Kodak Portra 800": { grain_radius: 0.14, grain_strength: 0.35, grain_dev: 0.26 },
+    "Kodak Ultramax 400": { grain_radius: 0.13, grain_strength: 0.33, grain_dev: 0.25 },
+    "Fujifilm Pro 400H": { grain_radius: 0.11, grain_strength: 0.28, grain_dev: 0.23 },
+    "Fujifilm Superia 400": { grain_radius: 0.13, grain_strength: 0.32, grain_dev: 0.25 },
+    "Fujichrome Provia 100F": { grain_radius: 0.07, grain_strength: 0.22, grain_dev: 0.19 },
+    "Kodak 5222 Double-X (B&W)": { grain_radius: 0.13, grain_strength: 0.34, grain_dev: 0.27 },
+    "Ilford Delta 100 (B&W)": { grain_radius: 0.08, grain_strength: 0.24, grain_dev: 0.20 },
 };
 
 const DEFAULT_PARAMS = {
@@ -615,6 +632,630 @@ function createEmptyPlaceholderElement() {
     return wrap;
 }
 
+const FULLSCREEN_GROUPS = [
+    {
+        title: "Source & Format",
+        names: ["film_format", "input_space", "output_space", "seed"],
+    },
+    {
+        title: "Film Stock & Color",
+        toggle: "enable_film_color",
+        names: ["film_stock", "color_strength", "exposure_ev", "warmth", "push_pull", "subtractive_sat_offset", "shadow_toe_offset", "black_lift_offset"],
+    },
+    {
+        title: "Print & Lab Chemistry",
+        names: ["readout_mode", "illuminant_filter", "bleach_bypass", "dir_strength", "pre_flash", "printer_red", "printer_green", "printer_blue", "dither"],
+    },
+    {
+        title: "Optics & Halation",
+        toggle: "enable_halation_gate",
+        names: [
+            "optics_preset", "halation_strength", "halation_radius", "halation_aura", "halation_threshold",
+            "bloom_strength", "lens_vignette", "diffusion_strength", "lens_diffusion_filter",
+            "turbidity_strength", "veiling_glare", "highlight_expansion", "pre_mtf_blur",
+            "gate_weave", "film_breath", "film_damage", "callier_factor", "scanner_acutance",
+        ],
+    },
+    {
+        title: "Film Grain",
+        toggle: "enable_grain",
+        names: [
+            "grain_strength", "grain_radius", "grain_dev", "print_grain_strength",
+            "cloud_softness", "sigma_filter", "color_correlation", "quality", "grain_mode",
+        ],
+    },
+];
+
+function createStudioBtnStyle(accent = false) {
+    return [
+        "padding:4px 10px",
+        "border-radius:5px",
+        `border:1px solid ${accent ? "#4d89bf" : "#3a3a46"}`,
+        `background:${accent ? "#264663" : "#25262e"}`,
+        `color:${accent ? "#ffffff" : "#d8d8e4"}`,
+        "font-size:12px",
+        "font-weight:500",
+        "cursor:pointer",
+        "line-height:16px",
+    ].join(";");
+}
+
+function openFullscreenStudio(node, state, actions) {
+    const existing = document.getElementById("filmlab-fullscreen-studio");
+    if (existing) existing.remove();
+
+    const overlay = document.createElement("div");
+    overlay.id = "filmlab-fullscreen-studio";
+    overlay.style.cssText = [
+        "position:fixed",
+        "inset:0",
+        "z-index:99999",
+        "background:rgba(10,11,15,0.95)",
+        "backdrop-filter:blur(6px)",
+        "display:flex",
+        "flex-direction:column",
+        "color:#e5e5ee",
+        "font-family:ui-sans-serif,system-ui,-apple-system,sans-serif",
+    ].join(";");
+
+    const topBar = document.createElement("div");
+    topBar.style.cssText = [
+        "display:flex",
+        "align-items:center",
+        "justify-content:space-between",
+        "padding:10px 16px",
+        "background:#16171d",
+        "border-bottom:1px solid #2b2c36",
+        "gap:12px",
+        "flex-shrink:0",
+    ].join(";");
+
+    const titleWrap = document.createElement("div");
+    titleWrap.style.cssText = "display:flex;align-items:center;gap:12px;min-width:0;";
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = "FilmLab Studio";
+    titleEl.style.cssText = "font-size:14px;letter-spacing:0.02em;color:#fff;";
+    const statusEl = document.createElement("span");
+    statusEl.style.cssText = "font-size:12px;color:#9898a8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+    titleWrap.append(titleEl, statusEl);
+
+    const barBtns = document.createElement("div");
+    barBtns.style.cssText = "display:flex;align-items:center;gap:8px;flex-shrink:0;";
+
+    const fsModeBtn = document.createElement("button");
+    fsModeBtn.type = "button";
+    fsModeBtn.style.cssText = createStudioBtnStyle();
+
+    const fsBypassBtn = document.createElement("button");
+    fsBypassBtn.type = "button";
+    fsBypassBtn.style.cssText = createStudioBtnStyle();
+
+    const fsFetchBtn = document.createElement("button");
+    fsFetchBtn.type = "button";
+    fsFetchBtn.textContent = "Fetch";
+    fsFetchBtn.title = "Refresh upstream image (Shift+Click runs upstream nodes)";
+    fsFetchBtn.style.cssText = createStudioBtnStyle();
+
+    const fsGridBtn = document.createElement("button");
+    fsGridBtn.type = "button";
+    fsGridBtn.textContent = "Stock Grid";
+    fsGridBtn.title = "Preview all 24 film stocks side-by-side";
+    fsGridBtn.style.cssText = createStudioBtnStyle();
+
+    const fsResetBtn = document.createElement("button");
+    fsResetBtn.type = "button";
+    fsResetBtn.textContent = "Reset";
+    fsResetBtn.style.cssText = createStudioBtnStyle();
+
+    const fsCloseBtn = document.createElement("button");
+    fsCloseBtn.type = "button";
+    fsCloseBtn.textContent = "Close (Esc)";
+    fsCloseBtn.style.cssText = createStudioBtnStyle();
+
+    barBtns.append(fsModeBtn, fsBypassBtn, fsFetchBtn, fsGridBtn, fsResetBtn, fsCloseBtn);
+    topBar.append(titleWrap, barBtns);
+
+    const body = document.createElement("div");
+    body.style.cssText = "flex:1 1 auto;min-height:0;display:flex;overflow:hidden;";
+
+    const stage = document.createElement("div");
+    stage.style.cssText = [
+        "position:relative",
+        "flex:1 1 auto",
+        "min-width:0",
+        "display:flex",
+        "align-items:center",
+        "justify-content:center",
+        "background:#0a0b0e",
+        "overflow:hidden",
+    ].join(";");
+
+    const fsImg = document.createElement("img");
+    fsImg.draggable = false;
+    fsImg.style.cssText = "max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;cursor:zoom-in;display:none;";
+
+    const fsEmpty = document.createElement("div");
+    fsEmpty.textContent = "Click Fetch or connect an image/video source to preview.";
+    fsEmpty.style.cssText = "color:#7b7b8a;font-size:13px;padding:24px;text-align:center;";
+
+    const gridPane = document.createElement("div");
+    gridPane.style.cssText = [
+        "display:none",
+        "position:absolute",
+        "inset:0",
+        "background:#0e0f14",
+        "overflow-y:auto",
+        "padding:18px 20px",
+        "z-index:5",
+    ].join(";");
+
+    stage.append(fsEmpty, fsImg, gridPane);
+
+    const sidebar = document.createElement("div");
+    sidebar.style.cssText = [
+        "width:360px",
+        "flex-shrink:0",
+        "background:#14151b",
+        "border-left:1px solid #2b2c36",
+        "overflow-y:auto",
+        "padding:12px",
+        "display:flex",
+        "flex-direction:column",
+        "gap:10px",
+    ].join(";");
+
+    body.append(stage, sidebar);
+    overlay.append(topBar, body);
+    document.body.appendChild(overlay);
+
+    let gridOpen = false;
+    let fsBlobUrl = null;
+    let fsAbort = null;
+    let gridAbort = null;
+    let fsTimer = null;
+    const controlSyncers = [];
+    let closed = false;
+
+    function syncHeaderButtons() {
+        fsModeBtn.textContent = state.mode === "crop" ? "1:1 CROP" : "FIT";
+        fsModeBtn.style.background = state.mode === "crop" ? "#c96a1b" : "#25262e";
+        fsModeBtn.style.color = state.mode === "crop" ? "#fff" : "#d8d8e4";
+        fsImg.style.objectFit = state.mode === "crop" ? "none" : "contain";
+        fsImg.style.cursor = state.mode === "crop" ? "grab" : "zoom-in";
+
+        fsBypassBtn.textContent = state.bypass ? "Raw" : "Film";
+        fsBypassBtn.style.background = state.bypass ? "#443228" : "#25262e";
+        fsBypassBtn.style.borderColor = state.bypass ? "#8a5c3c" : "#3a3a46";
+
+        fsGridBtn.style.background = gridOpen ? "#264663" : "#25262e";
+        fsGridBtn.style.borderColor = gridOpen ? "#4d89bf" : "#3a3a46";
+        fsGridBtn.style.color = gridOpen ? "#fff" : "#d8d8e4";
+
+        const stock = node.widgets?.find((w) => w?.name === "film_stock")?.value || "";
+        const fmt = node.widgets?.find((w) => w?.name === "film_format")?.value || "";
+        const dims = state.origWidth && state.origHeight ? `${state.origWidth}×${state.origHeight}` : "No media";
+        statusEl.textContent = `${stock} · ${fmt} · ${dims}`;
+    }
+
+    async function renderFsPreview() {
+        if (closed) return;
+        const source = actions.getActiveSource();
+        if (!source) {
+            fsImg.style.display = "none";
+            fsEmpty.style.display = "block";
+            syncHeaderButtons();
+            return;
+        }
+        if (fsAbort) fsAbort.abort();
+        fsAbort = new AbortController();
+        const rect = stage.getBoundingClientRect();
+        const fitSize = Math.min(1600, Math.max(768, Math.round(Math.max(rect.width || 1024, rect.height || 768))));
+        const cropSize = Math.min(960, Math.max(480, Math.round(Math.min(rect.width || 800, rect.height || 700))));
+        const params = actions.buildPreviewParams(source);
+        try {
+            const resp = await api.fetchApi("/filmlab/preview", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    node_class: node.comfyClass || node.type,
+                    params,
+                    source,
+                    mode: state.mode,
+                    cx: state.cx,
+                    cy: state.cy,
+                    crop_size: cropSize,
+                    max_fit_size: fitSize,
+                    bypass: state.bypass,
+                }),
+                signal: fsAbort.signal,
+            });
+            if (!resp.ok || closed) return;
+            const blob = await resp.blob();
+            if (closed) return;
+            const url = URL.createObjectURL(blob);
+            if (fsBlobUrl) URL.revokeObjectURL(fsBlobUrl);
+            fsBlobUrl = url;
+            fsImg.src = url;
+            fsImg.style.display = "block";
+            fsEmpty.style.display = "none";
+            syncHeaderButtons();
+        } catch (err) {
+            if (err?.name !== "AbortError") syncHeaderButtons();
+        }
+    }
+
+    function scheduleFsRefresh(ms = 60) {
+        if (closed) return;
+        if (fsTimer) clearTimeout(fsTimer);
+        fsTimer = setTimeout(() => {
+            fsTimer = null;
+            renderFsPreview();
+        }, ms);
+    }
+
+    async function loadStockGrid() {
+        if (closed || !gridOpen) return;
+        const source = actions.getActiveSource();
+        if (!source) {
+            gridPane.textContent = "";
+            const emptyDiv = document.createElement("div");
+            emptyDiv.style.cssText = "padding:32px;color:#8e8e9e;text-align:center;";
+            emptyDiv.textContent = "No image loaded. Click Fetch first.";
+            gridPane.appendChild(emptyDiv);
+            return;
+        }
+        if (gridAbort) gridAbort.abort();
+        gridAbort = new AbortController();
+        gridPane.textContent = "";
+        const loadingDiv = document.createElement("div");
+        loadingDiv.style.cssText = "padding:32px;color:#9898a8;text-align:center;";
+        loadingDiv.textContent = "Rendering 24 film stocks...";
+        gridPane.appendChild(loadingDiv);
+        try {
+            const params = actions.buildPreviewParams(source);
+            const resp = await api.fetchApi("/filmlab/stock_gallery", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ source, params, thumb_width: 220 }),
+                signal: gridAbort.signal,
+            });
+            if (closed || !gridOpen) return;
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            if (closed || !gridOpen) return;
+            const stocks = data.stocks || [];
+            const curStock = node.widgets?.find((w) => w?.name === "film_stock")?.value;
+
+            const byCat = new Map();
+            for (const item of stocks) {
+                const cat = item.category || "Other";
+                if (!byCat.has(cat)) byCat.set(cat, []);
+                byCat.get(cat).push(item);
+            }
+
+            gridPane.innerHTML = "";
+            for (const [cat, items] of byCat.entries()) {
+                const secTitle = document.createElement("div");
+                secTitle.textContent = cat;
+                secTitle.style.cssText = "font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#9fa3b8;margin:8px 0 10px 0;";
+                gridPane.appendChild(secTitle);
+
+                const grid = document.createElement("div");
+                grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px;margin-bottom:18px;";
+
+                for (const item of items) {
+                    const card = document.createElement("button");
+                    card.type = "button";
+                    const selected = item.name === curStock;
+                    card.style.cssText = [
+                        "display:flex",
+                        "flex-direction:column",
+                        "padding:6px",
+                        "border-radius:7px",
+                        `border:2px solid ${selected ? "#4d89bf" : "#282a34"}`,
+                        `background:${selected ? "#1c2532" : "#171820"}`,
+                        "cursor:pointer",
+                        "text-align:left",
+                        "gap:6px",
+                    ].join(";");
+                    const thumb = document.createElement("img");
+                    thumb.src = item.data_url;
+                    thumb.style.cssText = "width:100%;aspect-ratio:4/3;object-fit:contain;background:#0a0b0e;border-radius:4px;";
+                    const label = document.createElement("div");
+                    label.textContent = item.name;
+                    label.style.cssText = "font-size:11px;font-weight:600;color:#e5e5ee;line-height:1.25;";
+                    card.append(thumb, label);
+
+                    card.addEventListener("click", () => {
+                        actions.setWidgetValue("film_stock", item.name);
+                        for (const fn of controlSyncers) fn();
+                        for (const c of gridPane.querySelectorAll("button")) {
+                            c.style.borderColor = "#282a34";
+                            c.style.background = "#171820";
+                        }
+                        card.style.borderColor = "#4d89bf";
+                        card.style.background = "#1c2532";
+                        syncHeaderButtons();
+                        scheduleFsRefresh(10);
+                    });
+                    card.addEventListener("dblclick", () => {
+                        gridOpen = false;
+                        gridPane.style.display = "none";
+                        syncHeaderButtons();
+                    });
+                    grid.appendChild(card);
+                }
+                gridPane.appendChild(grid);
+            }
+        } catch (err) {
+            gridPane.textContent = "";
+            const errDiv = document.createElement("div");
+            errDiv.style.cssText = "padding:32px;color:#d67a7a;text-align:center;";
+            errDiv.textContent = `Stock Grid failed: ${err?.message || err}`;
+            gridPane.appendChild(errDiv);
+        }
+    }
+
+    function buildSidebarControls() {
+        sidebar.innerHTML = "";
+        controlSyncers.length = 0;
+
+        for (const grp of FULLSCREEN_GROUPS) {
+            const card = document.createElement("div");
+            card.style.cssText = "background:#191b22;border:1px solid #2b2d38;border-radius:8px;overflow:hidden;";
+
+            const hdr = document.createElement("div");
+            hdr.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:8px 10px;background:#1f212a;border-bottom:1px solid #2b2d38;";
+            const hdrTitle = document.createElement("span");
+            hdrTitle.textContent = grp.title;
+            hdrTitle.style.cssText = "font-size:12px;font-weight:700;color:#ececf4;";
+            hdr.appendChild(hdrTitle);
+
+            const bodyDiv = document.createElement("div");
+            bodyDiv.style.cssText = "padding:8px 10px;display:flex;flex-direction:column;gap:8px;";
+
+            if (grp.toggle) {
+                const tw = node.widgets?.find((w) => w?.name === grp.toggle);
+                if (tw) {
+                    const chk = document.createElement("input");
+                    chk.type = "checkbox";
+                    chk.checked = Boolean(tw.value);
+                    chk.style.cssText = "width:16px;height:16px;accent-color:#4d89bf;cursor:pointer;";
+                    bodyDiv.style.display = chk.checked ? "flex" : "none";
+                    chk.addEventListener("change", () => {
+                        actions.setWidgetValue(tw.name, chk.checked);
+                        bodyDiv.style.display = chk.checked ? "flex" : "none";
+                        scheduleFsRefresh(10);
+                    });
+                    controlSyncers.push(() => {
+                        chk.checked = Boolean(tw.value);
+                        bodyDiv.style.display = chk.checked ? "flex" : "none";
+                    });
+                    hdr.appendChild(chk);
+                }
+            }
+
+            for (const name of grp.names) {
+                const w = node.widgets?.find((cw) => cw?.name === name);
+                if (!w) continue;
+
+                const row = document.createElement("div");
+                row.style.cssText = "display:flex;flex-direction:column;gap:3px;";
+                const top = document.createElement("div");
+                top.style.cssText = "display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#b8bac8;";
+                const lbl = document.createElement("span");
+                lbl.textContent = w.label || name;
+                top.appendChild(lbl);
+
+                const values = w.options?.values;
+                if (Array.isArray(values)) {
+                    const sel = document.createElement("select");
+                    sel.style.cssText = "width:100%;padding:4px 6px;border-radius:4px;border:1px solid #353744;background:#121318;color:#ececf4;font-size:11px;";
+                    for (const opt of values) {
+                        const o = document.createElement("option");
+                        o.value = opt;
+                        o.textContent = opt;
+                        sel.appendChild(o);
+                    }
+                    sel.value = w.value;
+                    sel.addEventListener("change", () => {
+                        actions.setWidgetValue(w.name, sel.value);
+                        for (const fn of controlSyncers) fn();
+                        syncHeaderButtons();
+                        scheduleFsRefresh(20);
+                    });
+                    controlSyncers.push(() => { sel.value = w.value; });
+                    row.append(top, sel);
+                } else if (typeof w.value === "number") {
+                    const min = w.options?.min ?? -10;
+                    const max = w.options?.max ?? 10;
+                    if (w.name === "seed" || max > 10000) {
+                        const seedWrap = document.createElement("div");
+                        seedWrap.style.cssText = "display:flex;gap:6px;align-items:center;";
+                        const numInp = document.createElement("input");
+                        numInp.type = "number";
+                        numInp.min = String(min);
+                        numInp.max = String(max);
+                        numInp.step = "1";
+                        numInp.value = String(w.value);
+                        numInp.style.cssText = "flex:1;padding:4px 6px;border-radius:4px;border:1px solid #353744;background:#121318;color:#ececf4;font-size:11px;font-variant-numeric:tabular-nums;";
+                        const randBtn = document.createElement("button");
+                        randBtn.type = "button";
+                        randBtn.textContent = "Rand";
+                        randBtn.style.cssText = "padding:3px 8px;border-radius:4px;border:1px solid #3a3a46;background:#25262e;color:#d8d8e4;font-size:11px;cursor:pointer;";
+                        numInp.addEventListener("change", () => {
+                            const nv = Math.max(min, Math.min(max, Math.round(Number(numInp.value) || 0)));
+                            numInp.value = String(nv);
+                            actions.setWidgetValue(w.name, nv);
+                            scheduleFsRefresh(40);
+                        });
+                        randBtn.addEventListener("click", () => {
+                            const nv = Math.floor(Math.random() * 0x7FFFFFFF);
+                            numInp.value = String(nv);
+                            actions.setWidgetValue(w.name, nv);
+                            scheduleFsRefresh(20);
+                        });
+                        controlSyncers.push(() => { numInp.value = String(w.value); });
+                        seedWrap.append(numInp, randBtn);
+                        row.append(top, seedWrap);
+                    } else {
+                        const step = w.options?.step2 ?? w.options?.step ?? (Number.isInteger(min) && Number.isInteger(max) && max > 100 ? 1 : 0.01);
+                        const valEl = document.createElement("span");
+                        valEl.style.cssText = "font-variant-numeric:tabular-nums;color:#e5e5ee;font-weight:600;";
+                        const fmtNum = (v) => (step >= 1 ? String(Math.round(v)) : Number(v).toFixed(2));
+                        valEl.textContent = fmtNum(w.value);
+                        top.appendChild(valEl);
+
+                        const slider = document.createElement("input");
+                        slider.type = "range";
+                        slider.min = String(min);
+                        slider.max = String(max);
+                        slider.step = String(step);
+                        slider.value = String(w.value);
+                        slider.style.cssText = "width:100%;accent-color:#4d89bf;cursor:pointer;";
+                        slider.addEventListener("input", () => {
+                            const nv = Number(slider.value);
+                            valEl.textContent = fmtNum(nv);
+                            actions.setWidgetValue(w.name, nv);
+                            if (OPTICS_PRESET_FIELDS.has(w.name)) {
+                                for (const fn of controlSyncers) fn();
+                            }
+                            scheduleFsRefresh(60);
+                        });
+                        controlSyncers.push(() => {
+                            slider.value = String(w.value);
+                            valEl.textContent = fmtNum(w.value);
+                        });
+                        row.append(top, slider);
+                    }
+                }
+                bodyDiv.appendChild(row);
+            }
+
+            card.append(hdr, bodyDiv);
+            sidebar.appendChild(card);
+        }
+    }
+
+    let panDragging = false;
+    let panDragged = false;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panStartCx = 0.5;
+    let panStartCy = 0.5;
+
+    fsImg.addEventListener("pointerdown", (ev) => {
+        if (state.mode !== "crop") return;
+        panDragging = true;
+        panDragged = false;
+        panStartX = ev.clientX;
+        panStartY = ev.clientY;
+        panStartCx = state.cx;
+        panStartCy = state.cy;
+        fsImg.style.cursor = "grabbing";
+        fsImg.setPointerCapture?.(ev.pointerId);
+    });
+    fsImg.addEventListener("pointermove", (ev) => {
+        if (!panDragging || state.mode !== "crop" || !state.origWidth || !state.origHeight) return;
+        const dx = ev.clientX - panStartX;
+        const dy = ev.clientY - panStartY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) panDragged = true;
+        state.cx = Math.max(0, Math.min(1, panStartCx - dx / Math.max(state.origWidth, 1)));
+        state.cy = Math.max(0, Math.min(1, panStartCy - dy / Math.max(state.origHeight, 1)));
+    });
+    fsImg.addEventListener("pointerup", () => {
+        if (!panDragging) return;
+        panDragging = false;
+        fsImg.style.cursor = state.mode === "crop" ? "grab" : "zoom-in";
+        if (panDragged) {
+            scheduleFsRefresh(10);
+            actions.scheduleNodeRefresh(10);
+        }
+    });
+    fsImg.addEventListener("click", (ev) => {
+        if (panDragged) {
+            panDragged = false;
+            return;
+        }
+        if (!fsImg.naturalWidth) return;
+        if (state.mode === "fit") {
+            const { cx, cy } = computeImageClickNormalized(fsImg, ev.clientX, ev.clientY);
+            state.mode = "crop";
+            state.cx = cx;
+            state.cy = cy;
+        } else {
+            state.mode = "fit";
+        }
+        syncHeaderButtons();
+        actions.syncHeader();
+        renderFsPreview();
+        actions.scheduleNodeRefresh(0);
+    });
+
+    fsModeBtn.addEventListener("click", () => {
+        state.mode = state.mode === "crop" ? "fit" : "crop";
+        syncHeaderButtons();
+        actions.syncHeader();
+        renderFsPreview();
+        actions.scheduleNodeRefresh(0);
+    });
+    fsBypassBtn.addEventListener("click", () => {
+        state.bypass = !state.bypass;
+        syncHeaderButtons();
+        actions.syncHeader();
+        renderFsPreview();
+        actions.scheduleNodeRefresh(0);
+    });
+    fsFetchBtn.addEventListener("click", async (ev) => {
+        await actions.fetchUpstream(Boolean(ev.shiftKey));
+        syncHeaderButtons();
+        renderFsPreview();
+        if (gridOpen) loadStockGrid();
+    });
+    fsGridBtn.addEventListener("click", () => {
+        gridOpen = !gridOpen;
+        gridPane.style.display = gridOpen ? "block" : "none";
+        syncHeaderButtons();
+        if (gridOpen) loadStockGrid();
+    });
+    fsResetBtn.addEventListener("click", () => {
+        actions.resetDefaults();
+        for (const fn of controlSyncers) fn();
+        syncHeaderButtons();
+        renderFsPreview();
+    });
+
+    function closeStudio() {
+        if (closed) return;
+        closed = true;
+        window.removeEventListener("keydown", onKeyDown);
+        if (fsAbort) fsAbort.abort();
+        if (gridAbort) gridAbort.abort();
+        if (fsTimer) clearTimeout(fsTimer);
+        if (fsBlobUrl) URL.revokeObjectURL(fsBlobUrl);
+        state._onExternalRefresh = null;
+        overlay.remove();
+    }
+    function onKeyDown(ev) {
+        if (ev.key === "Escape") closeStudio();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    fsCloseBtn.addEventListener("click", closeStudio);
+    overlay.addEventListener("click", (ev) => {
+        if (ev.target === overlay) closeStudio();
+    });
+
+    state._onExternalRefresh = () => {
+        for (const fn of controlSyncers) fn();
+        syncHeaderButtons();
+        scheduleFsRefresh(20);
+    };
+
+    buildSidebarControls();
+    syncHeaderButtons();
+    renderFsPreview();
+}
+
 function attachPreviewWidget(node) {
     if (node._filmlabPreviewAttached) return;
     node._filmlabPreviewAttached = true;
@@ -624,18 +1265,13 @@ function attachPreviewWidget(node) {
         cx: 0.5,
         cy: 0.5,
         bypass: false,
-        splitEnabled: false,
-        splitPct: 50,
-        scopeMode: "off", // "off" | "zones" | "parade"
         hasMedia: false,
         ownOutput: null,
         inputCacheId: null,
         proxyWarning: false,
+        fetchingUpstream: false,
         lastBlobUrl: null,
-        rawBlobUrl: null,
-        rawCacheKey: null,
         abortCtrl: null,
-        rawAbortCtrl: null,
         debounceTimer: null,
         resizeTimer: null,
         origWidth: 0,
@@ -644,7 +1280,9 @@ function attachPreviewWidget(node) {
         lastObservedVpMax: 0,
         lastShowAdvanced: isShowAdvancedEnabled(node),
         bulkUpdating: false,
+        _updatingFromStudio: false,
         suppressNextClick: false,
+        _onExternalRefresh: null,
     };
 
     const root = document.createElement("div");
@@ -716,67 +1354,42 @@ function attachPreviewWidget(node) {
         "flex-shrink:0",
     ].join(";");
 
+    const btnCss = [
+        "padding:1px 6px",
+        "border-radius:3px",
+        "border:1px solid #3a3a44",
+        "background:#25252c",
+        "color:#c8c8d4",
+        "font-size:10px",
+        "cursor:pointer",
+        "line-height:14px",
+    ].join(";");
+
     const abBtn = document.createElement("button");
     abBtn.type = "button";
     abBtn.textContent = "Film";
     abBtn.title = "Toggle Film / Raw bypass in preview";
-    abBtn.style.cssText = [
-        "padding:1px 6px",
-        "border-radius:3px",
-        "border:1px solid #3a3a44",
-        "background:#282830",
-        "color:#d8d8e2",
-        "font-size:10px",
-        "cursor:pointer",
-        "line-height:14px",
-    ].join(";");
+    abBtn.style.cssText = btnCss;
 
-    const splitBtn = document.createElement("button");
-    splitBtn.type = "button";
-    splitBtn.textContent = "Split";
-    splitBtn.title = "Draggable Raw | Film split-screen comparison";
-    splitBtn.style.cssText = [
-        "padding:1px 6px",
-        "border-radius:3px",
-        "border:1px solid #3a3a44",
-        "background:#25252c",
-        "color:#c8c8d4",
-        "font-size:10px",
-        "cursor:pointer",
-        "line-height:14px",
-    ].join(";");
+    const fetchBtn = document.createElement("button");
+    fetchBtn.type = "button";
+    fetchBtn.textContent = "Fetch";
+    fetchBtn.title = "Fetch preview from upstream chain (Shift+Click runs upstream nodes)";
+    fetchBtn.style.cssText = btnCss;
 
-    const scopeBtn = document.createElement("button");
-    scopeBtn.type = "button";
-    scopeBtn.textContent = "Scope";
-    scopeBtn.title = "Cycle Colorist Scopes: Off -> Exposure Zones -> RGB Parade";
-    scopeBtn.style.cssText = [
-        "padding:1px 6px",
-        "border-radius:3px",
-        "border:1px solid #3a3a44",
-        "background:#25252c",
-        "color:#c8c8d4",
-        "font-size:10px",
-        "cursor:pointer",
-        "line-height:14px",
-    ].join(";");
+    const fullBtn = document.createElement("button");
+    fullBtn.type = "button";
+    fullBtn.textContent = "Fullscreen";
+    fullBtn.title = "Open Fullscreen FilmLab Studio & Stock Grid";
+    fullBtn.style.cssText = btnCss;
 
     const resetBtn = document.createElement("button");
     resetBtn.type = "button";
     resetBtn.textContent = "Reset";
     resetBtn.title = "Reset all node settings to defaults";
-    resetBtn.style.cssText = [
-        "padding:1px 6px",
-        "border-radius:3px",
-        "border:1px solid #3a3a44",
-        "background:#25252c",
-        "color:#c8c8d4",
-        "font-size:10px",
-        "cursor:pointer",
-        "line-height:14px",
-    ].join(";");
+    resetBtn.style.cssText = btnCss;
 
-    rightControls.append(abBtn, splitBtn, scopeBtn, resetBtn);
+    rightControls.append(abBtn, fetchBtn, fullBtn, resetBtn);
     header.append(modeBadge, infoLabel, rightControls);
 
     const viewport = document.createElement("div");
@@ -807,71 +1420,7 @@ function attachPreviewWidget(node) {
         "cursor:zoom-in",
     ].join(";");
 
-    const rawImg = document.createElement("img");
-    rawImg.draggable = false;
-    rawImg.style.cssText = [
-        "display:none",
-        "position:absolute",
-        "inset:0",
-        "width:100%",
-        "height:100%",
-        "max-width:100%",
-        "max-height:100%",
-        "object-fit:contain",
-        "pointer-events:none",
-        "clip-path:inset(0 50% 0 0)",
-    ].join(";");
-
-    const splitLine = document.createElement("div");
-    splitLine.style.cssText = [
-        "display:none",
-        "position:absolute",
-        "top:0",
-        "bottom:0",
-        "left:50%",
-        "width:14px",
-        "margin-left:-7px",
-        "cursor:ew-resize",
-        "z-index:4",
-        "align-items:center",
-        "justify-content:center",
-    ].join(";");
-    const splitBar = document.createElement("div");
-    splitBar.style.cssText = [
-        "width:2px",
-        "height:100%",
-        "background:rgba(255,255,255,0.85)",
-        "box-shadow:0 0 4px rgba(0,0,0,0.8)",
-        "position:relative",
-    ].join(";");
-    const splitKnob = document.createElement("div");
-    splitKnob.style.cssText = [
-        "position:absolute",
-        "top:50%",
-        "left:50%",
-        "transform:translate(-50%,-50%)",
-        "width:14px",
-        "height:24px",
-        "border-radius:7px",
-        "background:#1e1e24",
-        "border:1px solid rgba(255,255,255,0.8)",
-        "box-shadow:0 1px 4px rgba(0,0,0,0.6)",
-    ].join(";");
-    splitBar.appendChild(splitKnob);
-    splitLine.appendChild(splitBar);
-
-    const scopeCanvas = document.createElement("canvas");
-    scopeCanvas.style.cssText = [
-        "display:none",
-        "position:absolute",
-        "inset:0",
-        "width:100%",
-        "height:100%",
-        "pointer-events:none",
-        "z-index:3",
-    ].join(";");
-
-    viewport.append(placeholder, img, rawImg, scopeCanvas, splitLine);
+    viewport.append(placeholder, img);
     root.append(header, viewport);
 
     // Snapshot initial widget values for Reset
@@ -982,152 +1531,12 @@ function attachPreviewWidget(node) {
         }
     }
 
-    function updateSplitOverlay() {
-        const active = state.hasMedia && state.splitEnabled && Boolean(state.rawBlobUrl) && !state.bypass;
-        rawImg.style.objectFit = state.mode === "crop" ? "none" : "contain";
-        if (active) {
-            rawImg.src = state.rawBlobUrl;
-            rawImg.style.display = "block";
-            rawImg.style.clipPath = `inset(0 ${Math.max(0, Math.min(100, 100 - state.splitPct))}% 0 0)`;
-            splitLine.style.display = "flex";
-            splitLine.style.left = `${state.splitPct}%`;
-        } else {
-            rawImg.style.display = "none";
-            splitLine.style.display = "none";
-        }
-    }
-
-    function renderScopeOverlay() {
-        if (!state.hasMedia || state.scopeMode === "off" || !img.complete || !img.naturalWidth) {
-            scopeCanvas.style.display = "none";
-            return;
-        }
-        const cw = Math.max(1, viewport.clientWidth || 320);
-        const ch = Math.max(1, viewport.clientHeight || 220);
-        scopeCanvas.width = cw;
-        scopeCanvas.height = ch;
-        const ctx = scopeCanvas.getContext("2d");
-        ctx.clearRect(0, 0, cw, ch);
-        scopeCanvas.style.display = "block";
-
-        const nw = img.naturalWidth;
-        const nh = img.naturalHeight;
-        let drawX = 0;
-        let drawY = 0;
-        let drawW = cw;
-        let drawH = ch;
-        if (state.mode === "fit") {
-            const boxAsp = cw / ch;
-            const imgAsp = nw / nh;
-            if (imgAsp > boxAsp) {
-                drawH = cw / imgAsp;
-                drawY = (ch - drawH) * 0.5;
-            } else {
-                drawW = ch * imgAsp;
-                drawX = (cw - drawW) * 0.5;
-            }
-        } else {
-            drawW = Math.min(cw, nw);
-            drawH = Math.min(ch, nh);
-            drawX = (cw - drawW) * 0.5;
-            drawY = (ch - drawH) * 0.5;
-        }
-
-        if (state.scopeMode === "zones") {
-            const sw = Math.max(16, Math.round(drawW));
-            const sh = Math.max(16, Math.round(drawH));
-            const off = document.createElement("canvas");
-            off.width = sw;
-            off.height = sh;
-            const octx = off.getContext("2d");
-            if (state.mode === "crop") {
-                const sx = Math.max(0, (nw - drawW) * 0.5);
-                const sy = Math.max(0, (nh - drawH) * 0.5);
-                octx.drawImage(img, sx, sy, drawW, drawH, 0, 0, sw, sh);
-            } else {
-                octx.drawImage(img, 0, 0, sw, sh);
-            }
-            const idata = octx.getImageData(0, 0, sw, sh);
-            const px = idata.data;
-            for (let i = 0; i < px.length; i += 4) {
-                const luma = (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]) / 255.0;
-                if (luma >= 0.988) {
-                    px[i] = 255; px[i + 1] = 36; px[i + 2] = 36; px[i + 3] = 210; // Clip red
-                } else if (luma >= 0.86) {
-                    px[i] = 255; px[i + 1] = 200; px[i + 2] = 40; px[i + 3] = 155; // Highlight shoulder amber
-                } else if (luma >= 0.42 && luma <= 0.50) {
-                    px[i] = 52; px[i + 1] = 211; px[i + 2] = 102; px[i + 3] = 165; // 18% middle gray band
-                } else if (luma > 0.015 && luma <= 0.06) {
-                    px[i] = 38; px[i + 1] = 185; px[i + 2] = 235; px[i + 3] = 150; // Shadow toe cyan
-                } else if (luma <= 0.015) {
-                    px[i] = 155; px[i + 1] = 55; px[i + 2] = 245; px[i + 3] = 210; // Black crush violet
-                } else {
-                    const g = Math.round(luma * 195);
-                    px[i] = g; px[i + 1] = g; px[i + 2] = g; px[i + 3] = 95;
-                }
-            }
-            octx.putImageData(idata, 0, 0);
-            ctx.drawImage(off, drawX, drawY, drawW, drawH);
-            return;
-        }
-
-        if (state.scopeMode === "parade") {
-            const sampleN = 96;
-            const off = document.createElement("canvas");
-            off.width = sampleN;
-            off.height = sampleN;
-            const octx = off.getContext("2d");
-            octx.drawImage(img, 0, 0, sampleN, sampleN);
-            const px = octx.getImageData(0, 0, sampleN, sampleN).data;
-            const bins = 64;
-            const hr = new Uint32Array(bins);
-            const hg = new Uint32Array(bins);
-            const hb = new Uint32Array(bins);
-            for (let i = 0; i < px.length; i += 4) {
-                hr[px[i] >> 2]++;
-                hg[px[i + 1] >> 2]++;
-                hb[px[i + 2] >> 2]++;
-            }
-            let maxCnt = 1;
-            for (let k = 0; k < bins; k++) {
-                if (hr[k] > maxCnt) maxCnt = hr[k];
-                if (hg[k] > maxCnt) maxCnt = hg[k];
-                if (hb[k] > maxCnt) maxCnt = hb[k];
-            }
-            const pw = Math.min(156, Math.max(108, Math.round(cw * 0.42)));
-            const ph = Math.min(72, Math.max(48, Math.round(ch * 0.28)));
-            const px0 = cw - pw - 6;
-            const py0 = ch - ph - 6;
-            ctx.fillStyle = "rgba(12, 12, 16, 0.78)";
-            ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
-            ctx.lineWidth = 1;
-            ctx.fillRect(px0, py0, pw, ph);
-            ctx.strokeRect(px0 + 0.5, py0 + 0.5, pw - 1, ph - 1);
-
-            const drawCurve = (arr, color) => {
-                ctx.beginPath();
-                ctx.strokeStyle = color;
-                ctx.lineWidth = 1.4;
-                for (let k = 0; k < bins; k++) {
-                    const vx = px0 + 3 + (k / (bins - 1)) * (pw - 6);
-                    const vy = py0 + ph - 3 - Math.sqrt(arr[k] / maxCnt) * (ph - 6);
-                    if (k === 0) ctx.moveTo(vx, vy);
-                    else ctx.lineTo(vx, vy);
-                }
-                ctx.stroke();
-            };
-            drawCurve(hr, "rgba(255, 90, 90, 0.92)");
-            drawCurve(hg, "rgba(95, 235, 130, 0.92)");
-            drawCurve(hb, "rgba(95, 165, 255, 0.92)");
-        }
-    }
-
     function updateHeaderVisuals(cropBoxStr) {
         if (state.mode === "crop") {
-            modeBadge.textContent = "100% CROP (1:1)";
+            modeBadge.textContent = "1:1 CROP";
             modeBadge.style.background = "#c96a1b";
             modeBadge.style.color = "#fff";
-            img.style.cursor = "zoom-out";
+            img.style.cursor = "grab";
             img.style.imageRendering = "auto";
             img.style.objectFit = "none";
         } else {
@@ -1149,26 +1558,8 @@ function attachPreviewWidget(node) {
             abBtn.style.borderColor = "#3a3a44";
         }
 
-        splitBtn.style.background = state.splitEnabled ? "#264663" : "#25252c";
-        splitBtn.style.borderColor = state.splitEnabled ? "#4d89bf" : "#3a3a44";
-        splitBtn.style.color = state.splitEnabled ? "#fff" : "#c8c8d4";
-
-        if (state.scopeMode === "zones") {
-            scopeBtn.textContent = "Zones";
-            scopeBtn.style.background = "#2e4b36";
-            scopeBtn.style.borderColor = "#519966";
-            scopeBtn.style.color = "#fff";
-        } else if (state.scopeMode === "parade") {
-            scopeBtn.textContent = "Parade";
-            scopeBtn.style.background = "#3d335c";
-            scopeBtn.style.borderColor = "#7e68bd";
-            scopeBtn.style.color = "#fff";
-        } else {
-            scopeBtn.textContent = "Scope";
-            scopeBtn.style.background = "#25252c";
-            scopeBtn.style.borderColor = "#3a3a44";
-            scopeBtn.style.color = "#c8c8d4";
-        }
+        fetchBtn.style.opacity = state.fetchingUpstream ? "0.6" : "1";
+        fetchBtn.textContent = state.fetchingUpstream ? "..." : "Fetch";
 
         const outW = node.widgets?.find((cw) => cw?.name === "output_space")?.value || "sRGB";
         const inW = node.widgets?.find((cw) => cw?.name === "input_space")?.value || "Auto (Detect)";
@@ -1176,8 +1567,10 @@ function attachPreviewWidget(node) {
         const nonSrgbOut = effOut && effOut !== "sRGB" && effOut !== "Auto (Detect)";
         const outBadge = nonSrgbOut ? ` · OUT: ${effOut} (raw HDR/Log)` : "";
 
-        if (state.origWidth && state.origHeight) {
-            const suffix = state.proxyWarning ? " · SDR proxy (Run for HDR)" : "";
+        if (state.fetchingUpstream) {
+            infoLabel.textContent = "Fetching upstream frame...";
+        } else if (state.origWidth && state.origHeight) {
+            const suffix = state.proxyWarning ? " · SDR proxy (Fetch for HDR)" : "";
             if (state.mode === "crop" && cropBoxStr) {
                 const [x0, y0, x1, y1] = cropBoxStr.split(",");
                 infoLabel.textContent = `${Number(x1) - Number(x0)}×${Number(y1) - Number(y0)} @ ${x0},${y0} (${state.origWidth}×${state.origHeight})${suffix}${outBadge}`;
@@ -1188,7 +1581,6 @@ function attachPreviewWidget(node) {
             infoLabel.textContent = nonSrgbOut ? `Ready${outBadge}` : "Ready";
         }
         infoLabel.style.color = nonSrgbOut ? "#e0a96d" : "#8e8e9a";
-        updateSplitOverlay();
     }
 
     function clearPreview() {
@@ -1196,28 +1588,15 @@ function attachPreviewWidget(node) {
             state.abortCtrl.abort();
             state.abortCtrl = null;
         }
-        if (state.rawAbortCtrl) {
-            state.rawAbortCtrl.abort();
-            state.rawAbortCtrl = null;
-        }
         if (state.lastBlobUrl) {
             URL.revokeObjectURL(state.lastBlobUrl);
             state.lastBlobUrl = null;
         }
-        if (state.rawBlobUrl) {
-            URL.revokeObjectURL(state.rawBlobUrl);
-            state.rawBlobUrl = null;
-        }
-        state.rawCacheKey = null;
         state.proxyWarning = false;
         const wasMedia = state.hasMedia;
         state.hasMedia = false;
         img.style.display = "none";
         img.removeAttribute("src");
-        rawImg.style.display = "none";
-        rawImg.removeAttribute("src");
-        splitLine.style.display = "none";
-        scopeCanvas.style.display = "none";
         placeholder.style.display = "flex";
         state.origWidth = 0;
         state.origHeight = 0;
@@ -1227,50 +1606,83 @@ function attachPreviewWidget(node) {
         }
     }
 
-    async function ensureRawSplitFrame(source, previewInputSpace, mode, cx, cy, cropSize, fitTargetSize) {
-        const srcKey = source.cache_id
-            ? `c:${source.cache_id}`
-            : source.data_url
-                ? `d:${source.data_url.slice(-48)}`
-                : `${source.type}:${source.subfolder}/${source.filename}`;
-        const cacheKey = `${srcKey}|${previewInputSpace}|${mode}|${cx.toFixed(4)}|${cy.toFixed(4)}|${cropSize}|${fitTargetSize}`;
-        if (state.rawCacheKey === cacheKey && state.rawBlobUrl) {
-            updateSplitOverlay();
+    function getActiveSource() {
+        const upstreamSrc = resolveUpstreamSource(node, () => scheduleRefresh(40));
+        const hasInputLinks = getMediaInputLinks(node).length > 0;
+        if (!hasInputLinks) {
+            state.inputCacheId = null;
+        }
+        const usingCacheId = hasInputLinks && Boolean(state.inputCacheId);
+        return usingCacheId ? { cache_id: state.inputCacheId } : upstreamSrc || state.ownOutput;
+    }
+
+    function buildPreviewParamsForSource(source) {
+        const previewParams = collectNodeParams(node);
+        const usingCacheId = Boolean(source?.cache_id);
+        if (
+            !usingCacheId &&
+            source &&
+            source.direct === false &&
+            previewParams.input_space &&
+            previewParams.input_space !== "sRGB" &&
+            previewParams.input_space !== "Auto (Detect)"
+        ) {
+            previewParams.input_space = "sRGB";
+            state.proxyWarning = true;
+        } else {
+            state.proxyWarning = false;
+        }
+        return previewParams;
+    }
+
+    async function fetchUpstreamFrame(forceQueue = false) {
+        const hasLinks = getMediaInputLinks(node).length > 0;
+        const upstreamSrc = resolveUpstreamSource(node, () => scheduleRefresh(40));
+        const needsQueue = forceQueue || (hasLinks && (!upstreamSrc || upstreamSrc.direct === false));
+
+        if (!needsQueue || !hasLinks) {
+            state.inputCacheId = null;
+            state.ownOutput = null;
+            await refreshPreview(false);
             return;
         }
-        if (state.rawAbortCtrl) {
-            state.rawAbortCtrl.abort();
-        }
-        state.rawAbortCtrl = new AbortController();
+
+        const prevCacheId = state.inputCacheId;
+        const prevOwnOutput = state.ownOutput;
+        state.fetchingUpstream = true;
+        updateHeaderVisuals();
+        let queued = false;
         try {
-            const resp = await api.fetchApi("/filmlab/preview", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    node_class: node.comfyClass || node.type,
-                    params: { input_space: previewInputSpace },
-                    source,
-                    mode,
-                    cx,
-                    cy,
-                    crop_size: cropSize,
-                    max_fit_size: fitTargetSize,
-                    bypass: true,
-                }),
-                signal: state.rawAbortCtrl.signal,
-            });
-            if (!resp.ok) return;
-            const blob = await resp.blob();
-            const nextRawUrl = URL.createObjectURL(blob);
-            if (state.rawBlobUrl) {
-                URL.revokeObjectURL(state.rawBlobUrl);
+            if (typeof app.graphToPrompt === "function" && typeof api.queuePrompt === "function") {
+                const prompt = await app.graphToPrompt();
+                await api.queuePrompt(0, {
+                    output: prompt.output,
+                    workflow: prompt.workflow,
+                    partial_execution_targets: [String(node.id)],
+                });
+                queued = true;
+            } else if (typeof app.queuePrompt === "function") {
+                await app.queuePrompt(0, 1);
+                queued = true;
             }
-            state.rawBlobUrl = nextRawUrl;
-            state.rawCacheKey = cacheKey;
-            updateSplitOverlay();
+            if (queued) {
+                state.inputCacheId = null;
+                state.ownOutput = null;
+            }
         } catch (err) {
-            if (err?.name !== "AbortError") {
-                updateSplitOverlay();
+            state.inputCacheId = prevCacheId;
+            state.ownOutput = prevOwnOutput;
+            state.fetchingUpstream = false;
+            updateHeaderVisuals();
+            console.debug("[FilmLab] Fetch upstream execution skipped:", err);
+        } finally {
+            if (queued) {
+                setTimeout(() => {
+                    if (state.fetchingUpstream) {
+                        state.fetchingUpstream = false;
+                        updateHeaderVisuals();
+                    }
+                }, 8000);
             }
         }
     }
@@ -1282,9 +1694,7 @@ function attachPreviewWidget(node) {
             state.inputCacheId = null;
         }
         const usingCacheId = hasInputLinks && Boolean(state.inputCacheId);
-        const source = usingCacheId
-            ? { cache_id: state.inputCacheId }
-            : upstreamSrc || (!hasInputLinks ? state.ownOutput : null) || state.ownOutput;
+        const source = getActiveSource();
         const usingOwnOutput = !usingCacheId && !upstreamSrc && Boolean(state.ownOutput);
 
         if (!source) {
@@ -1299,7 +1709,6 @@ function attachPreviewWidget(node) {
         }
 
         abBtn.style.display = usingOwnOutput ? "none" : "inline-block";
-        splitBtn.style.display = usingOwnOutput ? "none" : "inline-block";
 
         if (state.abortCtrl) {
             state.abortCtrl.abort();
@@ -1311,34 +1720,7 @@ function attachPreviewWidget(node) {
         const fitTargetSize = Math.min(1024, Math.max(384, Math.round(vpMax * dpr)));
         const cropSize = Math.min(512, Math.max(200, Math.round(vpMax)));
 
-        const previewParams = collectNodeParams(node);
-        // Before the graph executes, jumping across color-transform nodes lands on the raw LoadImage
-        // file (which is still sRGB). Avoid double-decoding it as LogC3/PQ/HLG until cache_id exists.
-        if (
-            !usingCacheId &&
-            upstreamSrc &&
-            upstreamSrc.direct === false &&
-            previewParams.input_space &&
-            previewParams.input_space !== "sRGB" &&
-            previewParams.input_space !== "Auto (Detect)"
-        ) {
-            previewParams.input_space = "sRGB";
-            state.proxyWarning = true;
-        } else {
-            state.proxyWarning = false;
-        }
-
-        if (state.splitEnabled && !usingOwnOutput) {
-            ensureRawSplitFrame(
-                source,
-                previewParams.input_space || "Auto (Detect)",
-                state.mode,
-                state.cx,
-                state.cy,
-                cropSize,
-                fitTargetSize
-            );
-        }
+        const previewParams = buildPreviewParamsForSource(source);
 
         const body = {
             node_class: node.comfyClass || node.type,
@@ -1386,7 +1768,7 @@ function attachPreviewWidget(node) {
             }
             state.lastBlobUrl = nextUrl;
 
-            img.onload = () => renderScopeOverlay();
+            img.onload = null;
             img.src = nextUrl;
             img.style.display = "block";
             placeholder.style.display = "none";
@@ -1394,7 +1776,7 @@ function attachPreviewWidget(node) {
         } catch (err) {
             if (err?.name === "AbortError") return;
             if (source.data_url) {
-                img.onload = () => renderScopeOverlay();
+                img.onload = null;
                 img.src = source.data_url;
                 img.style.display = "block";
                 placeholder.style.display = "none";
@@ -1413,24 +1795,56 @@ function attachPreviewWidget(node) {
         }, delayMs);
     }
 
-    splitLine.addEventListener("pointerdown", (ev) => {
-        ev.stopPropagation();
-        ev.preventDefault();
-        state.suppressNextClick = true;
-        const onMove = (mEv) => {
-            const rect = viewport.getBoundingClientRect();
-            if (rect.width <= 0) return;
-            const pct = ((mEv.clientX - rect.left) / rect.width) * 100.0;
-            state.splitPct = Math.max(2, Math.min(98, pct));
-            updateSplitOverlay();
-        };
-        const onUp = () => {
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
+    let nodePanning = false;
+    let nodePanMoved = false;
+    let nodePanX = 0;
+    let nodePanY = 0;
+    let nodeStartCx = 0.5;
+    let nodeStartCy = 0.5;
+
+    img.addEventListener("pointerdown", (ev) => {
+        if (state.mode !== "crop") return;
+        nodePanning = true;
+        nodePanMoved = false;
+        nodePanX = ev.clientX;
+        nodePanY = ev.clientY;
+        nodeStartCx = state.cx;
+        nodeStartCy = state.cy;
+        img.style.cursor = "grabbing";
+        img.setPointerCapture?.(ev.pointerId);
+    });
+
+    img.addEventListener("pointermove", (ev) => {
+        if (!nodePanning || state.mode !== "crop" || !state.origWidth || !state.origHeight) return;
+        const dx = ev.clientX - nodePanX;
+        const dy = ev.clientY - nodePanY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+            nodePanMoved = true;
+            state.suppressNextClick = true;
+        }
+        state.cx = Math.max(0, Math.min(1, nodeStartCx - dx / Math.max(state.origWidth, 1)));
+        state.cy = Math.max(0, Math.min(1, nodeStartCy - dy / Math.max(state.origHeight, 1)));
+    });
+
+    img.addEventListener("pointerup", () => {
+        if (!nodePanning) return;
+        nodePanning = false;
+        img.style.cursor = state.mode === "crop" ? "grab" : "zoom-in";
+        if (nodePanMoved) {
+            scheduleRefresh(10);
+            state._onExternalRefresh?.();
             setTimeout(() => { state.suppressNextClick = false; }, 30);
-        };
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
+        }
+    });
+
+    img.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
+        if (state.mode !== "fit") {
+            state.mode = "fit";
+            updateHeaderVisuals();
+            scheduleRefresh(0);
+            state._onExternalRefresh?.();
+        }
     });
 
     img.addEventListener("click", (ev) => {
@@ -1447,6 +1861,7 @@ function attachPreviewWidget(node) {
         }
         updateHeaderVisuals();
         scheduleRefresh(0);
+        state._onExternalRefresh?.();
     });
 
     modeBadge.addEventListener("click", (ev) => {
@@ -1454,6 +1869,7 @@ function attachPreviewWidget(node) {
         state.mode = state.mode === "crop" ? "fit" : "crop";
         updateHeaderVisuals();
         scheduleRefresh(0);
+        state._onExternalRefresh?.();
     });
 
     abBtn.addEventListener("click", (ev) => {
@@ -1461,28 +1877,31 @@ function attachPreviewWidget(node) {
         state.bypass = !state.bypass;
         updateHeaderVisuals();
         scheduleRefresh(0);
+        state._onExternalRefresh?.();
     });
 
-    splitBtn.addEventListener("click", (ev) => {
+    fetchBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        state.splitEnabled = !state.splitEnabled;
-        updateHeaderVisuals();
-        if (state.splitEnabled) {
-            scheduleRefresh(0);
+        fetchUpstreamFrame(Boolean(ev.shiftKey));
+    });
+
+    function setWidgetValueFromExternal(name, value) {
+        const w = node.widgets?.find((cw) => cw?.name === name);
+        if (!w) return;
+        state._updatingFromStudio = true;
+        try {
+            w.value = value;
+            if (typeof w.callback === "function") {
+                w.callback(value);
+            }
+            node.setDirtyCanvas?.(true, true);
+            app.graph?.setDirtyCanvas?.(true, true);
+        } finally {
+            state._updatingFromStudio = false;
         }
-    });
+    }
 
-    scopeBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const order = ["off", "zones", "parade"];
-        const idx = (order.indexOf(state.scopeMode) + 1) % order.length;
-        state.scopeMode = order[idx];
-        updateHeaderVisuals();
-        renderScopeOverlay();
-    });
-
-    resetBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
+    function resetAllDefaults() {
         if (!Array.isArray(node.widgets)) return;
         state.bulkUpdating = true;
         try {
@@ -1502,6 +1921,25 @@ function attachPreviewWidget(node) {
             state.bulkUpdating = false;
         }
         scheduleRefresh(0);
+    }
+
+    fullBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openFullscreenStudio(node, state, {
+            getActiveSource,
+            buildPreviewParams: buildPreviewParamsForSource,
+            setWidgetValue: setWidgetValueFromExternal,
+            syncHeader: () => updateHeaderVisuals(),
+            scheduleNodeRefresh: scheduleRefresh,
+            fetchUpstream: fetchUpstreamFrame,
+            resetDefaults: resetAllDefaults,
+        });
+    });
+
+    resetBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        resetAllDefaults();
+        state._onExternalRefresh?.();
     });
 
     domWidget = node.addDOMWidget("filmlab_preview", "preview", root, {
@@ -1694,6 +2132,9 @@ function attachPreviewWidget(node) {
                         syncSectionVisibility(false);
                     }
                     scheduleRefresh(isToggle ? 20 : 110);
+                    if (!state._updatingFromStudio) {
+                        state._onExternalRefresh?.();
+                    }
                 }
                 return res;
             };
@@ -1756,11 +2197,13 @@ function attachPreviewWidget(node) {
     };
 
     function applyExecutedOutput(output) {
+        state.fetchingUpstream = false;
         const previewList = output?.filmlab_preview || output?.images;
         if (previewList?.length) {
             state.ownOutput = previewList[0];
             state.inputCacheId = previewList[0]?.input_cache_id || null;
             scheduleRefresh(20);
+            state._onExternalRefresh?.();
         }
     }
 
@@ -1781,11 +2224,18 @@ function attachPreviewWidget(node) {
             clearTimeout(state.resizeTimer);
             state.resizeTimer = null;
         }
+        if (state.debounceTimer) {
+            clearTimeout(state.debounceTimer);
+            state.debounceTimer = null;
+        }
         clearPreview();
         return origRemoved?.apply(this, arguments);
     };
 
-    node._filmlabScheduleRefresh = scheduleRefresh;
+    node._filmlabScheduleRefresh = (delayMs = 120) => {
+        scheduleRefresh(delayMs);
+        state._onExternalRefresh?.();
+    };
     node._filmlabOnExecutedOutput = applyExecutedOutput;
     node._filmlabInvalidateInputCache = () => {
         state.inputCacheId = null;

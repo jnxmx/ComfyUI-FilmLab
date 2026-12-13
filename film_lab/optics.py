@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 from typing import Any, Dict, Tuple
 
@@ -208,14 +209,30 @@ def apply_gate_weave(
     ).clamp(min=0.0)
 
 
-def _separable_gaussian_blur(x_bchw: torch.Tensor, sigma: float) -> torch.Tensor:
+@lru_cache(maxsize=128)
+def _cached_gaussian_1d(
+    radius: int,
+    sigma_q: float,
+    device_type: str,
+    device_index: int,
+    dtype_str: str = "float32",
+) -> torch.Tensor:
+    device = torch.device(device_type, device_index) if device_type == "cuda" else torch.device(device_type)
+    dtype = torch.float16 if dtype_str == "float16" else torch.float32
+    coords = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)
+    kernel_1d = torch.exp(-0.5 * (coords / max(sigma_q, 1e-4)) ** 2)
+    return (kernel_1d / kernel_1d.sum().clamp(min=1e-8)).to(dtype=dtype)
+
+
+def _separable_gaussian_blur(
+    x_bchw: torch.Tensor,
+    sigma: float,
+    keep_dtype: bool = False,
+) -> torch.Tensor:
     if sigma <= 1e-4:
         return x_bchw
     b, c, h, w = x_bchw.shape
     radius = max(1, min(12, int(math.ceil(2.8 * sigma))))
-    coords = torch.arange(-radius, radius + 1, device=x_bchw.device, dtype=torch.float32)
-    kernel_1d = torch.exp(-0.5 * (coords / sigma) ** 2)
-    kernel_1d = kernel_1d / kernel_1d.sum()
 
     # Keep padding smaller than spatial dims for tiny test tensors
     pad_x = min(radius, max(w - 1, 0))
@@ -224,26 +241,22 @@ def _separable_gaussian_blur(x_bchw: torch.Tensor, sigma: float) -> torch.Tensor
         return x_bchw
 
     if pad_x != radius or pad_y != radius:
-        # Fallback cropped kernel if tensor is tiny
-        r = min(pad_x, pad_y)
-        coords = torch.arange(-r, r + 1, device=x_bchw.device, dtype=torch.float32)
-        kernel_1d = torch.exp(-0.5 * (coords / sigma) ** 2)
-        kernel_1d = kernel_1d / kernel_1d.sum()
-        radius = r
+        radius = min(pad_x, pad_y)
+
+    compute_dtype = torch.float16 if x_bchw.device.type == "cuda" else torch.float32
+    dtype_str = "float16" if compute_dtype == torch.float16 else "float32"
+    dev_idx = x_bchw.device.index if x_bchw.device.index is not None else 0
+    kernel_1d = _cached_gaussian_1d(radius, round(float(sigma), 4), x_bchw.device.type, dev_idx, dtype_str)
 
     k_h = kernel_1d.view(1, 1, 1, -1).expand(c, 1, 1, -1)
     k_v = kernel_1d.view(1, 1, -1, 1).expand(c, 1, -1, 1)
 
-    compute_dtype = torch.float16 if x_bchw.device.type == "cuda" else torch.float32
     y = x_bchw.to(dtype=compute_dtype)
-    k_h = k_h.to(dtype=compute_dtype)
-    k_v = k_v.to(dtype=compute_dtype)
-
     y = F.pad(y, (radius, radius, 0, 0), mode="reflect")
     y = F.conv2d(y, k_h, groups=c)
     y = F.pad(y, (0, 0, radius, radius), mode="reflect")
     y = F.conv2d(y, k_v, groups=c)
-    return y.to(dtype=torch.float32)
+    return y if keep_dtype else y.to(dtype=torch.float32)
 
 
 def apply_pre_mtf(x_bchw: torch.Tensor, blur_sigma: float) -> torch.Tensor:
@@ -263,7 +276,9 @@ def apply_veiling_glare(
         return linear_bchw
     _, _, h, w = linear_bchw.shape
     glare_radius = max(16.0, 0.06 * float(max(h, w)))
-    scattered = _multi_scale_scatter(linear_bchw.clamp(min=0.0), glare_radius)
+    x_pos = linear_bchw.clamp(min=0.0)
+    x_cap = x_pos / (1.0 + x_pos / 2.2)
+    scattered = _multi_scale_scatter(x_cap, glare_radius)
     return ((1.0 - g) * linear_bchw + g * scattered).clamp(min=0.0)
 
 
@@ -284,59 +299,96 @@ def apply_frieser_turbidity(
     if s <= 1e-5 or linear_bchw.shape[1] != 3:
         return linear_bchw
 
-    out_channels = []
-    # 3-scale exponential/Bessel-K0 approximation ratios & weights
+    _, _, h, w = linear_bchw.shape
+    if h < 2 or w < 2:
+        return linear_bchw
+
     scale_mults = (0.55, 1.65, 4.00)
     scale_wts = (0.42, 0.36, 0.22)
+    ell_pxs = [float(turbidity_um[ci]) * 2.2 * float(px_per_um) * s for ci in range(3)]
+    w_scats = [
+        0.0
+        if ell_pxs[ci] <= 0.02
+        else min(1.0 - (min(max(float(unscattered_frac[ci]), 0.15), 0.95) ** (1.35 * s)), 0.92)
+        for ci in range(3)
+    ]
+    if max(w_scats) <= 1e-6:
+        return linear_bchw
 
-    for ci in range(3):
-        ch = linear_bchw[:, ci : ci + 1]
-        # 2.2x physical emulsion+gate MTF calibration so 50% MTF matches ~35-45 cy/mm datasheets
-        ell_px = float(turbidity_um[ci]) * 2.2 * float(px_per_um) * s
-        if ell_px <= 0.02:
-            out_channels.append(ch)
-            continue
+    compute_dtype = torch.float16 if linear_bchw.device.type == "cuda" else torch.float32
+    x_c = linear_bchw.to(dtype=compute_dtype)
+    halo = torch.zeros_like(x_c)
+    max_r_allowed = min(12, h - 1, w - 1)
 
-        # Smooth physical scattering weight: 0 at s=0, base_scatter at s=1.0, up to 0.92 at high s
-        unscat = min(max(float(unscattered_frac[ci]), 0.15), 0.95)
-        w_scat = min(1.0 - (unscat ** (1.35 * s)), 0.92)
+    for mult, wt in zip(scale_mults, scale_wts):
+        sigmas = [min(max(ell_pxs[ci] * mult, 0.35), 14.0) if w_scats[ci] > 1e-6 else 0.0 for ci in range(3)]
+        max_r = max(1, min(max_r_allowed, int(math.ceil(2.8 * max(sigmas)))))
+        coords = torch.arange(-max_r, max_r + 1, device=linear_bchw.device, dtype=torch.float32)
+        ker_rows = []
+        for ci in range(3):
+            sig = sigmas[ci]
+            if sig <= 0.05:
+                row = torch.zeros_like(coords)
+                row[max_r] = 1.0
+            else:
+                row = torch.exp(-0.5 * (coords / sig) ** 2)
+                row = row / row.sum().clamp(min=1e-8)
+            ker_rows.append(row)
+        k_rgb = torch.stack(ker_rows, dim=0).to(dtype=compute_dtype)
+        k_h = k_rgb.view(3, 1, 1, -1)
+        k_v = k_rgb.view(3, 1, -1, 1)
+        y = F.pad(x_c, (max_r, max_r, 0, 0), mode="reflect")
+        y = F.conv2d(y, k_h, groups=3)
+        y = F.pad(y, (0, 0, max_r, max_r), mode="reflect")
+        y = F.conv2d(y, k_v, groups=3)
+        halo = halo + wt * y
 
-        halo = torch.zeros_like(ch)
-        for mult, wt in zip(scale_mults, scale_wts):
-            sigma = min(max(ell_px * mult, 0.35), 14.0)
-            halo = halo + wt * _separable_gaussian_blur(ch, sigma)
-
-        out_channels.append((1.0 - w_scat) * ch + w_scat * halo)
-
-    return torch.cat(out_channels, dim=1).clamp(min=0.0)
+    w_t = linear_bchw.new_tensor(w_scats, dtype=compute_dtype).view(1, 3, 1, 1)
+    return ((1.0 - w_t) * x_c + w_t * halo).to(dtype=torch.float32).clamp(min=0.0)
 
 
 def _multi_scale_scatter(src: torch.Tensor, radius: float) -> torch.Tensor:
     """O(HW) 4-octave dual-exponential pyramid scatter (independent of radius up to 120+ px)."""
     _, _, h, w = src.shape
     weights = (0.22, 0.28, 0.28, 0.22)
-    accum = torch.zeros_like(src)
-    cur = src
+    eff_radius = float(radius)
 
-    base_sigma = max(0.8, float(radius) / 5.0)
+    # Wide diffuse scatter has negligible energy above half-Nyquist: process at 0.5x for large images.
+    did_pre_down = eff_radius >= 14.0 and h >= 256 and w >= 256
+    if did_pre_down:
+        cur = F.interpolate(src, size=(h // 2, w // 2), mode="area")
+        eff_radius *= 0.5
+        wh, ww = cur.shape[2], cur.shape[3]
+    else:
+        cur = src
+        wh, ww = h, w
+
+    compute_dtype = torch.float16 if src.device.type == "cuda" else torch.float32
+    accum = torch.zeros_like(cur, dtype=compute_dtype)
+    cur = cur.to(dtype=compute_dtype)
+    base_sigma = max(0.8, eff_radius / 5.0)
 
     for lvl, wt in enumerate(weights):
         sigma_lvl = min(max(base_sigma / (1.0 + 0.35 * lvl), 0.7), 8.0)
-        blurred = _separable_gaussian_blur(cur, sigma_lvl)
-        if lvl > 0:
-            blurred = F.interpolate(
-                blurred, size=(h, w), mode="bilinear", align_corners=False
-            )
-        accum = accum + wt * blurred
+        blurred = _separable_gaussian_blur(cur, sigma_lvl, keep_dtype=True)
+        up = (
+            blurred
+            if lvl == 0
+            else F.interpolate(blurred, size=(wh, ww), mode="bilinear", align_corners=False)
+        )
+        accum.add_(up, alpha=wt)
 
         if lvl < len(weights) - 1:
-            nh = max(2, cur.shape[2] // 2)
-            nw = max(2, cur.shape[3] // 2)
+            nh = max(2, blurred.shape[2] // 2)
+            nw = max(2, blurred.shape[3] // 2)
             if nh >= 2 and nw >= 2:
                 cur = F.interpolate(blurred, size=(nh, nw), mode="bilinear", align_corners=False)
             else:
                 cur = blurred
 
+    accum = accum.to(dtype=torch.float32)
+    if did_pre_down:
+        accum = F.interpolate(accum, size=(h, w), mode="bilinear", align_corners=False)
     return accum
 
 
@@ -352,15 +404,17 @@ def apply_lens_diffusion(
         return linear_bchw
 
     x = linear_bchw.clamp(min=0.0)
+    x_cap = x / (1.0 + x / 3.0)
     sc = max(float(res_scale), 0.25)
-    near = _multi_scale_scatter(x, max(4.0, 10.0 * sc))
-    wide = _multi_scale_scatter(x, max(12.0, 38.0 * sc))
+    near = _multi_scale_scatter(x_cap, max(4.0, 10.0 * sc))
+    wide = _multi_scale_scatter(x_cap, max(12.0, 38.0 * sc))
     halo = 0.55 * near + 0.45 * wide
 
     ftype = str(filter_type or "Black Pro-Mist")
     if ftype == "Glimmerglass":
         # Preserves deeper contrast while wrapping speculars in pearlescent bloom
         hi = F.softplus((x - 0.35) * 8.0) / 8.0
+        hi = hi / (1.0 + hi / 4.2)
         hi_scatter = 0.60 * _multi_scale_scatter(hi, max(6.0, 14.0 * sc)) + 0.40 * _multi_scale_scatter(hi, max(14.0, 42.0 * sc))
         return ((1.0 - min(0.08 * s, 0.25)) * x + min(0.08 * s, 0.25) * halo + 0.42 * s * hi_scatter).clamp(min=0.0)
 
@@ -369,11 +423,13 @@ def apply_lens_diffusion(
         mix_c = min(0.24 * s, 0.60)
         base = (1.0 - mix_c) * x + mix_c * soft_core
         hi = F.softplus((x - 0.30) * 8.0) / 8.0
+        hi = hi / (1.0 + hi / 4.2)
         return (base + 0.30 * s * _multi_scale_scatter(hi, max(10.0, 32.0 * sc))).clamp(min=0.0)
 
     # Black Pro-Mist: gentle shadow-lifting veiling mist + warm highlight halation bloom
     mist_w = min(0.14 * s, 0.38)
     hi = F.softplus((x - 0.28) * 8.0) / 8.0
+    hi = hi / (1.0 + hi / 4.2)
     hi_halo = 0.50 * _multi_scale_scatter(hi, max(6.0, 12.0 * sc)) + 0.50 * _multi_scale_scatter(hi, max(14.0, 40.0 * sc))
     warm_tint = x.new_tensor((1.03, 1.00, 0.96)).view(1, 3, 1, 1) if x.shape[1] == 3 else 1.0
     return ((1.0 - mist_w) * x + mist_w * halo + 0.32 * s * hi_halo * warm_tint).clamp(min=0.0)
@@ -434,6 +490,9 @@ def apply_halation_and_bloom(
             excess = luma.clamp(min=0.0)
         else:
             excess = F.softplus((luma - t_lin) * 10.0) / 10.0
+        # Soft-saturate extreme HDR specular excess so bright >1.0 pixels produce lush halation
+        # without flooding dark frames 4x harder than SDR.
+        excess = excess / (1.0 + excess / 1.45)
 
         # Tier 1: Tight Fresnel/TIR core (inner amber-red core + wider deep red fringe)
         core_rad = max(2.0, float(halation_radius))
@@ -467,11 +526,13 @@ def apply_halation_and_bloom(
         out = out + hal_s * halo_rgb
     elif hal_s > 1e-5:
         excess = linear_bchw.clamp(min=0.0) if t_lin <= 1e-5 else (F.softplus((linear_bchw - t_lin) * 10.0) / 10.0)
+        excess = excess / (1.0 + excess / 1.45)
         out = out + hal_s * _multi_scale_scatter(excess, max(2.0, float(halation_radius)))
 
     if blm_s > 1e-5:
         t_blm = 0.0 if t_lin <= 1e-5 else t_lin * 0.85
         excess_rgb = linear_bchw.clamp(min=0.0) if t_blm <= 1e-5 else (F.softplus((linear_bchw - t_blm) * 10.0) / 10.0)
+        excess_rgb = excess_rgb / (1.0 + excess_rgb / 1.45)
         bloom = _multi_scale_scatter(excess_rgb, max(12.0, float(halation_radius) * 1.25))
         out = out + blm_s * bloom
 

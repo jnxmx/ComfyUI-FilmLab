@@ -50,6 +50,7 @@ class FilmLabEmulationV3(io.ComfyNode):
             node_id="FilmLabEmulation",
             display_name="FilmLab (Film Emulation Studio)",
             category="image/film",
+            is_output_node=True,
             search_aliases=[
                 "film grain",
                 "halation",
@@ -211,6 +212,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                     max=1.5,
                     step=0.05,
                     tooltip="Pre-lens optical Mie diffusion filter strength (Black Pro-Mist / Glimmerglass / HBM).",
+                    advanced=True,
                 ),
                 io.Float.Input(
                     "turbidity_strength",
@@ -219,6 +221,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                     max=2.5,
                     step=0.05,
                     tooltip="Frieser multi-layer emulsion light scattering multiplier (1.0 = physical datasheet, R > G > B).",
+                    advanced=True,
                 ),
                 io.Float.Input(
                     "halation_strength",
@@ -243,6 +246,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                     max=2.0,
                     step=0.05,
                     tooltip="Procedural dust specks, lint hairs, and transport micro-scratches.",
+                    advanced=True,
                 ),
                 io.Combo.Input(
                     "lens_diffusion_filter",
@@ -380,6 +384,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                     max=3.0,
                     step=0.25,
                     tooltip="Push/Pull chemical processing in stops (synchronously shifts contrast, base fog, Eberhard edge, and grain size).",
+                    advanced=True,
                 ),
                 io.Float.Input(
                     "bleach_bypass",
@@ -388,6 +393,7 @@ class FilmLabEmulationV3(io.ComfyNode):
                     max=1.0,
                     step=0.05,
                     tooltip="Retained metallic silver density (ENR/Bleach Bypass) in Beer-Lambert spectral integration.",
+                    advanced=True,
                 ),
                 io.Float.Input(
                     "warmth",

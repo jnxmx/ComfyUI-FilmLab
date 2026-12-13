@@ -13,7 +13,7 @@ from film_lab.dispatch import run_film_pipeline_streaming
 from film_lab.optics import OPTICS_PRESET_NAMES, OPTICS_PRESETS
 from film_lab.presets import FILM_FORMAT_SPECS, FILM_STOCK_PRESETS, get_film_format_spec
 from film_lab.preview_api import render_preview_tensor
-from film_lab.spectral import READOUT_MODES, evaluate_spectral_readout_exact
+from film_lab.spectral import READOUT_MODES, apply_spectral_readout, evaluate_spectral_readout_exact
 
 
 def _midtone_linear_gamma(stock_name: str, readout_mode: str) -> float:
@@ -270,7 +270,7 @@ def test_saturated_primary_grain_does_not_explode():
 
 
 def test_all_film_stocks_have_calibrated_grain_defaults():
-    """All 12 film stocks expose calibrated radius/strength presets ordered monotonically by ISO speed."""
+    """All 24 film stocks expose calibrated radius/strength presets ordered monotonically by ISO speed."""
     for name, stock in FILM_STOCK_PRESETS.items():
         assert 0.04 <= stock.default_radius <= 0.18, f"{name} radius out of range: {stock.default_radius}"
         assert 0.15 <= stock.default_strength <= 0.45, f"{name} strength out of range: {stock.default_strength}"
@@ -281,3 +281,71 @@ def test_all_film_stocks_have_calibrated_grain_defaults():
     cs800t = FILM_STOCK_PRESETS["CineStill 800T (Remjet Off)"]
     assert velvia.default_radius < v250d.default_radius < v500t.default_radius < cs800t.default_radius
     assert velvia.default_strength < v250d.default_strength < v500t.default_strength < cs800t.default_strength
+
+
+def test_fast_grid_sample_lut_matches_exact_71_band():
+    """Fast 5D grid_sample LUT lookup must stay within <0.005 max abs error and preserve R/G/B orientation."""
+    torch.manual_seed(42)
+    pts = torch.rand(256, 3)
+    asym = torch.tensor([[0.90, 0.10, 0.20], [0.10, 0.85, 0.15], [0.15, 0.20, 0.92]], dtype=torch.float32)
+    test_u = torch.cat([pts, asym], dim=0)
+    u_bchw = test_u.t().view(1, 3, -1, 1)
+
+    for stock_name in ("Kodak Vision3 500T", "Kodak Portra 160", "Fujichrome Provia 100F", "Kodak 5222 Double-X (B&W)"):
+        st = FILM_STOCK_PRESETS[stock_name]
+        for rmode in READOUT_MODES:
+            exact = evaluate_spectral_readout_exact(
+                test_u,
+                st.spectral_profile,
+                st.is_reversal,
+                st.bw,
+                rmode,
+                st.hd_dmin,
+                st.hd_dmax,
+                orange_mask=st.orange_mask_strength,
+                hdr_headroom=False,
+            )
+            fast = apply_spectral_readout(u_bchw, st, readout_mode=rmode, hdr_headroom=False)[0, :, :, 0].t()
+            err = (exact - fast).abs().max().item()
+            assert err < 0.005, f"LUT err {err:.5f} >= 0.005 for {stock_name} / {rmode}"
+
+
+def test_hdr_to_sdr_shadow_midtone_parity_and_headroom():
+    """HDR inputs mapped to sRGB keep shadow/midtone parity with SDR and unclipped highlight rolloff."""
+    sdr_vals = torch.tensor([0.05, 0.18, 0.40, 0.65, 0.85, 0.96], dtype=torch.float32)
+    sdr_strip = sdr_vals.view(1, 1, 6, 1).expand(1, 32, 6, 3).clone()
+    sdr_big = torch.nn.functional.interpolate(
+        sdr_strip.permute(0, 3, 1, 2), size=(96, 384), mode="nearest"
+    ).permute(0, 2, 3, 1).contiguous()
+
+    hdr_lin = torch.tensor([0.0044, 0.0308, 0.1655, 0.5896, 1.4742, 2.5553], dtype=torch.float32)
+    hdr_strip = hdr_lin.view(1, 1, 6, 1).expand(1, 32, 6, 3).clone()
+    hdr_big = from_linear(
+        torch.nn.functional.interpolate(hdr_strip.permute(0, 3, 1, 2), size=(96, 384), mode="nearest"),
+        "HDR",
+    ).permute(0, 2, 3, 1).contiguous()
+
+    def _cols(t: torch.Tensor):
+        return [float(t[0, 48, c, 0]) for c in (32, 96, 160, 224, 288, 352)]
+
+    for kw in (
+        dict(enable_grain=False, enable_halation_gate=True, enable_film_color=False, film_stock="Clean (Grain Only)"),
+        dict(enable_grain=False, enable_halation_gate=False, enable_film_color=True, film_stock="Kodak Vision3 500T"),
+        dict(enable_grain=False, enable_halation_gate=True, enable_film_color=True, film_stock="Kodak Vision3 500T"),
+    ):
+        cs = _cols(run_film_pipeline_streaming(sdr_big, input_space="sRGB", output_space="sRGB", dither="Off", **kw))
+        ch = _cols(run_film_pipeline_streaming(hdr_big, input_space="HDR", output_space="sRGB", dither="Off", **kw))
+        assert abs(ch[0] - cs[0]) < 0.025, f"Shadow diverged: HDR {ch[0]:.4f} vs SDR {cs[0]:.4f}"
+        assert abs(ch[1] - cs[1]) < 0.035, f"Midtone diverged: HDR {ch[1]:.4f} vs SDR {cs[1]:.4f}"
+        assert ch[4] <= ch[5] <= 0.9999, f"Highlights not smooth: {ch}"
+
+    hdr_lin_out = run_film_pipeline_streaming(
+        hdr_big,
+        input_space="HDR",
+        output_space="Linear",
+        dither="Off",
+        enable_grain=False,
+        enable_halation_gate=True,
+        enable_film_color=True,
+    )
+    assert hdr_lin_out.max().item() > 1.20, f"Linear HDR headroom lost: {hdr_lin_out.max().item():.4f}"

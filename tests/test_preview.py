@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from __init__ import NODE_CLASS_MAPPINGS, WEB_DIRECTORY
-from film_lab.preview_api import render_preview_tensor
+from film_lab.preview_api import render_preview_tensor, render_stock_gallery
 
 
 def test_web_directory_exported():
@@ -118,3 +118,13 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
     )
     assert crop_out.std().item() > 0.075
     assert crop_out.std().item() > small_out.std().item() * 1.25
+
+
+def test_render_stock_gallery_returns_all_24_stocks():
+    img = torch.rand((1, 96, 128, 3), dtype=torch.float32)
+    items = render_stock_gallery(img, params={"readout_mode": "Scanner (Direct)"}, thumb_width=96)
+    assert len(items) == 24
+    categories = {item["category"] for item in items}
+    assert {"Cinema Negative", "Still Negative", "Slide / Reversal", "B&W"}.issubset(categories)
+    for item in items:
+        assert item["data_url"].startswith("data:image/png;base64,")
