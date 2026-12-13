@@ -19,6 +19,8 @@ import torch
 import torch.nn.functional as F
 
 from .color_srgb import (
+    NODE_INPUT_COLOR_SPACES,
+    OUTPUT_COLOR_SPACES,
     apply_film_stock_color,
     compress_highlights,
     detect_input_color_space,
@@ -28,8 +30,9 @@ from .color_srgb import (
     to_linear,
 )
 from .dispatch import render_stochastic_grain, run_film_pipeline_streaming
-from .optics import OPTICS_PRESETS, apply_halation_and_bloom, apply_pre_mtf
-from .presets import FILM_STOCK_PRESETS
+from .optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES, OPTICS_PRESETS, apply_halation_and_bloom, apply_pre_mtf
+from .presets import FILM_FORMATS, FILM_STOCK_PRESETS, GRAIN_MODES
+from .spectral import ILLUMINANT_FILTERS, READOUT_MODES
 
 logger = logging.getLogger("ComfyUI-FilmLab")
 
@@ -123,21 +126,30 @@ def _stock_category(stock_name: str, stock: Any) -> str:
     return "Still Negative"
 
 
-def render_stock_gallery(
-    img_bhwc: torch.Tensor,
-    params: Optional[Dict[str, Any]] = None,
-    thumb_width: int = 192,
-) -> list[Dict[str, Any]]:
-    """Render fast grain-free thumbnail previews for every film stock in FILM_STOCK_PRESETS."""
-    if img_bhwc.dim() == 3:
-        img_bhwc = img_bhwc.unsqueeze(0)
-    frame = img_bhwc[:1, ..., :3].float().cpu()
-    p = params or {}
-    input_space = str(p.get("input_space", "Auto (Detect)"))
-    eff_in = detect_input_color_space(frame) if input_space == "Auto (Detect)" else input_space
-    raw_out_space = str(p.get("output_space", "sRGB"))
-    eff_out = eff_in if (not raw_out_space or raw_out_space == "Match Input") else raw_out_space
+def _stock_subtitle(stock_name: str, stock: Any) -> str:
+    if stock_name == "Clean (Grain Only)":
+        return "Identity Color · Grain Only"
+    if getattr(stock, "bw", False):
+        return f"B&W Silver · {int(round(stock.native_kelvin))}K"
+    if getattr(stock, "is_reversal", False):
+        return "E-6 Slide · Reversal"
+    kelvin = int(round(getattr(stock, "native_kelvin", 5500.0)))
+    if getattr(stock, "remjet_transmission", 0.3) >= 0.9:
+        return f"{kelvin}K · No Remjet"
+    if any(k in stock_name for k in ("Vision3", "Eterna")):
+        return f"{kelvin}K · Cinema Neg"
+    return f"{kelvin}K · Still Neg"
 
+
+def _space_category(name: str, is_output: bool = False) -> str:
+    if name in ("Auto (Detect)", "Match Input", "sRGB", "Rec.709"):
+        return "Display" if is_output else "Auto & Display"
+    if name.startswith("HDR") or name in ("Linear", "ACEScg"):
+        return "HDR & Linear"
+    return "Cinema Log"
+
+
+def _resize_thumb(frame: torch.Tensor, thumb_width: int) -> Tuple[torch.Tensor, int, int]:
     _, orig_h, orig_w, _ = frame.shape
     tw = max(64, min(int(thumb_width), 320))
     scale = min(1.0, float(tw) / max(orig_h, orig_w))
@@ -145,73 +157,400 @@ def render_stock_gallery(
     fw = max(16, int(round(orig_w * scale)))
     if fh != orig_h or fw != orig_w:
         thumb = (
-            F.interpolate(
-                frame.permute(0, 3, 1, 2),
-                size=(fh, fw),
-                mode="area",
-            )
+            F.interpolate(frame.permute(0, 3, 1, 2), size=(fh, fw), mode="area")
             .permute(0, 2, 3, 1)
             .contiguous()
         )
     else:
         thumb = frame.contiguous()
+    return thumb, fw, fh
 
-    film_format = str(p.get("film_format", "35mm 4-Perf"))
-    opt_args = _resolve_optics_kwargs(p)
-    be = str(p.get("backend", "auto"))
+
+def _gallery_base_kwargs(p: Dict[str, Any], eff_in: str, raw_out_space: str, ref_w: int) -> Dict[str, Any]:
+    return {
+        "film_stock": str(p.get("film_stock", "Kodak Vision3 500T")),
+        "film_format": str(p.get("film_format", "35mm 4-Perf")),
+        "readout_mode": str(p.get("readout_mode", "Scanner (Direct)")),
+        "illuminant_filter": str(p.get("illuminant_filter", "Auto (Stock Balanced)")),
+        "quality": "draft",
+        "optics_preset": "Custom (Manual)",
+        "highlight_expansion": float(p.get("highlight_expansion", 0.65)),
+        "gate_weave": 0.0,
+        "film_breath": 0.0,
+        "gate_overscan": 0.0,
+        "callier_factor": float(p.get("callier_factor", 0.20)),
+        "exposure_ev": float(p.get("exposure_ev", 0.0)),
+        "push_pull": float(p.get("push_pull", 0.0)),
+        "printer_red": float(p.get("printer_red", 0.0)),
+        "printer_green": float(p.get("printer_green", 0.0)),
+        "printer_blue": float(p.get("printer_blue", 0.0)),
+        "bleach_bypass": float(p.get("bleach_bypass", 0.0)),
+        "pre_flash": float(p.get("pre_flash", 0.0)),
+        "dir_strength": float(p.get("dir_strength", 0.85)),
+        "color_strength": float(p.get("color_strength", 0.85)),
+        "warmth": float(p.get("warmth", 0.0)),
+        "subtractive_sat_offset": float(p.get("subtractive_sat_offset", 0.0)),
+        "shadow_toe_offset": float(p.get("shadow_toe_offset", 0.0)),
+        "black_lift_offset": float(p.get("black_lift_offset", 0.0)),
+        "dither": "Off",
+        "input_space": eff_in,
+        "output_space": raw_out_space,
+        "chunk_size": 1,
+        "backend": str(p.get("backend", "auto")),
+        "reference_frame_width": ref_w,
+        "seed": int(p.get("seed", 12345)),
+        "temporal_seed": "fixed",
+    }
+
+
+def _encode_tensor_data_url(vis_bhwc: torch.Tensor) -> str:
+    b64 = base64.b64encode(_tensor_to_png_bytes(vis_bhwc)).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def _prepare_gallery_context(
+    img_bhwc: torch.Tensor,
+    params: Optional[Dict[str, Any]],
+    thumb_width: int,
+) -> Dict[str, Any]:
+    if img_bhwc.dim() == 3:
+        img_bhwc = img_bhwc.unsqueeze(0)
+    frame = img_bhwc[:1, ..., :3].float().cpu()
+    p = params or {}
+    input_space = str(p.get("input_space", "Auto (Detect)"))
+    detected_space = detect_input_color_space(frame)
+    eff_in = detected_space if input_space == "Auto (Detect)" else input_space
+    raw_out_space = str(p.get("output_space", "sRGB"))
+    eff_out = eff_in if (not raw_out_space or raw_out_space == "Match Input") else raw_out_space
+    thumb, fw, _ = _resize_thumb(frame, thumb_width)
+    _, orig_h, orig_w, _ = frame.shape
+    return {
+        "frame": frame,
+        "p": p,
+        "detected_space": detected_space,
+        "eff_in": eff_in,
+        "raw_out_space": raw_out_space,
+        "eff_out": eff_out,
+        "thumb": thumb,
+        "fw": fw,
+        "orig_h": orig_h,
+        "orig_w": orig_w,
+        "opt_args": _resolve_optics_kwargs(p),
+        "base_kw": _gallery_base_kwargs(p, eff_in, raw_out_space, fw),
+    }
+
+
+def _render_gallery_item(
+    patch: torch.Tensor,
+    *,
+    name: str,
+    category: str,
+    subtitle: str,
+    is_crop: bool,
+    display_space: str,
+    run_kwargs: Dict[str, Any],
+    raw_display: bool = False,
+) -> Dict[str, Any]:
+    rendered = run_film_pipeline_streaming(patch, **run_kwargs)
+    if raw_display:
+        vis = rendered.clamp(0.0, 1.0)
+    elif display_space != "sRGB" or float(rendered.max().item()) > 1.05 or float(rendered.min().item()) < -0.01:
+        vis = to_display_srgb(rendered, display_space)
+    else:
+        vis = rendered
+    return {
+        "name": name,
+        "category": category,
+        "subtitle": subtitle,
+        "is_crop": is_crop,
+        "data_url": _encode_tensor_data_url(vis),
+    }
+
+
+def _render_grain_crop_item(
+    crop_patch: torch.Tensor,
+    ctx: Dict[str, Any],
+    *,
+    name: str,
+    category: str,
+    subtitle: str,
+    crop_quality: str,
+    overrides: Dict[str, Any],
+) -> Dict[str, Any]:
+    p = ctx["p"]
+    kw = {
+        **ctx["base_kw"],
+        **ctx["opt_args"],
+        "enable_grain": True,
+        "enable_halation_gate": False,
+        "enable_film_color": bool(p.get("enable_film_color", True)),
+        "quality": crop_quality,
+        "grain_mode": str(p.get("grain_mode", "dye_clouds")),
+        "grain_radius": float(p.get("grain_radius", 0.13)),
+        "grain_dev": float(p.get("grain_dev", 0.22)),
+        "sigma_filter": float(p.get("sigma_filter", 0.65)),
+        "grain_strength": float(p.get("grain_strength", 0.32)),
+        "cloud_softness": float(p.get("cloud_softness", 1.0)),
+        "color_correlation": float(p.get("color_correlation", 0.68)),
+        "reference_frame_width": ctx["orig_w"],
+        **overrides,
+    }
+    return _render_gallery_item(
+        crop_patch,
+        name=name,
+        category=category,
+        subtitle=subtitle,
+        is_crop=True,
+        display_space=ctx["eff_out"],
+        run_kwargs=kw,
+    )
+
+
+def render_stock_gallery(
+    img_bhwc: torch.Tensor,
+    params: Optional[Dict[str, Any]] = None,
+    thumb_width: int = 192,
+) -> list[Dict[str, Any]]:
+    """Render fast grain-free thumbnail previews for every film stock in FILM_STOCK_PRESETS."""
+    ctx = _prepare_gallery_context(img_bhwc, params, thumb_width)
+    p = ctx["p"]
 
     results = []
     for stock_name, stock in FILM_STOCK_PRESETS.items():
-        rendered = run_film_pipeline_streaming(
-            thumb,
-            enable_grain=False,
-            enable_halation_gate=bool(p.get("enable_halation_gate", True)),
-            enable_film_color=True,
-            film_stock=stock_name,
-            film_format=film_format,
-            readout_mode=str(p.get("readout_mode", "Scanner (Direct)")),
-            illuminant_filter=str(p.get("illuminant_filter", "Auto (Stock Balanced)")),
-            quality="draft",
-            optics_preset="Custom (Manual)",
-            highlight_expansion=float(p.get("highlight_expansion", 0.65)),
-            **opt_args,
-            gate_weave=0.0,
-            film_breath=0.0,
-            gate_overscan=0.0,
-            callier_factor=float(p.get("callier_factor", 0.20)),
-            exposure_ev=float(p.get("exposure_ev", 0.0)),
-            push_pull=float(p.get("push_pull", 0.0)),
-            printer_red=float(p.get("printer_red", 0.0)),
-            printer_green=float(p.get("printer_green", 0.0)),
-            printer_blue=float(p.get("printer_blue", 0.0)),
-            bleach_bypass=float(p.get("bleach_bypass", 0.0)),
-            pre_flash=float(p.get("pre_flash", 0.0)),
-            dir_strength=float(p.get("dir_strength", 0.85)),
-            color_strength=float(p.get("color_strength", 0.85)),
-            warmth=float(p.get("warmth", 0.0)),
-            subtractive_sat_offset=float(p.get("subtractive_sat_offset", 0.0)),
-            shadow_toe_offset=float(p.get("shadow_toe_offset", 0.0)),
-            black_lift_offset=float(p.get("black_lift_offset", 0.0)),
-            dither="Off",
-            input_space=eff_in,
-            output_space=raw_out_space,
-            chunk_size=1,
-            backend=be,
-            reference_frame_width=fw,
+        kw = {
+            **ctx["base_kw"],
+            **ctx["opt_args"],
+            "enable_grain": False,
+            "enable_halation_gate": bool(p.get("enable_halation_gate", True)),
+            "enable_film_color": True,
+            "film_stock": stock_name,
+        }
+        item = _render_gallery_item(
+            ctx["thumb"],
+            name=stock_name,
+            category=_stock_category(stock_name, stock),
+            subtitle=_stock_subtitle(stock_name, stock),
+            is_crop=False,
+            display_space=ctx["eff_out"],
+            run_kwargs=kw,
         )
-        if eff_out != "sRGB" or float(rendered.max().item()) > 1.05 or float(rendered.min().item()) < -0.01:
-            rendered = to_display_srgb(rendered, eff_out)
-        b64 = base64.b64encode(_tensor_to_png_bytes(rendered)).decode("ascii")
-        results.append(
-            {
-                "name": stock_name,
-                "category": _stock_category(stock_name, stock),
-                "bw": bool(stock.bw),
-                "is_reversal": bool(stock.is_reversal),
-                "data_url": f"data:image/png;base64,{b64}",
-            }
-        )
+        item["bw"] = bool(stock.bw)
+        item["is_reversal"] = bool(stock.is_reversal)
+        results.append(item)
     return results
+
+
+_FORMAT_SUBTITLES = {
+    "65mm IMAX": "70.4mm Gate · Ultra-Fine",
+    "35mm VistaVision": "36.0mm Gate · Full Frame",
+    "35mm 4-Perf": "24.9mm Gate · Standard",
+    "Super 16mm": "12.5mm Gate · Gritty 16mm",
+    "Super 8": "5.8mm Gate · Heavy 8mm",
+    "Custom (Pixels)": "Manual Radius in px",
+}
+
+_GRAIN_MODE_META = {
+    "dye_clouds": ("Grain Physics", "Translucent CMY Dye Clouds"),
+    "luminance": ("Grain Physics", "Achromatic Silver Luma"),
+    "rgb": ("Grain Physics", "Uncorrelated RGB Channels"),
+}
+
+_OPTICS_SUBTITLES = {
+    "Modern Cinema (Clean)": "Clean glass · Subtle halation",
+    "Black Pro-Mist 1/4": "Highlight mist · Contrast bloom",
+    "Glimmerglass (Dreamy Glow)": "Dreamy sparkle glow",
+    "Vintage 1970s Prime": "Warm veil · Vignette · Soft MTF",
+    "Night Neon (Heavy Halation)": "Strong red backscatter",
+    "Archival / Home Movie": "Heavy weave · Dust · Bloom",
+    "Studio Technical (Crisp)": "Razor sharp · Minimal flare",
+    "Custom (Manual)": "Uses your manual sliders",
+}
+
+_DIFFUSION_SUBTITLES = {
+    "Black Pro-Mist": "Shadow-preserving halation mist",
+    "Glimmerglass": "Crisp sparkle highlight halo",
+    "Hollywood Black Magic": "Warm vintage soft veil",
+}
+
+
+def render_option_gallery(
+    img_bhwc: torch.Tensor,
+    field_name: str,
+    params: Optional[Dict[str, Any]] = None,
+    thumb_width: int = 192,
+) -> list[Dict[str, Any]]:
+    """Render live visual preview thumbnails for any supported FilmLab selector field."""
+    if field_name == "film_stock":
+        return render_stock_gallery(img_bhwc, params=params, thumb_width=thumb_width)
+
+    ctx = _prepare_gallery_context(img_bhwc, params, thumb_width)
+    p = ctx["p"]
+    thumb = ctx["thumb"]
+    opt_args = ctx["opt_args"]
+    base_kw = ctx["base_kw"]
+    eff_out = ctx["eff_out"]
+
+    crop_sz = max(96, min(int(thumb_width), ctx["orig_h"], ctx["orig_w"], 160))
+    crop_quality = "fast" if torch.cuda.is_available() else "draft"
+    x0, y0, x1, y1 = _compute_crop_rect(ctx["orig_h"], ctx["orig_w"], 0.5, 0.5, crop_sz)
+    crop_patch = ctx["frame"][:, y0:y1, x0:x1, :].contiguous()
+
+    if field_name == "readout_mode":
+        return [
+            _render_gallery_item(
+                thumb,
+                name=m,
+                category="Film Scanners" if m.startswith("Scanner") else "Optical Prints & Paper",
+                subtitle="Flat / Lab Scan" if m.startswith("Scanner") else "Beer-Lambert Print LUT",
+                is_crop=False,
+                display_space=eff_out,
+                run_kwargs={
+                    **base_kw,
+                    **opt_args,
+                    "enable_grain": False,
+                    "enable_halation_gate": bool(p.get("enable_halation_gate", True)),
+                    "enable_film_color": True,
+                    "readout_mode": m,
+                },
+            )
+            for m in READOUT_MODES
+        ]
+
+    if field_name == "optics_preset":
+        return [
+            _render_gallery_item(
+                thumb,
+                name=preset_name,
+                category="Optical Look Presets",
+                subtitle=_OPTICS_SUBTITLES.get(preset_name, "Optical character"),
+                is_crop=False,
+                display_space=eff_out,
+                run_kwargs={
+                    **base_kw,
+                    **_resolve_optics_kwargs(
+                        {**p, "optics_preset": "Custom (Manual)"}
+                        if preset_name == "Custom (Manual)"
+                        else {"optics_preset": preset_name}
+                    ),
+                    "enable_grain": False,
+                    "enable_halation_gate": True,
+                    "enable_film_color": bool(p.get("enable_film_color", True)),
+                },
+            )
+            for preset_name in OPTICS_PRESET_NAMES
+        ]
+
+    if field_name == "film_format":
+        g_strength = max(float(p.get("grain_strength", 0.32)), 0.34)
+        return [
+            _render_grain_crop_item(
+                crop_patch,
+                ctx,
+                name=fmt_name,
+                category="1:1 Sensor / Gate Crops",
+                subtitle=_FORMAT_SUBTITLES.get(fmt_name, "Film Gate"),
+                crop_quality=crop_quality,
+                overrides={"film_format": fmt_name, "grain_strength": g_strength},
+            )
+            for fmt_name in FILM_FORMATS.keys()
+        ]
+
+    if field_name == "illuminant_filter":
+        return [
+            _render_gallery_item(
+                thumb,
+                name=ill_name,
+                category="Illuminant & Wratten Filters",
+                subtitle="Color Temperature Balance",
+                is_crop=False,
+                display_space=eff_out,
+                run_kwargs={
+                    **base_kw,
+                    **opt_args,
+                    "illuminant_filter": ill_name,
+                    "enable_grain": False,
+                    "enable_halation_gate": bool(p.get("enable_halation_gate", True)),
+                    "enable_film_color": True,
+                },
+            )
+            for ill_name in ILLUMINANT_FILTERS
+        ]
+
+    if field_name == "lens_diffusion_filter":
+        diff_opt = {**opt_args, "diffusion_strength": max(float(opt_args.get("diffusion_strength", 0.0)), 0.55)}
+        return [
+            _render_gallery_item(
+                thumb,
+                name=flt_name,
+                category="Diffusion Filter Glass",
+                subtitle=_DIFFUSION_SUBTITLES.get(flt_name, "Pre-lens diffusion"),
+                is_crop=False,
+                display_space=eff_out,
+                run_kwargs={
+                    **base_kw,
+                    **diff_opt,
+                    "lens_diffusion_filter": flt_name,
+                    "enable_grain": False,
+                    "enable_halation_gate": True,
+                    "enable_film_color": bool(p.get("enable_film_color", True)),
+                },
+            )
+            for flt_name in LENS_DIFFUSION_FILTERS
+        ]
+
+    if field_name == "grain_mode":
+        g_strength = max(float(p.get("grain_strength", 0.32)), 0.48)
+        g_rad = max(float(p.get("grain_radius", 0.13)), 0.16)
+        return [
+            _render_grain_crop_item(
+                crop_patch,
+                ctx,
+                name=gm,
+                category=_GRAIN_MODE_META.get(gm, ("Grain Physics", gm))[0],
+                subtitle=_GRAIN_MODE_META.get(gm, ("Grain Physics", gm))[1],
+                crop_quality=crop_quality,
+                overrides={"grain_mode": gm, "grain_strength": g_strength, "grain_radius": g_rad},
+            )
+            for gm in GRAIN_MODES
+        ]
+
+    if field_name == "input_space":
+        detected = ctx["detected_space"]
+        return [
+            {
+                "name": sp,
+                "category": _space_category(sp, is_output=False),
+                "subtitle": f"Detected: {detected}" if sp == "Auto (Detect)" else f"Decode {sp} -> Linear",
+                "is_crop": False,
+                "data_url": _encode_tensor_data_url(to_display_srgb(thumb, detected if sp == "Auto (Detect)" else sp)),
+            }
+            for sp in NODE_INPUT_COLOR_SPACES
+        ]
+
+    if field_name == "output_space":
+        eff_in = ctx["eff_in"]
+        return [
+            _render_gallery_item(
+                thumb,
+                name=sp,
+                category=_space_category(sp, is_output=True),
+                subtitle=f"Keep {eff_in}" if sp == "Match Input" else ("Standard View" if sp == "sRGB" else f"Raw {sp} Signal"),
+                is_crop=False,
+                display_space="sRGB",
+                run_kwargs={
+                    **base_kw,
+                    **opt_args,
+                    "enable_grain": False,
+                    "enable_halation_gate": bool(p.get("enable_halation_gate", True)),
+                    "enable_film_color": bool(p.get("enable_film_color", True)),
+                    "output_space": sp,
+                },
+                raw_display=True,
+            )
+            for sp in OUTPUT_COLOR_SPACES
+        ]
+
+    raise ValueError(f"Unsupported gallery field: {field_name}")
 
 
 def _cap_preview_quality(quality: str) -> str:
@@ -530,8 +869,6 @@ def _load_first_video_frame_pil(path: str) -> Any:
 
 
 def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
-    from PIL import Image, ImageOps
-
     cache_id = source.get("cache_id")
     if isinstance(cache_id, str) and cache_id.startswith("tensor:"):
         cached_t = _tensor_cache_get(cache_id)
@@ -545,6 +882,8 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
         cached = _cache_get(key)
         if cached is not None:
             return cached
+        from PIL import Image, ImageOps
+
         _, b64 = data_url.split(",", 1)
         raw_bytes = base64.b64decode(b64)
         pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes)))
@@ -581,6 +920,8 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
     if ext in _VIDEO_EXTENSIONS:
         pil_img = _load_first_video_frame_pil(candidate)
     else:
+        from PIL import Image, ImageOps
+
         pil_img = ImageOps.exif_transpose(Image.open(candidate))
     tensor = _pil_to_tensor_bhwc(pil_img)
     _cache_put(key, tensor)
@@ -662,7 +1003,28 @@ def register_preview_routes() -> None:
                 logger.debug("Stock gallery request failed: %s", exc)
                 return web.json_response({"error": str(exc)}, status=400)
 
+        @server.PromptServer.instance.routes.post("/filmlab/option_gallery")
+        async def film_lab_option_gallery_handler(request):
+            try:
+                payload = await request.json()
+                source = payload.get("source") or {}
+                field = str(payload.get("field", "film_stock"))
+                params = payload.get("params") or {}
+                thumb_width = int(payload.get("thumb_width", 192))
+
+                def _work():
+                    src_tensor = _load_source_image(source)
+                    return render_option_gallery(src_tensor, field_name=field, params=params, thumb_width=thumb_width)
+
+                items = await asyncio.to_thread(_work)
+                return web.json_response({"field": field, "items": items}, headers={"Cache-Control": "no-store"})
+            except Exception as exc:
+                logger.debug("Option gallery request failed: %s", exc)
+                return web.json_response({"error": str(exc)}, status=400)
+
         _ROUTES_REGISTERED = True
-        logger.info("Registered ComfyUI live preview routes /filmlab/preview and /filmlab/stock_gallery")
+        logger.info(
+            "Registered ComfyUI live preview routes /filmlab/preview, /filmlab/stock_gallery, and /filmlab/option_gallery"
+        )
     except Exception:
         pass

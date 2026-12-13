@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from __init__ import NODE_CLASS_MAPPINGS, WEB_DIRECTORY
-from film_lab.preview_api import render_preview_tensor, render_stock_gallery
+from film_lab.preview_api import render_option_gallery, render_preview_tensor, render_stock_gallery
 
 
 def test_web_directory_exported():
@@ -128,3 +128,58 @@ def test_render_stock_gallery_returns_all_24_stocks():
     assert {"Cinema Negative", "Still Negative", "Slide / Reversal", "B&W"}.issubset(categories)
     for item in items:
         assert item["data_url"].startswith("data:image/png;base64,")
+
+
+@pytest.mark.parametrize(
+    ("field_name", "expected_count", "expect_crop"),
+    [
+        ("film_stock", 24, False),
+        ("readout_mode", 6, False),
+        ("optics_preset", 8, False),
+        ("film_format", 6, True),
+        ("illuminant_filter", 5, False),
+        ("lens_diffusion_filter", 3, False),
+        ("grain_mode", 3, True),
+        ("input_space", 15, False),
+        ("output_space", 15, False),
+    ],
+)
+def test_render_option_gallery_supports_all_visual_pickers(
+    field_name: str,
+    expected_count: int,
+    expect_crop: bool,
+):
+    gen = torch.Generator().manual_seed(99)
+    img = torch.rand((1, 144, 192, 3), generator=gen, dtype=torch.float32)
+    items = render_option_gallery(
+        img,
+        field_name=field_name,
+        params={"readout_mode": "Scanner (Direct)", "backend": "pytorch"},
+        thumb_width=96,
+    )
+    assert len(items) == expected_count
+    for item in items:
+        assert item["name"]
+        assert item["category"]
+        assert item["subtitle"]
+        assert item["is_crop"] is expect_crop
+        assert item["data_url"].startswith("data:image/png;base64,")
+
+
+def test_render_option_gallery_rejects_unknown_field():
+    img = torch.rand((1, 64, 64, 3), dtype=torch.float32)
+    with pytest.raises(ValueError, match="Unsupported gallery field"):
+        render_option_gallery(img, field_name="nonexistent_selector")
+
+
+def test_load_source_image_blocks_path_traversal(tmp_path, monkeypatch):
+    import sys
+    import types
+    from film_lab.preview_api import _load_source_image
+
+    fake_fp = types.ModuleType("folder_paths")
+    fake_fp.get_directory_by_type = lambda _t: str(tmp_path)
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_fp)
+
+    with pytest.raises(ValueError, match="Invalid source path"):
+        _load_source_image({"filename": "../etc/passwd", "type": "input"})
