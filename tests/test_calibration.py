@@ -337,6 +337,9 @@ def test_hdr_to_sdr_shadow_midtone_parity_and_headroom():
         ch = _cols(run_film_pipeline_streaming(hdr_big, input_space="HDR", output_space="sRGB", dither="Off", **kw))
         assert abs(ch[0] - cs[0]) < 0.025, f"Shadow diverged: HDR {ch[0]:.4f} vs SDR {cs[0]:.4f}"
         assert abs(ch[1] - cs[1]) < 0.035, f"Midtone diverged: HDR {ch[1]:.4f} vs SDR {cs[1]:.4f}"
+        assert abs(ch[2] - cs[2]) < 0.045, f"Upper-mid diverged: HDR {ch[2]:.4f} vs SDR {cs[2]:.4f}"
+        assert abs(ch[3] - cs[3]) < 0.055, f"Skin/hi-mid diverged: HDR {ch[3]:.4f} vs SDR {cs[3]:.4f}"
+        assert abs(ch[4] - cs[4]) < 0.065, f"Highlight diverged: HDR {ch[4]:.4f} vs SDR {cs[4]:.4f}"
         assert ch[4] <= ch[5] <= 0.9999, f"Highlights not smooth: {ch}"
 
     hdr_lin_out = run_film_pipeline_streaming(
@@ -373,3 +376,76 @@ def test_reversal_velvia_no_neon_clipping_or_shadow_crush():
         assert sh >= 0.095, f"{stock_name} crushed 15% shadow: {sh:.4f}"
         assert hi <= 0.94, f"{stock_name} clipped 85% highlight: {hi:.4f}"
         assert r_o < 0.985 and g_o > 0.28 and b_o > 0.09, f"{stock_name} neon-clipped Orange: {[r_o, g_o, b_o]}"
+
+
+def test_stock_grid_portrait_diversity():
+    """Stock Grid stocks show unmistakable visual separation on a natural low-key portrait palette."""
+    img = torch.zeros((1, 32, 32, 3), dtype=torch.float32)
+    img[:, :16, :16, :] = torch.tensor([0.22, 0.22, 0.17])
+    img[:, :16, 16:, :] = torch.tensor([0.78, 0.62, 0.52])
+    img[:, 16:, :16, :] = torch.tensor([0.38, 0.18, 0.12])
+    img[:, 16:, 16:, :] = torch.tensor([0.05, 0.05, 0.05])
+
+    color_stocks = (
+        "Kodak Vision3 500T",
+        "CineStill 800T (Remjet Off)",
+        "Fujifilm Eterna 250D",
+        "Kodak Portra 160",
+        "Kodak Gold 200",
+        "Fujifilm Pro 400H",
+        "Fujifilm Superia 400",
+        "Kodak Ektachrome E100",
+        "Fujichrome Velvia 50",
+    )
+    outs = {}
+    for s in color_stocks:
+        outs[s] = run_film_pipeline_streaming(
+            img,
+            film_stock=s,
+            readout_mode="Scanner (Direct)",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=0.85,
+            dither="Off",
+            backend="pytorch",
+        )
+
+    pair_maes = []
+    for i in range(len(color_stocks)):
+        for j in range(i + 1, len(color_stocks)):
+            a, b = color_stocks[i], color_stocks[j]
+            pair_maes.append((outs[a] - outs[b]).abs().mean().item() * 255.0)
+    mean_pair_mae = sum(pair_maes) / len(pair_maes)
+    assert mean_pair_mae >= 8.0, f"Color stocks collapsed together on portrait: mean_pair_mae={mean_pair_mae:.2f}/255"
+
+    base = outs["Kodak Vision3 500T"]
+    for ref_stock, min_mae in (
+        ("Kodak Gold 200", 7.0),
+        ("Fujifilm Pro 400H", 6.5),
+        ("CineStill 800T (Remjet Off)", 5.5),
+        ("Fujifilm Eterna 250D", 6.0),
+        ("Fujifilm Superia 400", 5.5),
+    ):
+        mae = (outs[ref_stock] - base).abs().mean().item() * 255.0
+        assert mae >= min_mae, f"{ref_stock} too close to 500T on portrait: {mae:.2f}/255"
+
+    bw_outs = {}
+    for s in ("Kodak Tri-X 400 (B&W)", "Ilford HP5 Plus (B&W)", "Kodak 5222 Double-X (B&W)", "Ilford Delta 100 (B&W)"):
+        o = run_film_pipeline_streaming(
+            img,
+            film_stock=s,
+            readout_mode="Scanner (Direct)",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=0.85,
+            dither="Off",
+            backend="pytorch",
+        )
+        assert (o[..., 0] - o[..., 1]).abs().max().item() < 1e-4
+        assert (o[..., 1] - o[..., 2]).abs().max().item() < 1e-4
+        bw_outs[s] = o
+
+    assert (bw_outs["Kodak Tri-X 400 (B&W)"] - bw_outs["Ilford HP5 Plus (B&W)"]).abs().mean().item() * 255.0 >= 4.0
+    assert (bw_outs["Kodak Tri-X 400 (B&W)"] - bw_outs["Kodak 5222 Double-X (B&W)"]).abs().mean().item() * 255.0 >= 4.0

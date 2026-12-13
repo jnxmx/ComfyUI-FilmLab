@@ -302,23 +302,95 @@ def tone_map_hdr_to_sdr(
     knee: float = 0.58,
     ceiling: float = 0.985,
 ) -> torch.Tensor:
-    """C1-smooth channel-peak-aware HDR-to-SDR highlight rolloff with gamut compression."""
+    """C1-smooth channel-peak HDR-to-SDR highlight rolloff with gamut compression."""
     x = linear_bchw.clamp(min=0.0)
     if x.shape[1] != 3:
         excess = (x - knee).clamp(min=0.0)
         span = max(ceiling - knee, 1e-4)
         return torch.where(x > knee, knee + span * (excess / (excess + span)), x).clamp(0.0, 1.0)
-    weights = x.new_tensor((0.2126, 0.7152, 0.0722)).view(1, 3, 1, 1)
-    lum = (x * weights).sum(dim=1, keepdim=True)
-    max_c = x.amax(dim=1, keepdim=True)
-    # Blend luminance with max-RGB so saturated HDR primaries (e.g. R=1.3, G=B=0.02) roll off
-    # smoothly instead of hitting gamut compression unattenuated and shifting toward pink/pastel.
-    metric = 0.35 * lum + 0.65 * max_c
+    # Channel-peak C1 shoulder guarantees max(RGB) <= ceiling < 1.0 while preserving
+    # hue ratios on saturated HDR primaries (even after additive warm halation bloom).
+    metric = x.amax(dim=1, keepdim=True)
     span = max(ceiling - knee, 1e-4)
     excess = (metric - knee).clamp(min=0.0)
     mapped = torch.where(metric > knee, knee + span * (excess / (excess + span)), metric)
     scale = torch.where(metric > 1e-6, mapped / metric.clamp_min(1e-6), torch.ones_like(metric))
     return compress_rgb_gamut(x * scale)
+
+
+def tone_map_extended_reinhard(
+    linear_bchw: torch.Tensor,
+    peak_override: Optional[float] = None,
+) -> torch.Tensor:
+    """Batch-consistent Extended Reinhard HDR->SDR tone map matching ComfyUI ImageColorSpace."""
+    x = linear_bchw.clamp(min=0.0)
+    if x.shape[1] != 3:
+        return x.clamp(0.0, 1.0)
+    lum = _channel_dot(
+        x, (0.2126390058715103, 0.7151686787677559, 0.0721923153607337)
+    ).clamp(min=0.0)
+    peak_val = float(lum.amax().item()) if (peak_override is None and lum.numel() > 0) else float(peak_override or 1.0)
+    if peak_val <= 1.0001:
+        return compress_rgb_gamut(x)
+    p = max(peak_val, 1.0001)
+    scale = (1.0 + lum / (p * p)) / (1.0 + lum)
+    return compress_rgb_gamut(x * scale)
+
+
+def apply_stock_zonal_tint(
+    y_bchw: torch.Tensor,
+    stock: FilmStockPreset,
+    black_lift_offset: float = 0.0,
+    extra_warmth: float = 0.0,
+) -> torch.Tensor:
+    """Apply smooth 3-channel shadow/midtone/highlight tint and black-point lift in linear light."""
+    y = y_bchw.clamp(min=0.0)
+    has_zonal_rgb = (not stock.bw) and (
+        any(abs(v) > 1e-6 for v in stock.shadow_tint_rgb)
+        or any(abs(v) > 1e-6 for v in stock.mid_tint_rgb)
+        or any(abs(v) > 1e-6 for v in stock.highlight_tint_rgb)
+    )
+    sh_t_vec = stock.shadow_tint_rgb
+    if has_zonal_rgb:
+        luma_y = _channel_dot(y, (0.2126, 0.7152, 0.0722)).clamp(0.0, 1.0)
+        p_y = luma_y.pow(0.45)
+        sh_w = (1.0 - p_y) * (1.0 - p_y)
+        hi_w = p_y * p_y
+        mid_w = 2.0 * p_y * (1.0 - p_y)
+        sh_t = y.new_tensor(stock.shadow_tint_rgb).view(1, 3, 1, 1)
+        mid_t = y.new_tensor(stock.mid_tint_rgb).view(1, 3, 1, 1)
+        hi_t = y.new_tensor(stock.highlight_tint_rgb).view(1, 3, 1, 1)
+        gain = (1.0 + sh_w * sh_t + mid_w * mid_t + hi_w * hi_t).clamp(0.40, 1.75)
+        if abs(float(extra_warmth)) > 1e-6:
+            w_sh = (1.0 - 2.0 * p_y).clamp(min=0.0) ** 2
+            w_hi = (2.0 * p_y - 1.0).clamp(min=0.0) ** 2
+            w_rb = 0.08 * float(extra_warmth) * w_hi + 0.06 * float(extra_warmth) * w_sh
+            gain = gain * torch.cat([1.0 + w_rb, torch.ones_like(w_rb), 1.0 - w_rb], dim=1)
+        y = (y * gain).clamp(min=0.0)
+    elif not stock.bw:
+        hi_w = stock.highlight_warmth + 0.08 * float(extra_warmth)
+        sh_c = stock.shadow_coolth - 0.06 * float(extra_warmth)
+        sh_t_vec = (-sh_c, 0.0, sh_c)
+        if abs(hi_w) > 1e-6 or abs(sh_c) > 1e-6:
+            luma_y = _channel_dot(y, (0.2126, 0.7152, 0.0722)).clamp(0.0, 1.0)
+            p_y = luma_y.pow(0.45)
+            hi_m = (2.0 * p_y - 1.0).clamp(min=0.0) ** 2
+            sh_m = (1.0 - 2.0 * p_y).clamp(min=0.0) ** 2
+            sr = 1.0 + hi_w * hi_m - sh_c * sh_m
+            sg = torch.ones_like(luma_y)
+            sb = 1.0 - hi_w * hi_m + sh_c * sh_m
+            y = (y * torch.cat([sr, sg, sb], dim=1)).clamp(min=0.0)
+
+    eff_lift = stock.black_lift + float(black_lift_offset)
+    if abs(eff_lift) > 1e-6:
+        if not stock.bw and any(abs(v) > 1e-6 for v in sh_t_vec):
+            lift_rgb = y.new_tensor(
+                [eff_lift * min(max(1.0 + 0.65 * v, 0.35), 1.75) for v in sh_t_vec]
+            ).view(1, 3, 1, 1)
+            y = y * (1.0 - lift_rgb) + lift_rgb
+        else:
+            y = y * (1.0 - eff_lift) + eff_lift
+    return y.clamp(min=0.0)
 
 
 class ARRILogC4TransferProfile(ColorTransferProfile):
@@ -654,24 +726,14 @@ def apply_film_stock_color(
         norm = (1.0 + c + toe) / (1.0 + c)
         graded = norm * graded * (graded + c) / (graded + c + toe).clamp(min=1e-5)
 
-    # Subtle highlight warmth & shadow coolth split-tone
-    hi_w = stock.highlight_warmth + 0.08 * float(warmth)
-    sh_c = stock.shadow_coolth - 0.06 * float(warmth)
-    if abs(hi_w) > 1e-6 or abs(sh_c) > 1e-6:
-        luma_g = (
-            0.2126 * graded[:, 0:1] + 0.7152 * graded[:, 1:2] + 0.0722 * graded[:, 2:3]
-        ).clamp(0.0, 1.0)
-        hi_mask = luma_g * luma_g
-        sh_mask = (1.0 - luma_g) * (1.0 - luma_g)
-        shift_r = 1.0 + hi_w * hi_mask - sh_c * sh_mask
-        shift_g = torch.ones_like(luma_g)
-        shift_b = 1.0 - hi_w * hi_mask + sh_c * sh_mask
-        graded = graded * torch.cat([shift_r, shift_g, shift_b], dim=1)
-
-    # Print black-point density lift (2383-style milky shadows)
+    # Subtle zonal split-tone & print black-point lift (2383-style shadows)
     lift = stock.black_lift if black_lift_override is None else float(black_lift_override)
-    if abs(lift) > 1e-6:
-        graded = graded * (1.0 - lift) + lift
+    graded = apply_stock_zonal_tint(
+        graded,
+        stock,
+        black_lift_offset=lift - stock.black_lift,
+        extra_warmth=float(warmth),
+    )
 
     if abs(strength - 1.0) > 1e-6:
         graded = linear_bchw + strength * (graded - linear_bchw)

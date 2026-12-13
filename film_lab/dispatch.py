@@ -13,6 +13,7 @@ import torch
 
 from .chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
 from .color_srgb import (
+    apply_stock_zonal_tint,
     apply_subtractive_saturation,
     apply_tpdf_dither,
     compress_highlights,
@@ -23,6 +24,7 @@ from .color_srgb import (
     is_scene_referred,
     is_unbounded_linear,
     to_linear,
+    tone_map_extended_reinhard,
     tone_map_hdr_to_sdr,
 )
 from .grain_reference import compute_cell_size, film_lab_grain_forward_pytorch
@@ -617,8 +619,26 @@ def run_film_pipeline_streaming(
         safe_chunk = min(safe_chunk, 4)
 
     out_chunks = []
+    hdr_to_sdr_tonemap = (
+        is_scene_referred(eff_in_space)
+        and (not hdr_out_headroom)
+        and (enable_grain or enable_halation_gate or enable_film_color)
+    )
+    batch_hdr_peak: Optional[float] = None
 
     with torch.inference_mode():
+        if hdr_to_sdr_tonemap:
+            peak_val = 1.0
+            for start_p in range(0, b, safe_chunk):
+                end_p = min(b, start_p + safe_chunk)
+                ch_p = images_bhwc[start_p:end_p, ..., :3].to(device=compute_device, dtype=torch.float32)
+                lin_p = to_linear(ch_p.permute(0, 3, 1, 2).contiguous(), eff_in_space).clamp(min=0.0)
+                lum_w = lin_p.new_tensor((0.2126390058715103, 0.7151686787677559, 0.0721923153607337)).view(1, 3, 1, 1)
+                lum_p = (lin_p * lum_w).sum(dim=1)
+                if lum_p.numel() > 0:
+                    peak_val = max(peak_val, float(lum_p.amax().item()))
+            batch_hdr_peak = peak_val
+
         for start in range(0, b, safe_chunk):
             end = min(b, start + safe_chunk)
             chunk = images_bhwc[start:end].to(device=compute_device, dtype=torch.float32)
@@ -642,7 +662,9 @@ def run_film_pipeline_streaming(
 
                 # Stage 0: Input Radiometry (Log/Linear/HDR or SDR + highlight reconstruction)
                 x = to_linear(x, eff_in_space)
-                if eff_hi_exp > 1e-6:
+                if hdr_to_sdr_tonemap:
+                    x = tone_map_extended_reinhard(x, peak_override=batch_hdr_peak)
+                elif eff_hi_exp > 1e-6:
                     x = expand_highlights(x, eff_hi_exp)
 
                 # Stage 1 & 2 & 3: Lens Diffusion, Vignette, Glare, Gate Weave, Breath, Frieser & Fresnel Halation
@@ -712,11 +734,12 @@ def run_film_pipeline_streaming(
                     need_blend_base = abs(float(color_strength) - 1.0) > 1e-5
                     x_pre_color = x if need_blend_base else None
                     e_emulsion = apply_spectral_capture(x, stock, illuminant_filter=illuminant_filter)
+                    eff_exposure_ev = float(exposure_ev) + float(stock.exposure_bias_ev)
                     u_dens_clean = exposure_to_normalized_density(
                         e_emulsion,
                         stock,
                         shadow_toe_offset=shadow_toe_offset,
-                        exposure_ev=exposure_ev,
+                        exposure_ev=eff_exposure_ev,
                         push_pull=push_pull,
                         pre_flash=pre_flash,
                     )
@@ -793,22 +816,7 @@ def run_film_pipeline_streaming(
                             eff_sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
                             if abs(eff_sub_sat) > 1e-5:
                                 y = apply_subtractive_saturation(y, eff_sub_sat)
-                            hi_w = stock.highlight_warmth
-                            sh_c = stock.shadow_coolth
-                            if abs(hi_w) > 1e-5 or abs(sh_c) > 1e-5:
-                                luma_y = (
-                                    0.2126 * y[:, 0:1] + 0.7152 * y[:, 1:2] + 0.0722 * y[:, 2:3]
-                                ).clamp(0.0, 1.0)
-                                p_y = luma_y.pow(0.45)
-                                hi_m = (2.0 * p_y - 1.0).clamp(min=0.0) ** 2
-                                sh_m = (1.0 - 2.0 * p_y).clamp(min=0.0) ** 2
-                                sr = 1.0 + hi_w * hi_m - sh_c * sh_m
-                                sg = torch.ones_like(luma_y)
-                                sb = 1.0 - hi_w * hi_m + sh_c * sh_m
-                                y = (y * torch.cat([sr, sg, sb], dim=1)).clamp(min=0.0)
-                        eff_lift = stock.black_lift + float(black_lift_offset)
-                        if abs(eff_lift) > 1e-5:
-                            y = y * (1.0 - eff_lift) + eff_lift
+                        y = apply_stock_zonal_tint(y, stock, black_lift_offset=black_lift_offset)
                         return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
 
                     if has_grain:
@@ -900,7 +908,7 @@ def run_film_pipeline_streaming(
                         x = (x_film_clean + grain_delta).clamp(min=0.0)
                 else:
                     if enable_grain and float(grain_strength) > 1e-6:
-                        if is_scene_referred(eff_in_space):
+                        if hdr_out_headroom:
                             log_hdr_scale = math.log(17.0)
                             u_hdr = (torch.log1p(x.clamp(min=0.0)) / log_hdr_scale).clamp(0.0, 1.0)
                             u_hdr_g = render_stochastic_grain(
@@ -962,11 +970,16 @@ def run_film_pipeline_streaming(
                 if not hdr_out_headroom:
                     if use_physical_color:
                         x = compress_rgb_gamut(x)
-                    elif eff_hi_exp > 1e-6:
-                        x = compress_rgb_gamut(x)
+                    elif hdr_to_sdr_tonemap or eff_hi_exp > 1e-6 or (
+                        enable_halation_gate
+                        and (float(halation_strength) > 1e-5 or float(bloom_strength) > 1e-5)
+                    ):
+                        # Smoothly roll off additive bloom/halation or post-Reinhard peaks above 0.93
+                        # instead of flat-clipping specular highlights at 1.000.
+                        x = tone_map_hdr_to_sdr(x, knee=0.93, ceiling=0.996)
                     elif is_scene_referred(eff_in_space):
                         x = tone_map_hdr_to_sdr(x, knee=0.58, ceiling=0.985)
-                    elif enable_halation_gate or enable_grain:
+                    elif enable_grain:
                         x = compress_rgb_gamut(x)
 
                 x = from_linear(x, eff_out_space)
