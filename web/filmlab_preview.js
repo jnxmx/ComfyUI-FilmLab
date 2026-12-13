@@ -1002,7 +1002,7 @@ function openFullscreenStudio(node, state, actions) {
 
         for (const grp of FULLSCREEN_GROUPS) {
             const card = document.createElement("div");
-            card.style.cssText = "background:#191b22;border:1px solid #2b2d38;border-radius:8px;overflow:hidden;";
+            card.style.cssText = "flex-shrink:0;background:#191b22;border:1px solid #2b2d38;border-radius:8px;overflow:hidden;";
 
             const hdr = document.createElement("div");
             hdr.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:8px 10px;background:#1f212a;border-bottom:1px solid #2b2d38;";
