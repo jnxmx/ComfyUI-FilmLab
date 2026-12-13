@@ -337,43 +337,142 @@ def tone_map_extended_reinhard(
     return compress_rgb_gamut(x * scale)
 
 
-def apply_stock_zonal_tint(
+_PERCEPTUAL_OFFSET = 1e-6 ** 0.45
+_HUE_SECTOR_ANGLES = (
+    0.0,
+    math.pi / 3.0,
+    2.0 * math.pi / 3.0,
+    math.pi,
+    -2.0 * math.pi / 3.0,
+    -math.pi / 3.0,
+)
+
+
+def _to_perceptual(y: torch.Tensor) -> torch.Tensor:
+    return (y.clamp(min=0.0) + 1e-6).pow(0.45) - _PERCEPTUAL_OFFSET
+
+
+def _from_perceptual(s: torch.Tensor) -> torch.Tensor:
+    return ((s.clamp(min=0.0) + _PERCEPTUAL_OFFSET).pow(1.0 / 0.45) - 1e-6).clamp(min=0.0)
+
+
+def apply_stock_hue_response_params(
+    y_bchw: torch.Tensor,
+    hue_shift: torch.Tensor,
+    sat_shift: torch.Tensor,
+    lum_shift: torch.Tensor,
+) -> torch.Tensor:
+    """Apply smooth 6-sector chroma-gated Hue/Sat/Lum dye response in opponent polar coordinates."""
+    y = y_bchw.clamp(min=0.0)
+    if y.shape[1] != 3:
+        return y
+    s = _to_perceptual(y)
+    luma = 0.2126 * s[:, 0:1] + 0.7152 * s[:, 1:2] + 0.0722 * s[:, 2:3]
+    u = s[:, 0:1] - luma
+    v = s[:, 2:3] - luma
+    chroma_sq = u * u + v * v
+    chroma = (chroma_sq + 1e-8).sqrt()
+    theta = torch.atan2(v, u)
+
+    anchors = s.new_tensor(_HUE_SECTOR_ANGLES).view(1, 6, 1, 1)
+    delta = torch.atan2(torch.sin(theta - anchors), torch.cos(theta - anchors))
+    w_sec = 0.5 + 0.5 * torch.cos((delta * 3.0).clamp(-math.pi, math.pi))
+    w_sum = w_sec.sum(dim=1, keepdim=True).clamp_min(1e-6)
+    w_norm = w_sec / w_sum
+
+    # Smooth zero-exact chroma gate guarantees neutral grays (u=v=0) remain 100% invariant
+    gate = (chroma / (chroma + 0.035)) * (chroma_sq / (chroma_sq + 1e-6))
+    dtheta = gate * (w_norm * hue_shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
+    dsat = gate * (w_norm * sat_shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
+    dlum = gate * (w_norm * lum_shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
+
+    cos_r = torch.cos(dtheta)
+    sin_r = torch.sin(dtheta)
+    u_rot = u * cos_r - v * sin_r
+    v_rot = u * sin_r + v * cos_r
+
+    sat_scale = torch.exp(dsat.clamp(-0.85, 0.85))
+    lum_scale = torch.exp(dlum.clamp(-0.65, 0.65))
+    u2 = u_rot * sat_scale
+    v2 = v_rot * sat_scale
+    l2 = (luma * lum_scale).clamp(min=0.0)
+
+    sr = l2 + u2
+    sb = l2 + v2
+    sg = (l2 - 0.2126 * sr - 0.0722 * sb) / 0.7152
+    return _from_perceptual(torch.cat([sr, sg, sb], dim=1))
+
+
+def apply_stock_hue_response(
     y_bchw: torch.Tensor,
     stock: FilmStockPreset,
+) -> torch.Tensor:
+    """Apply preset 6-sector dye Hue/Sat/Lum shifts (no-op for B&W or zero shifts)."""
+    if stock.bw:
+        return y_bchw.clamp(min=0.0)
+    if (
+        not any(abs(v) > 1e-6 for v in stock.hue_shift_6)
+        and not any(abs(v) > 1e-6 for v in stock.sat_shift_6)
+        and not any(abs(v) > 1e-6 for v in stock.lum_shift_6)
+    ):
+        return y_bchw.clamp(min=0.0)
+    h_t = y_bchw.new_tensor(stock.hue_shift_6)
+    s_t = y_bchw.new_tensor(stock.sat_shift_6)
+    l_t = y_bchw.new_tensor(stock.lum_shift_6)
+    return apply_stock_hue_response_params(y_bchw, h_t, s_t, l_t)
+
+
+def apply_stock_zonal_tint_params(
+    y_bchw: torch.Tensor,
+    shadow_tint_rgb: torch.Tensor,
+    mid_tint_rgb: torch.Tensor,
+    highlight_tint_rgb: torch.Tensor,
+    dmax_tint_rgb: torch.Tensor,
+    tone_contrast: torch.Tensor | float,
+    black_lift: torch.Tensor | float,
+    bw: bool = False,
+    highlight_warmth: float = 0.0,
+    shadow_coolth: float = 0.0,
     black_lift_offset: float = 0.0,
     extra_warmth: float = 0.0,
+    has_zonal_rgb: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Apply smooth 3-channel shadow/midtone/highlight tint and black-point lift in linear light."""
+    """Differentiable core for zonal split-tone, perceptual S-contrast, Dmax tint, and black lift."""
     y = y_bchw.clamp(min=0.0)
-    has_zonal_rgb = (not stock.bw) and (
-        any(abs(v) > 1e-6 for v in stock.shadow_tint_rgb)
-        or any(abs(v) > 1e-6 for v in stock.mid_tint_rgb)
-        or any(abs(v) > 1e-6 for v in stock.highlight_tint_rgb)
-    )
-    sh_t_vec = stock.shadow_tint_rgb
-    if has_zonal_rgb:
-        luma_y = _channel_dot(y, (0.2126, 0.7152, 0.0722)).clamp(0.0, 1.0)
-        p_y = luma_y.pow(0.45)
+
+    c_tc = tone_contrast if isinstance(tone_contrast, torch.Tensor) else y.new_tensor(float(tone_contrast))
+    c_tc = c_tc.clamp(-0.85, 0.85)
+    if isinstance(tone_contrast, torch.Tensor) or abs(float(tone_contrast)) > 1e-6:
+        s = _to_perceptual(y)
+        s_norm = s.clamp(0.0, 1.0)
+        headroom = (s - 1.0).clamp(min=0.0)
+        s_scurve = s_norm + c_tc * s_norm * (1.0 - s_norm) * (2.0 * s_norm - 1.0) + headroom
+        y = _from_perceptual(s_scurve)
+
+    if has_zonal_rgb is None:
+        has_zonal_rgb = not bw
+
+    luma_y = _channel_dot(y, (0.2126, 0.7152, 0.0722)).clamp(0.0, 1.0)
+    p_y = _to_perceptual(luma_y).clamp(0.0, 1.0)
+
+    if (not bw) and has_zonal_rgb:
         sh_w = (1.0 - p_y) * (1.0 - p_y)
         hi_w = p_y * p_y
         mid_w = 2.0 * p_y * (1.0 - p_y)
-        sh_t = y.new_tensor(stock.shadow_tint_rgb).view(1, 3, 1, 1)
-        mid_t = y.new_tensor(stock.mid_tint_rgb).view(1, 3, 1, 1)
-        hi_t = y.new_tensor(stock.highlight_tint_rgb).view(1, 3, 1, 1)
-        gain = (1.0 + sh_w * sh_t + mid_w * mid_t + hi_w * hi_t).clamp(0.40, 1.75)
+        sh_t = shadow_tint_rgb.view(1, 3, 1, 1)
+        mid_t = mid_tint_rgb.view(1, 3, 1, 1)
+        hi_t = highlight_tint_rgb.view(1, 3, 1, 1)
+        gain = (1.0 + sh_w * sh_t + mid_w * mid_t + hi_w * hi_t).clamp(0.35, 1.85)
         if abs(float(extra_warmth)) > 1e-6:
             w_sh = (1.0 - 2.0 * p_y).clamp(min=0.0) ** 2
             w_hi = (2.0 * p_y - 1.0).clamp(min=0.0) ** 2
             w_rb = 0.08 * float(extra_warmth) * w_hi + 0.06 * float(extra_warmth) * w_sh
             gain = gain * torch.cat([1.0 + w_rb, torch.ones_like(w_rb), 1.0 - w_rb], dim=1)
         y = (y * gain).clamp(min=0.0)
-    elif not stock.bw:
-        hi_w = stock.highlight_warmth + 0.08 * float(extra_warmth)
-        sh_c = stock.shadow_coolth - 0.06 * float(extra_warmth)
-        sh_t_vec = (-sh_c, 0.0, sh_c)
+    elif not bw:
+        hi_w = highlight_warmth + 0.08 * float(extra_warmth)
+        sh_c = shadow_coolth - 0.06 * float(extra_warmth)
         if abs(hi_w) > 1e-6 or abs(sh_c) > 1e-6:
-            luma_y = _channel_dot(y, (0.2126, 0.7152, 0.0722)).clamp(0.0, 1.0)
-            p_y = luma_y.pow(0.45)
             hi_m = (2.0 * p_y - 1.0).clamp(min=0.0) ** 2
             sh_m = (1.0 - 2.0 * p_y).clamp(min=0.0) ** 2
             sr = 1.0 + hi_w * hi_m - sh_c * sh_m
@@ -381,16 +480,53 @@ def apply_stock_zonal_tint(
             sb = 1.0 - hi_w * hi_m + sh_c * sh_m
             y = (y * torch.cat([sr, sg, sb], dim=1)).clamp(min=0.0)
 
-    eff_lift = stock.black_lift + float(black_lift_offset)
-    if abs(eff_lift) > 1e-6:
-        if not stock.bw and any(abs(v) > 1e-6 for v in sh_t_vec):
-            lift_rgb = y.new_tensor(
-                [eff_lift * min(max(1.0 + 0.65 * v, 0.35), 1.75) for v in sh_t_vec]
-            ).view(1, 3, 1, 1)
+    if not bw:
+        dmax_w = (1.0 - p_y) ** 4
+        y = (y + dmax_w * dmax_tint_rgb.view(1, 3, 1, 1)).clamp(min=0.0)
+
+    eff_lift = black_lift + float(black_lift_offset)
+    if isinstance(eff_lift, torch.Tensor) or abs(float(eff_lift)) > 1e-6:
+        if not bw:
+            sh_vec = shadow_tint_rgb if has_zonal_rgb else y.new_tensor([-shadow_coolth, 0.0, shadow_coolth])
+            lift_mult = (1.0 + 0.65 * sh_vec).clamp(0.35, 1.75).view(1, 3, 1, 1)
+            lift_rgb = eff_lift * lift_mult
             y = y * (1.0 - lift_rgb) + lift_rgb
         else:
             y = y * (1.0 - eff_lift) + eff_lift
     return y.clamp(min=0.0)
+
+
+def apply_stock_zonal_tint(
+    y_bchw: torch.Tensor,
+    stock: FilmStockPreset,
+    black_lift_offset: float = 0.0,
+    extra_warmth: float = 0.0,
+) -> torch.Tensor:
+    """Apply smooth 3-channel shadow/midtone/highlight tint, S-contrast, Dmax tint, and black lift."""
+    has_zonal_rgb = (not stock.bw) and (
+        any(abs(v) > 1e-6 for v in stock.shadow_tint_rgb)
+        or any(abs(v) > 1e-6 for v in stock.mid_tint_rgb)
+        or any(abs(v) > 1e-6 for v in stock.highlight_tint_rgb)
+    )
+    sh_t = y_bchw.new_tensor(stock.shadow_tint_rgb)
+    mid_t = y_bchw.new_tensor(stock.mid_tint_rgb)
+    hi_t = y_bchw.new_tensor(stock.highlight_tint_rgb)
+    dmax_t = y_bchw.new_tensor(stock.dmax_tint_rgb)
+    return apply_stock_zonal_tint_params(
+        y_bchw,
+        shadow_tint_rgb=sh_t,
+        mid_tint_rgb=mid_t,
+        highlight_tint_rgb=hi_t,
+        dmax_tint_rgb=dmax_t,
+        tone_contrast=stock.tone_contrast,
+        black_lift=stock.black_lift,
+        bw=stock.bw,
+        highlight_warmth=stock.highlight_warmth,
+        shadow_coolth=stock.shadow_coolth,
+        black_lift_offset=black_lift_offset,
+        extra_warmth=extra_warmth,
+        has_zonal_rgb=has_zonal_rgb,
+    )
 
 
 class ARRILogC4TransferProfile(ColorTransferProfile):
@@ -726,7 +862,8 @@ def apply_film_stock_color(
         norm = (1.0 + c + toe) / (1.0 + c)
         graded = norm * graded * (graded + c) / (graded + c + toe).clamp(min=1e-5)
 
-    # Subtle zonal split-tone & print black-point lift (2383-style shadows)
+    # Sectoral opponent hue/sat/lum dye response + zonal split-tone + black-point lift
+    graded = apply_stock_hue_response(graded, stock)
     lift = stock.black_lift if black_lift_override is None else float(black_lift_override)
     graded = apply_stock_zonal_tint(
         graded,

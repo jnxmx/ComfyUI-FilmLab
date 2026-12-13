@@ -13,6 +13,7 @@ import torch
 
 from .chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
 from .color_srgb import (
+    apply_stock_hue_response,
     apply_stock_zonal_tint,
     apply_subtractive_saturation,
     apply_tpdf_dither,
@@ -816,6 +817,7 @@ def run_film_pipeline_streaming(
                             eff_sub_sat = max(-0.5, stock.subtractive_sat + float(subtractive_sat_offset))
                             if abs(eff_sub_sat) > 1e-5:
                                 y = apply_subtractive_saturation(y, eff_sub_sat)
+                        y = apply_stock_hue_response(y, stock)
                         y = apply_stock_zonal_tint(y, stock, black_lift_offset=black_lift_offset)
                         return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
 

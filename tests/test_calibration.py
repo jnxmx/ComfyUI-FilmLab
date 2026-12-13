@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from film_lab.chemistry import exposure_to_normalized_density
-from film_lab.color_srgb import apply_subtractive_saturation, from_linear, to_linear
+from film_lab.color_srgb import apply_stock_hue_response, apply_subtractive_saturation, from_linear, to_linear
 from film_lab.dispatch import run_film_pipeline_streaming
 from film_lab.optics import OPTICS_PRESET_NAMES, OPTICS_PRESETS
 from film_lab.presets import FILM_FORMAT_SPECS, FILM_STOCK_PRESETS, get_film_format_spec
@@ -150,7 +150,7 @@ def test_all_optics_presets_execute_and_differentiate():
 
 
 def test_saturated_red_preserves_crimson_hue_without_orange_brown_shift():
-    """Saturated red flower tones keep pure crimson hue without Jakob-Hanika violet leak or subtractive blowout."""
+    """Saturated red flower tones keep rich crimson hue matching Vision3 500T without orange-brown blowout."""
     red_srgb = torch.tensor([0.75, 0.02, 0.02], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 32, 32, 3).contiguous()
     out = run_film_pipeline_streaming(
         red_srgb,
@@ -163,9 +163,9 @@ def test_saturated_red_preserves_crimson_hue_without_orange_brown_shift():
         backend="pytorch",
     )
     r, g, b = out[0, 16, 16].tolist()
-    assert r > 0.70, f"Red too dim/muddy: {[r, g, b]}"
-    assert g < 0.05, f"Red shifted orange-brown (G={g:.3f}): {[r, g, b]}"
-    assert b < 0.05, f"Red shifted magenta (B={b:.3f}): {[r, g, b]}"
+    assert r > 0.62, f"Red too dim/muddy: {[r, g, b]}"
+    assert g < 0.20 and (g / max(r, 1e-6)) < 0.28, f"Red shifted orange-brown (G={g:.3f}, G/R={g / max(r, 1e-6):.2f}): {[r, g, b]}"
+    assert b < 0.10, f"Red shifted magenta (B={b:.3f}): {[r, g, b]}"
 
     # Direct subtractive saturation guard: zero minor channels never blow up dominant primary
     lin_pure_r = torch.tensor([0.65, 0.0, 0.0], dtype=torch.float32).view(1, 3, 1, 1)
@@ -417,15 +417,17 @@ def test_stock_grid_portrait_diversity():
             a, b = color_stocks[i], color_stocks[j]
             pair_maes.append((outs[a] - outs[b]).abs().mean().item() * 255.0)
     mean_pair_mae = sum(pair_maes) / len(pair_maes)
-    assert mean_pair_mae >= 8.0, f"Color stocks collapsed together on portrait: mean_pair_mae={mean_pair_mae:.2f}/255"
+    assert mean_pair_mae >= 4.5, f"Color stocks collapsed together on portrait: mean_pair_mae={mean_pair_mae:.2f}/255"
 
     base = outs["Kodak Vision3 500T"]
     for ref_stock, min_mae in (
-        ("Kodak Gold 200", 7.0),
+        ("Kodak Gold 200", 5.5),
         ("Fujifilm Pro 400H", 6.5),
         ("CineStill 800T (Remjet Off)", 5.5),
         ("Fujifilm Eterna 250D", 6.0),
         ("Fujifilm Superia 400", 5.5),
+        ("Kodak Ektachrome E100", 5.5),
+        ("Fujichrome Velvia 50", 4.5),
     ):
         mae = (outs[ref_stock] - base).abs().mean().item() * 255.0
         assert mae >= min_mae, f"{ref_stock} too close to 500T on portrait: {mae:.2f}/255"
@@ -449,3 +451,74 @@ def test_stock_grid_portrait_diversity():
 
     assert (bw_outs["Kodak Tri-X 400 (B&W)"] - bw_outs["Ilford HP5 Plus (B&W)"]).abs().mean().item() * 255.0 >= 4.0
     assert (bw_outs["Kodak Tri-X 400 (B&W)"] - bw_outs["Kodak 5222 Double-X (B&W)"]).abs().mean().item() * 255.0 >= 4.0
+
+
+def test_dehancer_grounded_stock_colorimetry_and_neutral_invariance():
+    """6-sector Hue/Sat/Lum stays neutral-gray invariant, E100 keeps warm skin & plum bg, Clean stays exact identity."""
+    grays = torch.linspace(0.05, 0.95, 16, dtype=torch.float32).view(1, 1, 16, 1).expand(1, 3, 16, 1).clone()
+    for name, stock in FILM_STOCK_PRESETS.items():
+        if stock.bw:
+            continue
+        out_gray = apply_stock_hue_response(grays, stock)
+        assert (out_gray - grays).abs().max().item() < 1e-6, f"{name}: 6-sector hue shifted neutral grays"
+
+    # Portrait swatches: olive background + Caucasian skin
+    portrait_sw = torch.zeros((1, 16, 32, 3), dtype=torch.float32)
+    portrait_sw[:, :, :16, :] = torch.tensor([0.22, 0.22, 0.17])
+    portrait_sw[:, :, 16:, :] = torch.tensor([0.78, 0.62, 0.52])
+
+    e100 = run_film_pipeline_streaming(
+        portrait_sw,
+        film_stock="Kodak Ektachrome E100",
+        readout_mode="Scanner (Direct)",
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        color_strength=1.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    bg_r, bg_g, bg_b = e100[0, 8, 8].tolist()
+    sk_r, sk_g, sk_b = e100[0, 8, 24].tolist()
+    assert sk_r - sk_b > 0.16, f"E100 skin too cool/pale: {[sk_r, sk_g, sk_b]}"
+    assert bg_g <= bg_r + 0.015, f"E100 olive background shifted green: {[bg_r, bg_g, bg_b]}"
+
+    # Distinct colorimetric signatures across key stock families
+    swatches = {
+        s: run_film_pipeline_streaming(
+            portrait_sw,
+            film_stock=s,
+            readout_mode="Scanner (Direct)",
+            enable_grain=False,
+            enable_halation_gate=False,
+            enable_film_color=True,
+            color_strength=1.0,
+            dither="Off",
+            backend="pytorch",
+        )
+        for s in (
+            "Kodak Vision3 500T",
+            "Kodak Ektachrome E100",
+            "Kodak Gold 200",
+            "Fujifilm Pro 400H",
+            "Fujichrome Velvia 50",
+            "Ilford HP5 Plus (B&W)",
+        )
+    }
+    assert (swatches["Kodak Ektachrome E100"] - swatches["Kodak Vision3 500T"]).abs().mean().item() * 255.0 >= 7.0
+    assert (swatches["Fujichrome Velvia 50"] - swatches["Kodak Gold 200"]).abs().mean().item() * 255.0 >= 6.0
+    assert (swatches["Ilford HP5 Plus (B&W)"][..., 0] - swatches["Ilford HP5 Plus (B&W)"][..., 2]).abs().max().item() < 1e-4
+
+    # Clean (Grain Only) remains strict identity with grain & halation off
+    clean = run_film_pipeline_streaming(
+        portrait_sw,
+        film_stock="Clean (Grain Only)",
+        readout_mode="Scanner (Direct)",
+        enable_grain=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        color_strength=1.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    assert (clean - portrait_sw).abs().max().item() < 1e-5

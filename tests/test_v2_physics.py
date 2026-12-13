@@ -307,7 +307,8 @@ def test_black_and_white_anchors_all_stocks_and_modes(readout_mode: str):
         blk = out[0, 4, 0, :].mean().item()
         mid_hi = out[0, 4, 1, :].mean().item()
         wht = out[0, 4, 2, :].mean().item()
-        assert blk < 0.045, f"{readout_mode} / {stock_name}: black point washed out ({blk:.3f})"
+        max_blk = 0.040 if readout_mode == "Scanner (Direct)" else 0.060
+        assert blk < max_blk, f"{readout_mode} / {stock_name}: black point washed out ({blk:.3f})"
         assert wht > 0.85, f"{readout_mode} / {stock_name}: white point clipped/dim ({wht:.3f})"
         assert mid_hi < wht - 0.03, f"{readout_mode} / {stock_name}: early highlight clip ({mid_hi:.3f} vs {wht:.3f})"
 

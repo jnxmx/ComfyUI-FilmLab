@@ -482,9 +482,10 @@ def test_dye_cloud_grain_is_clumped_and_not_digital_chroma_confetti():
         rg_pure = rg_pure - rg_pure.mean()
         y_std = yc.std().item()
         rg_std = rg.std().item()
+        pure_c2l = (rg_pure.std().item() * y.mean().item()) / max(y_std, 1e-8)
         lag1_y = (yc[:, :-1] * yc[:, 1:]).mean().item() / max(yc.var().item(), 1e-12)
         lag1_c = (rg_pure[:, :-1] * rg_pure[:, 1:]).mean().item() / max(rg_pure.var().item(), 1e-12)
-        return y_std, rg_std, rg_std / max(y_std, 1e-8), lag1_y, lag1_c
+        return y_std, rg_std, pure_c2l, lag1_y, lag1_c
 
     y_s_bg, rg_s_bg, c2l_bg, ly_bg, _ = _stats(dark_bg, dither="Off")
     _, rg_s_bg_dither, _, _, _ = _stats(dark_bg, dither="8-bit")
