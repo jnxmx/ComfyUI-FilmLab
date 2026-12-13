@@ -900,15 +900,23 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
     if not filename:
         raise ValueError("Missing source filename")
 
-    base_dir = folder_paths.get_directory_by_type(img_type)
-    if base_dir is None:
-        raise ValueError(f"Unknown folder type: {img_type}")
+    candidate: Optional[str] = None
+    search_types = [img_type] + [t for t in ("output", "temp", "input") if t != img_type]
+    for cur_type in search_types:
+        base_dir = folder_paths.get_directory_by_type(cur_type)
+        if base_dir is None:
+            if cur_type == img_type:
+                raise ValueError(f"Unknown folder type: {img_type}")
+            continue
+        base_real = os.path.realpath(base_dir)
+        cand = os.path.realpath(os.path.join(base_real, subfolder, filename))
+        if not (cand == base_real or cand.startswith(base_real + os.sep)):
+            raise ValueError("Invalid source path outside ComfyUI directory")
+        if os.path.isfile(cand):
+            candidate = cand
+            break
 
-    base_real = os.path.realpath(base_dir)
-    candidate = os.path.realpath(os.path.join(base_real, subfolder, filename))
-    if not (candidate == base_real or candidate.startswith(base_real + os.sep)):
-        raise ValueError("Invalid source path outside ComfyUI directory")
-    if not os.path.isfile(candidate):
+    if candidate is None:
         raise FileNotFoundError(f"Image not found: {filename}")
 
     mtime = os.path.getmtime(candidate)

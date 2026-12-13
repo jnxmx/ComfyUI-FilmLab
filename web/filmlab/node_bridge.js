@@ -82,17 +82,36 @@ function mediaElementToDataUrl(el) {
     return null;
 }
 
+function findAnnotatedMediaWidget(upNode) {
+    if (!upNode?.widgets?.length) return null;
+    for (const wName of ["image", "file", "video"]) {
+        const w = upNode.widgets.find((item) => item?.name === wName && typeof item.value === "string" && item.value.trim());
+        if (!w) continue;
+        const parsed = parseAnnotatedPath(w.value);
+        if (parsed) {
+            return { ...parsed, hasExplicitType: /\s+\[(input|output|temp)\]$/.test(w.value.trim()) };
+        }
+    }
+    return null;
+}
+
 function extractMediaFromNode(upNode, onAsyncReady) {
     const app = getApp();
     const nodeOut = app.nodeOutputs?.[String(upNode.id)];
+    const annotatedWidget = findAnnotatedMediaWidget(upNode);
     for (const key of ["filmlab_preview", "images", "gifs", "videos"]) {
         if (nodeOut?.[key]?.length) {
             const meta = nodeOut[key][0];
             if (meta?.filename) {
+                const sub = meta.subfolder || "";
+                const useWidgetType =
+                    annotatedWidget?.hasExplicitType &&
+                    annotatedWidget.filename === meta.filename &&
+                    annotatedWidget.subfolder === sub;
                 return {
                     filename: meta.filename,
-                    subfolder: meta.subfolder || "",
-                    type: meta.type || "temp",
+                    subfolder: sub,
+                    type: useWidgetType ? annotatedWidget.type : meta.type || "temp",
                 };
             }
         }
@@ -134,12 +153,8 @@ function extractMediaFromNode(upNode, onAsyncReady) {
                 }
             }
         }
-        for (const wName of ["image", "file", "video"]) {
-            const w = upNode.widgets.find((item) => item?.name === wName && typeof item.value === "string" && item.value.trim());
-            if (w) {
-                const parsed = parseAnnotatedPath(w.value);
-                if (parsed) return parsed;
-            }
+        if (annotatedWidget) {
+            return { filename: annotatedWidget.filename, subfolder: annotatedWidget.subfolder, type: annotatedWidget.type };
         }
     }
     return null;
@@ -266,7 +281,12 @@ export function attachFilmLabNode(node) {
         bypass: false,
         ownOutput: null,
         inputCacheId: null,
+        expiredCacheIds: new Set(),
+        lastExecutedPromptId: null,
+        pendingPromptId: null,
+        fetchSafetyTimer: null,
         fetchingUpstream: false,
+        removed: false,
         origWidth: 0,
         origHeight: 0,
         lastShowAdvanced: isShowAdvancedEnabled(node),
@@ -344,6 +364,7 @@ export function attachFilmLabNode(node) {
             statusEl.textContent = `${stock} · ${fmt}`;
         }
         fetchBtn.textContent = state.fetchingUpstream ? "..." : "Fetch";
+        fetchBtn.disabled = Boolean(state.fetchingUpstream);
     }
 
     function computeVisibleWidgetsHeight(curW) {
@@ -515,11 +536,32 @@ export function attachFilmLabNode(node) {
         }
     }
 
+    function clearInputCache() {
+        if (state.inputCacheId) state.expiredCacheIds.add(state.inputCacheId);
+        state.inputCacheId = null;
+    }
+
+    function hydrateOwnOutputFromApp() {
+        const ownOut = app.nodeOutputs?.[String(node.id)]?.filmlab_preview?.[0];
+        if (ownOut) {
+            state.ownOutput = ownOut;
+            const cid = ownOut.input_cache_id;
+            if (cid && !state.expiredCacheIds.has(cid)) {
+                state.inputCacheId = cid;
+            }
+        }
+        return ownOut || null;
+    }
+
     function getActiveSource() {
         const upstreamSrc = resolveUpstreamSource(node, () => state._onExternalRefresh?.());
         const hasInputLinks = getMediaInputLinks(node).length > 0;
-        if (!hasInputLinks) state.inputCacheId = null;
-        return hasInputLinks && state.inputCacheId ? { cache_id: state.inputCacheId } : upstreamSrc || state.ownOutput;
+        if (!hasInputLinks) {
+            state.inputCacheId = null;
+            return upstreamSrc || state.ownOutput;
+        }
+        if (!state.inputCacheId) hydrateOwnOutputFromApp();
+        return state.inputCacheId ? { cache_id: state.inputCacheId } : upstreamSrc || state.ownOutput;
     }
 
     function buildPreviewParamsForSource(source) {
@@ -539,52 +581,59 @@ export function attachFilmLabNode(node) {
     }
 
     async function fetchUpstreamFrame(forceQueue = false) {
+        if (state.fetchingUpstream || state.removed) return false;
         const hasLinks = getMediaInputLinks(node).length > 0;
         const upstreamSrc = resolveUpstreamSource(node);
         const needsQueue = forceQueue || (hasLinks && (!upstreamSrc || upstreamSrc.direct === false));
         if (!needsQueue || !hasLinks) {
-            state.inputCacheId = null;
-            state.ownOutput = null;
             updateStatusBar();
             state._onExternalRefresh?.();
-            return;
+            return false;
         }
-        const prevCacheId = state.inputCacheId;
-        const prevOwn = state.ownOutput;
         state.fetchingUpstream = true;
+        state.pendingPromptId = null;
         updateStatusBar();
+        if (state.fetchSafetyTimer) {
+            clearTimeout(state.fetchSafetyTimer);
+            state.fetchSafetyTimer = null;
+        }
         let queued = false;
         try {
             if (typeof app.graphToPrompt === "function" && typeof api.queuePrompt === "function") {
                 const prompt = await app.graphToPrompt();
-                await api.queuePrompt(0, {
-                    output: prompt.output,
-                    workflow: prompt.workflow,
-                    partial_execution_targets: [String(node.id)],
-                });
+                if (state.removed) return false;
+                const res = await api.queuePrompt(
+                    0,
+                    { output: prompt.output, workflow: prompt.workflow },
+                    { partialExecutionTargets: [String(node.id)] }
+                );
+                state.pendingPromptId = res?.prompt_id || null;
                 queued = true;
             } else if (typeof app.queuePrompt === "function") {
                 await app.queuePrompt(0, 1);
                 queued = true;
             }
-            if (queued) {
-                state.inputCacheId = null;
-                state.ownOutput = null;
-            }
-        } catch (err) {
-            state.inputCacheId = prevCacheId;
-            state.ownOutput = prevOwn;
-            state.fetchingUpstream = false;
-            updateStatusBar();
-        } finally {
-            if (queued) {
-                setTimeout(() => {
-                    if (state.fetchingUpstream) {
+            if (queued && !state.removed) {
+                state.fetchSafetyTimer = setTimeout(() => {
+                    if (state.fetchingUpstream && !state.removed) {
                         state.fetchingUpstream = false;
+                        state.pendingPromptId = null;
+                        state.fetchSafetyTimer = null;
+                        hydrateOwnOutputFromApp();
                         updateStatusBar();
+                        state._onExternalRefresh?.();
                     }
-                }, 8000);
+                }, 60000);
+            } else if (!state.removed) {
+                state.fetchingUpstream = false;
+                updateStatusBar();
             }
+            return queued;
+        } catch (err) {
+            state.fetchingUpstream = false;
+            state.pendingPromptId = null;
+            updateStatusBar();
+            return false;
         }
     }
 
@@ -610,6 +659,7 @@ export function attachFilmLabNode(node) {
     function openEditor() {
         openFullscreenStudio(node, state, {
             getActiveSource,
+            clearInputCache,
             buildPreviewParams: buildPreviewParamsForSource,
             setWidgetValue: setWidgetValueFromExternal,
             fetchUpstream: fetchUpstreamFrame,
@@ -721,15 +771,29 @@ export function attachFilmLabNode(node) {
         return res;
     };
 
-    function applyExecutedOutput(output) {
+    function finishPendingFetch(refreshStudio = false) {
         state.fetchingUpstream = false;
+        state.pendingPromptId = null;
+        if (state.fetchSafetyTimer) {
+            clearTimeout(state.fetchSafetyTimer);
+            state.fetchSafetyTimer = null;
+        }
+        updateStatusBar();
+        if (refreshStudio) state._onExternalRefresh?.();
+    }
+
+    function applyExecutedOutput(output, promptId = null) {
+        if (promptId) state.lastExecutedPromptId = promptId;
         const list = output?.filmlab_preview || output?.images;
         if (list?.length) {
             state.ownOutput = list[0];
-            state.inputCacheId = list[0]?.input_cache_id || null;
-            updateStatusBar();
-            state._onExternalRefresh?.();
+            const cid = list[0]?.input_cache_id || null;
+            if (cid) state.expiredCacheIds.delete(cid);
+            state.inputCacheId = cid;
+        } else {
+            hydrateOwnOutputFromApp();
         }
+        finishPendingFetch(true);
     }
 
     const origOnExecuted = node.onExecuted;
@@ -741,15 +805,34 @@ export function attachFilmLabNode(node) {
 
     const origRemoved = node.onRemoved;
     node.onRemoved = function () {
+        state.removed = true;
         clearInterval(pollTimer);
+        if (state.fetchSafetyTimer) {
+            clearTimeout(state.fetchSafetyTimer);
+            state.fetchSafetyTimer = null;
+        }
         state._closeStudio?.();
         state._onExternalRefresh = null;
         return origRemoved?.apply(this, arguments);
     };
 
     node._filmlabOnExecutedOutput = applyExecutedOutput;
+    node._filmlabOnAncestorExecuted = (promptId = null) => {
+        if (promptId && state.lastExecutedPromptId === promptId) return;
+        clearInputCache();
+        updateStatusBar();
+        state._onExternalRefresh?.();
+    };
+    node._filmlabOnExecutionComplete = (promptId = null, isError = false) => {
+        if (state.pendingPromptId && promptId && state.pendingPromptId !== promptId) return;
+        if (!isError) {
+            if (promptId) state.lastExecutedPromptId = promptId;
+            hydrateOwnOutputFromApp();
+        }
+        finishPendingFetch(true);
+    };
     node._filmlabInvalidateInputCache = () => {
-        state.inputCacheId = null;
+        clearInputCache();
     };
     node._filmlabScheduleRefresh = () => {
         updateStatusBar();

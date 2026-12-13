@@ -213,3 +213,51 @@ def test_preview_nan_sanitization_and_gpu_render_lock():
     )
     png_bytes = preview_api._tensor_to_png_bytes(bad)
     assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_load_source_image_fallbacks_to_output_folder_and_preserves_security(tmp_path, monkeypatch):
+    """When ComfyUI LoadVideo reports type='input' for an [output] video, fallback safely finds it in output/."""
+    import sys
+    import types
+    from film_lab import preview_api
+
+    dirs = {}
+    for folder_type in ("input", "output", "temp"):
+        d = tmp_path / folder_type
+        d.mkdir(parents=True, exist_ok=True)
+        dirs[folder_type] = str(d)
+
+    clip = tmp_path / "output" / "video" / "clip.mp4"
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(b"stub-mp4")
+
+    fake_fp = types.ModuleType("folder_paths")
+    fake_fp.get_directory_by_type = lambda t: dirs.get(t)
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_fp)
+
+    seen_paths = []
+    monkeypatch.setattr(preview_api, "_load_first_video_frame_pil", lambda p: seen_paths.append(p) or object())
+    monkeypatch.setattr(preview_api, "_pil_to_tensor_bhwc", lambda _img: torch.full((1, 16, 16, 3), 0.25))
+
+    out = preview_api._load_source_image({"filename": "clip.mp4", "subfolder": "video", "type": "input"})
+    assert out.shape == (1, 16, 16, 3)
+    assert len(seen_paths) == 1 and seen_paths[0].endswith("output/video/clip.mp4")
+
+    with pytest.raises(ValueError, match="Invalid source path"):
+        preview_api._load_source_image({"filename": "../output/video/clip.mp4", "subfolder": "", "type": "input"})
+
+
+def test_js_fetch_uses_partial_execution_targets_and_prompt_id_guard():
+    """Fetch must pass partialExecutionTargets in queuePrompt's 3rd options arg so SaveVideo never runs."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    bridge = (root / "web" / "filmlab" / "node_bridge.js").read_text(encoding="utf-8")
+    entry = (root / "web" / "filmlab_preview.js").read_text(encoding="utf-8")
+
+    assert "partialExecutionTargets" in bridge
+    assert "partial_execution_targets" not in bridge
+    assert "execution_success" in entry
+    assert "execution_cached" in entry
+    assert "_filmlabOnAncestorExecuted" in entry
+    assert "_filmlabOnExecutionComplete" in entry

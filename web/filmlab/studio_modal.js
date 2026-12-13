@@ -203,6 +203,8 @@ export function openFullscreenStudio(node, state, actions) {
 
         basicModeBtn.classList.toggle("active", !globalAdv);
         advModeBtn.classList.toggle("active", globalAdv);
+        fsFetchBtn.textContent = state.fetchingUpstream ? "Fetching..." : "Fetch";
+        fsFetchBtn.disabled = Boolean(state.fetchingUpstream);
     }
 
     function syncAllControls() {
@@ -516,18 +518,20 @@ export function openFullscreenStudio(node, state, actions) {
         }
     }
 
-    async function renderFsPreview() {
+    async function renderFsPreview(retryOnExpired = true) {
         if (closed) return;
         const source = actions.getActiveSource();
         if (!source) {
             fsImg.style.display = "none";
+            fsEmpty.textContent = "Click Fetch or connect an image/video source on the ComfyUI canvas.";
             fsEmpty.style.display = "block";
             stageHint.style.display = "none";
             syncHeader();
             return;
         }
         if (fsAbort) fsAbort.abort();
-        fsAbort = new AbortController();
+        const controller = new AbortController();
+        fsAbort = controller;
         const rect = stage.getBoundingClientRect();
         const fitSize = Math.min(1600, Math.max(768, Math.round(Math.max(rect.width || 1024, rect.height || 600))));
         const cropSize = Math.min(960, Math.max(420, Math.round(Math.min(rect.width || 800, rect.height || 600))));
@@ -547,9 +551,31 @@ export function openFullscreenStudio(node, state, actions) {
                     max_fit_size: fitSize,
                     bypass: state.bypass,
                 }),
-                signal: fsAbort.signal,
+                signal: controller.signal,
             });
-            if (!resp.ok || closed) return;
+            if (closed || controller.signal.aborted) return;
+            if (!resp.ok) {
+                let errMsg = `HTTP ${resp.status}`;
+                try {
+                    const errJson = await resp.json();
+                    if (errJson?.error) errMsg = String(errJson.error);
+                } catch (parseErr) {
+                    if (parseErr?.name === "AbortError") throw parseErr;
+                }
+                if (closed || controller.signal.aborted) return;
+                if (source?.cache_id && retryOnExpired && errMsg.toLowerCase().includes("expired")) {
+                    actions.clearInputCache?.();
+                    return renderFsPreview(false);
+                }
+                if (!fsBlobUrl) {
+                    fsImg.style.display = "none";
+                    fsEmpty.textContent = `Preview unavailable (${errMsg}) — click Fetch to capture upstream frame.`;
+                    fsEmpty.style.display = "block";
+                    stageHint.style.display = "none";
+                }
+                syncHeader();
+                return;
+            }
             const ow = Number(resp.headers.get("X-FilmLab-Orig-Width") || 0);
             const oh = Number(resp.headers.get("X-FilmLab-Orig-Height") || 0);
             if (ow > 0 && oh > 0) {
@@ -557,7 +583,7 @@ export function openFullscreenStudio(node, state, actions) {
                 state.origHeight = oh;
             }
             const blob = await resp.blob();
-            if (closed) return;
+            if (closed || controller.signal.aborted) return;
             const url = URL.createObjectURL(blob);
             if (fsBlobUrl) URL.revokeObjectURL(fsBlobUrl);
             fsBlobUrl = url;
@@ -674,10 +700,12 @@ export function openFullscreenStudio(node, state, actions) {
         renderFsPreview();
     });
     fsFetchBtn.addEventListener("click", async (ev) => {
-        await actions.fetchUpstream(Boolean(ev.shiftKey));
         pickerThumbs.clear();
+        const didQueue = await actions.fetchUpstream(Boolean(ev.shiftKey));
         syncAllControls();
-        renderFsPreview();
+        if (!didQueue && !state.fetchingUpstream) {
+            renderFsPreview();
+        }
     });
     const setGlobalAdvanced = (adv) => {
         globalAdv = adv;
