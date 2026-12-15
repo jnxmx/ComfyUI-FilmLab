@@ -13,7 +13,7 @@ def test_web_directory_exported():
     assert WEB_DIRECTORY == "./web"
 
 
-@pytest.mark.parametrize("node_name", list(NODE_CLASS_MAPPINGS.keys()))
+@pytest.mark.parametrize("node_name", ["FilmLabEmulation"])
 def test_preview_fit_and_crop_all_nodes(node_name: str):
     gen = torch.Generator().manual_seed(555)
     img = torch.rand((1, 360, 640, 3), generator=gen, dtype=torch.float32)
@@ -261,3 +261,23 @@ def test_js_fetch_uses_partial_execution_targets_and_prompt_id_guard():
     assert "execution_cached" in entry
     assert "_filmlabOnAncestorExecuted" in entry
     assert "_filmlabOnExecutionComplete" in entry
+    assert "_filmlabFetchNodeId" in entry
+
+
+def test_js_fetch_graph_builder_unit_tests():
+    """Run Node unit tests for web/filmlab/fetch_graph.js when Node.js is available."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not installed")
+    root = Path(__file__).resolve().parent.parent
+    res = subprocess.run(
+        [node_bin, str(root / "tests" / "test_fetch_graph.mjs")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"

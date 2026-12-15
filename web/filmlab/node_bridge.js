@@ -12,6 +12,49 @@ import {
 } from "./constants.js";
 import { openFullscreenStudio } from "./studio_modal.js";
 import { ensureStudioStyles } from "./studio_styles.js";
+import { buildSingleFrameFetchPrompt, getFetchSinkId } from "./fetch_graph.js";
+
+const PLAIN_MEDIA_LOADER_CLASSES = new Set([
+    "LoadImage",
+    "LoadImageMask",
+    "LoadVideo",
+    "VHS_LoadVideo",
+    "VHS_LoadVideoPath",
+]);
+
+let cachedFetchCapabilities = null;
+
+async function detectFetchNodes(api) {
+    if (cachedFetchCapabilities?.hasFetchSink) {
+        return cachedFetchCapabilities;
+    }
+    try {
+        const fetcher = typeof api?.fetchApi === "function"
+            ? (path) => api.fetchApi(path)
+            : (path) => fetch(path);
+        const [sinkRes, vidRes] = await Promise.all([
+            fetcher("/object_info/FilmLabPreviewFetch"),
+            fetcher("/object_info/FilmLabLoadVideoFrame"),
+        ]);
+        let hasFetchSink = false;
+        let hasVideoFrameLoader = false;
+        if (sinkRes?.ok) {
+            const data = await sinkRes.json().catch(() => null);
+            hasFetchSink = Boolean(data && data.FilmLabPreviewFetch);
+        }
+        if (vidRes?.ok) {
+            const data = await vidRes.json().catch(() => null);
+            hasVideoFrameLoader = Boolean(data && data.FilmLabLoadVideoFrame);
+        }
+        if (hasFetchSink) {
+            cachedFetchCapabilities = { hasFetchSink, hasVideoFrameLoader };
+            return cachedFetchCapabilities;
+        }
+    } catch (_) {
+        // Fallback cleanly to legacy node partial execution below
+    }
+    return { hasFetchSink: false, hasVideoFrameLoader: false };
+}
 
 function isShowAdvancedEnabled(node) {
     return Boolean(node?.showAdvanced || node?.properties?.showAdvanced);
@@ -542,7 +585,10 @@ export function attachFilmLabNode(node) {
     }
 
     function hydrateOwnOutputFromApp() {
-        const ownOut = app.nodeOutputs?.[String(node.id)]?.filmlab_preview?.[0];
+        const fetchSinkId = getFetchSinkId(node.id);
+        const ownOut =
+            app.nodeOutputs?.[String(node.id)]?.filmlab_preview?.[0] ||
+            app.nodeOutputs?.[fetchSinkId]?.filmlab_preview?.[0];
         if (ownOut) {
             state.ownOutput = ownOut;
             const cid = ownOut.input_cache_id;
@@ -551,6 +597,12 @@ export function attachFilmLabNode(node) {
             }
         }
         return ownOut || null;
+    }
+
+    function getDirectMediaOriginNode() {
+        const links = getMediaInputLinks(node);
+        if (!links.length) return null;
+        return app.graph?.getNodeById?.(links[0].origin_id) || null;
     }
 
     function getActiveSource() {
@@ -584,7 +636,12 @@ export function attachFilmLabNode(node) {
         if (state.fetchingUpstream || state.removed) return false;
         const hasLinks = getMediaInputLinks(node).length > 0;
         const upstreamSrc = resolveUpstreamSource(node);
-        const needsQueue = forceQueue || (hasLinks && (!upstreamSrc || upstreamSrc.direct === false));
+        const directNode = getDirectMediaOriginNode();
+        const directCls = directNode?.comfyClass || directNode?.type || "";
+        const isPlainLoader = PLAIN_MEDIA_LOADER_CLASSES.has(directCls);
+        const needsQueue =
+            forceQueue ||
+            (hasLinks && (!upstreamSrc || upstreamSrc.direct === false || !isPlainLoader));
         if (!needsQueue || !hasLinks) {
             updateStatusBar();
             state._onExternalRefresh?.();
@@ -600,13 +657,23 @@ export function attachFilmLabNode(node) {
         let queued = false;
         try {
             if (typeof app.graphToPrompt === "function" && typeof api.queuePrompt === "function") {
-                const prompt = await app.graphToPrompt();
+                const [prompt, caps] = await Promise.all([
+                    app.graphToPrompt(),
+                    detectFetchNodes(api),
+                ]);
                 if (state.removed) return false;
-                const res = await api.queuePrompt(
-                    0,
-                    { output: prompt.output, workflow: prompt.workflow },
-                    { partialExecutionTargets: [String(node.id)] }
-                );
+                const fetchPlan = caps.hasFetchSink
+                    ? buildSingleFrameFetchPrompt(prompt.output, node.id, {
+                          supportsVideoFrameLoader: caps.hasVideoFrameLoader,
+                      })
+                    : null;
+                const promptPayload = fetchPlan
+                    ? { output: fetchPlan.output, workflow: {} }
+                    : { output: prompt.output, workflow: prompt.workflow };
+                const targets = fetchPlan ? [fetchPlan.targetId] : [String(node.id)];
+                const res = await api.queuePrompt(0, promptPayload, {
+                    partialExecutionTargets: targets,
+                });
                 state.pendingPromptId = res?.prompt_id || null;
                 queued = true;
             } else if (typeof app.queuePrompt === "function") {
@@ -816,6 +883,7 @@ export function attachFilmLabNode(node) {
         return origRemoved?.apply(this, arguments);
     };
 
+    node._filmlabFetchNodeId = getFetchSinkId(node.id);
     node._filmlabOnExecutedOutput = applyExecutedOutput;
     node._filmlabOnAncestorExecuted = (promptId = null) => {
         if (promptId && state.lastExecutedPromptId === promptId) return;

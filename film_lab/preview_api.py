@@ -837,16 +837,32 @@ def _tensor_to_png_bytes(tensor_bhwc: torch.Tensor) -> bytes:
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 
+def _load_first_video_frame_pil_from_source(source_obj: Any) -> Any:
+    """Decode the first frame of a video file path or stream via PyAV."""
+    import av  # type: ignore
+
+    if isinstance(source_obj, (str, os.PathLike)):
+        open_target: Any = os.fspath(source_obj)
+    else:
+        if hasattr(source_obj, "seek"):
+            try:
+                source_obj.seek(0)
+            except Exception:
+                pass
+        open_target = source_obj
+
+    with av.open(open_target) as container:
+        for frame in container.decode(video=0):
+            return frame.to_image()
+    raise RuntimeError("No video frames found in stream")
+
+
 def _load_first_video_frame_pil(path: str) -> Any:
     """Decode the first frame of a video file as a PIL Image using PyAV or OpenCV."""
     from PIL import Image
 
     try:
-        import av  # type: ignore
-
-        with av.open(path) as container:
-            for frame in container.decode(video=0):
-                return frame.to_image()
+        return _load_first_video_frame_pil_from_source(path)
     except ImportError:
         pass
     except Exception:
@@ -867,6 +883,93 @@ def _load_first_video_frame_pil(path: str) -> Any:
         pass
 
     raise RuntimeError(f"Unable to decode first video frame from: {os.path.basename(path)}")
+
+
+def load_video_first_frame_tensor(path: str) -> torch.Tensor:
+    """Decode strictly frame 0 of a video file as a [1, H, W, 3] float32 sRGB tensor."""
+    pil_img = _load_first_video_frame_pil(path)
+    return _pil_to_tensor_bhwc(pil_img)
+
+
+def load_video_stream_first_frame_tensor(stream_source: Any) -> torch.Tensor:
+    """Decode strictly frame 0 from a ComfyUI video stream source (path or file-like object)."""
+    if isinstance(stream_source, (str, os.PathLike)):
+        return load_video_first_frame_tensor(os.fspath(stream_source))
+    pil_img = _load_first_video_frame_pil_from_source(stream_source)
+    return _pil_to_tensor_bhwc(pil_img)
+
+
+def _resolve_comfy_folder_file(filename: str, subfolder: str = "", img_type: str = "input") -> str:
+    """Resolve a ComfyUI file safely inside input/output/temp directories with path-traversal checks."""
+    import folder_paths  # type: ignore
+
+    clean_name = str(filename or "").strip()
+    clean_sub = str(subfolder or "").strip()
+    req_type = str(img_type or "input").strip() or "input"
+    if not clean_name:
+        raise ValueError("Missing source filename")
+
+    search_types = [req_type] + [t for t in ("output", "temp", "input") if t != req_type]
+    for cur_type in search_types:
+        base_dir = folder_paths.get_directory_by_type(cur_type)
+        if base_dir is None:
+            if cur_type == req_type:
+                raise ValueError(f"Unknown folder type: {req_type}")
+            continue
+        base_real = os.path.realpath(base_dir)
+        cand = os.path.realpath(os.path.join(base_real, clean_sub, clean_name))
+        if not (cand == base_real or cand.startswith(base_real + os.sep)):
+            raise ValueError("Invalid source path outside ComfyUI directory")
+        if os.path.isfile(cand):
+            return cand
+
+    raise FileNotFoundError(f"Image not found: {clean_name}")
+
+
+def resolve_annotated_media_path(annotated_file: str) -> str:
+    """Resolve ComfyUI annotated path strings such as `'video/clip.mp4 [output]'`."""
+    import folder_paths  # type: ignore
+
+    raw = str(annotated_file or "").strip()
+    if not raw:
+        raise ValueError("Missing annotated file path")
+
+    rel = raw
+    folder_type = "input"
+    if rel.endswith("]") and " [" in rel:
+        prefix, _, tag = rel.rpartition(" [")
+        candidate_type = tag[:-1].strip()
+        if candidate_type in ("input", "output", "temp"):
+            rel = prefix.strip()
+            folder_type = candidate_type
+
+    rel_norm = rel.replace("\\", "/")
+    if "/" in rel_norm:
+        subfolder, _, filename = rel_norm.rpartition("/")
+    else:
+        subfolder, filename = "", rel_norm
+
+    if hasattr(folder_paths, "get_annotated_filepath"):
+        allowed_roots = []
+        for cur_type in ("input", "output", "temp"):
+            base_dir = folder_paths.get_directory_by_type(cur_type)
+            if base_dir:
+                allowed_roots.append(os.path.realpath(base_dir))
+        try:
+            resolved = folder_paths.get_annotated_filepath(raw)
+        except Exception:
+            resolved = None
+        if resolved:
+            resolved_real = os.path.realpath(resolved)
+            if not any(
+                resolved_real == root or resolved_real.startswith(root + os.sep)
+                for root in allowed_roots
+            ):
+                raise ValueError("Invalid source path outside ComfyUI directory")
+            if os.path.isfile(resolved_real):
+                return resolved_real
+
+    return _resolve_comfy_folder_file(filename, subfolder, folder_type)
 
 
 def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
@@ -892,32 +995,11 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
         _cache_put(key, tensor)
         return tensor
 
-    import folder_paths  # type: ignore
-
-    filename = str(source.get("filename", "")).strip()
-    subfolder = str(source.get("subfolder", "")).strip()
-    img_type = str(source.get("type", "input")).strip() or "input"
-    if not filename:
-        raise ValueError("Missing source filename")
-
-    candidate: Optional[str] = None
-    search_types = [img_type] + [t for t in ("output", "temp", "input") if t != img_type]
-    for cur_type in search_types:
-        base_dir = folder_paths.get_directory_by_type(cur_type)
-        if base_dir is None:
-            if cur_type == img_type:
-                raise ValueError(f"Unknown folder type: {img_type}")
-            continue
-        base_real = os.path.realpath(base_dir)
-        cand = os.path.realpath(os.path.join(base_real, subfolder, filename))
-        if not (cand == base_real or cand.startswith(base_real + os.sep)):
-            raise ValueError("Invalid source path outside ComfyUI directory")
-        if os.path.isfile(cand):
-            candidate = cand
-            break
-
-    if candidate is None:
-        raise FileNotFoundError(f"Image not found: {filename}")
+    candidate = _resolve_comfy_folder_file(
+        str(source.get("filename", "")).strip(),
+        str(source.get("subfolder", "")).strip(),
+        str(source.get("type", "input")).strip() or "input",
+    )
 
     mtime = os.path.getmtime(candidate)
     key = f"file:{candidate}:{mtime}"
@@ -927,12 +1009,12 @@ def _load_source_image(source: Dict[str, Any]) -> torch.Tensor:
 
     ext = os.path.splitext(candidate)[1].lower()
     if ext in _VIDEO_EXTENSIONS:
-        pil_img = _load_first_video_frame_pil(candidate)
+        tensor = load_video_first_frame_tensor(candidate)
     else:
         from PIL import Image, ImageOps
 
         pil_img = ImageOps.exif_transpose(Image.open(candidate))
-    tensor = _pil_to_tensor_bhwc(pil_img)
+        tensor = _pil_to_tensor_bhwc(pil_img)
     _cache_put(key, tensor)
     return tensor
 

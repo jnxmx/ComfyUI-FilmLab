@@ -11,10 +11,16 @@ import torch
 
 if __package__ and "." in __package__:
     from ..film_lab.color_srgb import detect_input_color_space, to_display_srgb
-    from ..film_lab.preview_api import cache_input_tensor
+    from ..film_lab.preview_api import (
+        cache_input_tensor,
+        load_video_stream_first_frame_tensor,
+    )
 else:
     from film_lab.color_srgb import detect_input_color_space, to_display_srgb
-    from film_lab.preview_api import cache_input_tensor
+    from film_lab.preview_api import (
+        cache_input_tensor,
+        load_video_stream_first_frame_tensor,
+    )
 
 
 def make_progress_callback(total: int) -> Optional[Callable[[int, int], None]]:
@@ -171,3 +177,58 @@ def execute_on_media(
         return out_video, ui
 
     raise TypeError(f"Expected IMAGE tensor or ComfyUI VIDEO input, got {type(media)!r}")
+
+
+def extract_first_frame_for_preview(
+    media: Any,
+    input_space: str = "Auto (Detect)",
+) -> Optional[Dict[str, Any]]:
+    """Extract & cache strictly frame 0 from an IMAGE batch or VIDEO without running film processing."""
+    frame0: Optional[torch.Tensor] = None
+    video_cs: Optional[str] = None
+
+    if isinstance(media, torch.Tensor):
+        if media.dim() == 3:
+            frame0 = media.unsqueeze(0)[..., :3]
+        elif media.dim() == 4:
+            if media.shape[0] < 1:
+                raise ValueError("Empty IMAGE batch passed to FilmLabPreviewFetch")
+            frame0 = media[:1, ..., :3]
+        else:
+            raise ValueError(f"Expected 3D/4D IMAGE tensor, got shape {tuple(media.shape)}")
+    else:
+        if hasattr(media, "get_color_space"):
+            try:
+                video_cs = media.get_color_space()
+            except Exception:
+                video_cs = None
+
+        if hasattr(media, "get_stream_source"):
+            try:
+                stream_src = media.get_stream_source()
+                if stream_src is not None:
+                    frame0 = load_video_stream_first_frame_tensor(stream_src)
+            except Exception:
+                frame0 = None
+
+        if frame0 is None and hasattr(media, "get_components"):
+            components = media.get_components()
+            frames = components.images
+            if frames.shape[0] < 1:
+                raise ValueError("Empty VIDEO frame tensor passed to FilmLabPreviewFetch")
+            frame0 = frames[:1, ..., :3]
+
+    if frame0 is None:
+        raise TypeError(f"Expected IMAGE tensor or ComfyUI VIDEO input, got {type(media)!r}")
+
+    cache_id = cache_input_tensor(frame0)
+    eff_space = (
+        detect_input_color_space(frame0, video_color_space=video_cs)
+        if input_space == "Auto (Detect)"
+        else input_space
+    )
+    return save_temp_preview_ui(
+        frame0,
+        output_space=eff_space,
+        input_cache_id=cache_id,
+    )

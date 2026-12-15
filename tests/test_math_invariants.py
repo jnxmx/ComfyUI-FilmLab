@@ -178,7 +178,11 @@ def test_alpha_and_mask_preservation():
 
 
 def test_all_nodes_smoke_and_presets():
-    assert set(NODE_CLASS_MAPPINGS.keys()) == {"FilmLabEmulation"}
+    assert set(NODE_CLASS_MAPPINGS.keys()) == {
+        "FilmLabEmulation",
+        "FilmLabPreviewFetch",
+        "FilmLabLoadVideoFrame",
+    }
     assert set(NODE_DISPLAY_NAME_MAPPINGS.keys()) == set(NODE_CLASS_MAPPINGS.keys())
 
     for cls in NODE_CLASS_MAPPINGS.values():

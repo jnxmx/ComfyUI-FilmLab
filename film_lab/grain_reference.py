@@ -203,7 +203,7 @@ def film_lab_grain_forward_pytorch(
     offsets_dy = offsets_hw[..., 1].permute(2, 0, 1)  # [S, H, W]
 
     out = torch.empty_like(u)
-    s_chunk = min(16, n_samples)
+    s_chunk = min(4 if (h * w) >= (512 * 512) else 16, n_samples)
     inv_delta = 1.0 / delta
     two_pi = 2.0 * math.pi
     has_dev = dev > 1e-6 and sigma_ln > 1e-6

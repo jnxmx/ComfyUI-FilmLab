@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import torch
 
 if __package__ and "." in __package__:
@@ -19,8 +20,17 @@ if __package__ and "." in __package__:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
+    from ..film_lab.preview_api import (
+        load_video_first_frame_tensor,
+        resolve_annotated_media_path,
+    )
     from ..film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-    from ._common import cache_input_tensor, make_progress_callback, save_temp_preview_and_return
+    from ._common import (
+        cache_input_tensor,
+        extract_first_frame_for_preview,
+        make_progress_callback,
+        save_temp_preview_and_return,
+    )
 else:
     from film_lab.color_srgb import (
         DITHER_MODES,
@@ -36,8 +46,17 @@ else:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
+    from film_lab.preview_api import (
+        load_video_first_frame_tensor,
+        resolve_annotated_media_path,
+    )
     from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-    from nodes._common import cache_input_tensor, make_progress_callback, save_temp_preview_and_return
+    from nodes._common import (
+        cache_input_tensor,
+        extract_first_frame_for_preview,
+        make_progress_callback,
+        save_temp_preview_and_return,
+    )
 
 
 class FilmLabEmulation:
@@ -250,3 +269,55 @@ class FilmLabEmulation:
         eff_in = detect_input_color_space(images) if input_space == "Auto (Detect)" else input_space
         eff_out = eff_in if (not output_space or output_space == "Match Input") else output_space
         return save_temp_preview_and_return(out, output_space=eff_out, input_cache_id=cache_id)
+
+
+class FilmLabPreviewFetch:
+    """V1 fallback single-frame preview sink used by Fetch."""
+
+    CATEGORY = "image/film/_internal"
+    RETURN_TYPES = ()
+    FUNCTION = "fetch_frame"
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "input_space": (list(NODE_INPUT_COLOR_SPACES), {"default": "Auto (Detect)"}),
+            }
+        }
+
+    def fetch_frame(self, images: torch.Tensor, input_space: str = "Auto (Detect)"):
+        ui_payload = extract_first_frame_for_preview(images, input_space=input_space)
+        return {"ui": ui_payload or {}, "result": ()}
+
+
+class FilmLabLoadVideoFrame:
+    """V1 fallback single-frame video loader decoding only frame 0."""
+
+    CATEGORY = "image/film/_internal"
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    FUNCTION = "load_frame"
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "file": ("STRING", {"default": ""}),
+            }
+        }
+
+    @classmethod
+    def IS_CHANGED(cls, file: str = ""):
+        try:
+            path = resolve_annotated_media_path(file)
+            return f"{path}:{os.path.getmtime(path)}"
+        except Exception:
+            return str(file or "")
+
+    def load_frame(self, file: str = ""):
+        path = resolve_annotated_media_path(file)
+        return (load_video_first_frame_tensor(path),)

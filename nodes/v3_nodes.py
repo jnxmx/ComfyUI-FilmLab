@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from comfy_api.latest import io  # type: ignore
 
 if __package__ and "." in __package__:
@@ -18,8 +19,16 @@ if __package__ and "." in __package__:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
+    from ..film_lab.preview_api import (
+        load_video_first_frame_tensor,
+        resolve_annotated_media_path,
+    )
     from ..film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-    from ._common import execute_on_media, make_progress_callback
+    from ._common import (
+        execute_on_media,
+        extract_first_frame_for_preview,
+        make_progress_callback,
+    )
 else:
     from film_lab.color_srgb import (
         DITHER_MODES,
@@ -34,8 +43,16 @@ else:
         GRAIN_MODES,
         QUALITY_PRESETS,
     )
+    from film_lab.preview_api import (
+        load_video_first_frame_tensor,
+        resolve_annotated_media_path,
+    )
     from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
-    from nodes._common import execute_on_media, make_progress_callback
+    from nodes._common import (
+        execute_on_media,
+        extract_first_frame_for_preview,
+        make_progress_callback,
+    )
 
 
 def _media_template() -> io.MatchType.Template:
@@ -635,6 +652,71 @@ class FilmLabEmulationV3(io.ComfyNode):
         return io.NodeOutput(out_media, ui=ui_payload)
 
 
+class FilmLabPreviewFetchV3(io.ComfyNode):
+    """Internal single-frame preview sink used by Fetch to slice batches without running FilmLabEmulation."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        media_t = _media_template()
+        return io.Schema(
+            node_id="FilmLabPreviewFetch",
+            display_name="FilmLab Preview Fetch (Internal)",
+            category="image/film/_internal",
+            is_output_node=True,
+            is_dev_only=True,
+            inputs=[
+                io.MatchType.Input("images", template=media_t, display_name="image / video"),
+                io.Combo.Input(
+                    "input_space",
+                    options=list(NODE_INPUT_COLOR_SPACES),
+                    default="Auto (Detect)",
+                ),
+            ],
+            outputs=[],
+        )
+
+    @classmethod
+    def execute(cls, images, input_space: str = "Auto (Detect)") -> io.NodeOutput:
+        ui_payload = extract_first_frame_for_preview(images, input_space=input_space)
+        return io.NodeOutput(ui=ui_payload)
+
+
+class FilmLabLoadVideoFrameV3(io.ComfyNode):
+    """Internal single-frame video loader emitting frame 0 as IMAGE without LoadVideo UI preview downloads."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FilmLabLoadVideoFrame",
+            display_name="FilmLab Load Video Frame 0 (Internal)",
+            category="image/film/_internal",
+            is_output_node=False,
+            is_dev_only=True,
+            inputs=[
+                io.String.Input("file", default=""),
+            ],
+            outputs=[
+                io.Image.Output(display_name="images"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, file: str) -> io.NodeOutput:
+        path = resolve_annotated_media_path(file)
+        frame0 = load_video_first_frame_tensor(path)
+        return io.NodeOutput(frame0)
+
+    @classmethod
+    def fingerprint_inputs(cls, file: str):
+        try:
+            path = resolve_annotated_media_path(file)
+            return (path, os.path.getmtime(path))
+        except Exception:
+            return str(file or "")
+
+
 V3_NODES = [
     FilmLabEmulationV3,
+    FilmLabPreviewFetchV3,
+    FilmLabLoadVideoFrameV3,
 ]

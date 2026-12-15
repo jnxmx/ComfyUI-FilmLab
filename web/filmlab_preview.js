@@ -24,7 +24,10 @@ app.registerExtension({
             const promptId = detail?.prompt_id || null;
 
             forEachTargetNode((node) => {
-                if (execId === String(node.id)) {
+                if (
+                    execId === String(node.id) ||
+                    (node._filmlabFetchNodeId && execId === node._filmlabFetchNodeId)
+                ) {
                     node._filmlabOnExecutedOutput?.(detail?.output, promptId);
                     return;
                 }
@@ -44,7 +47,10 @@ app.registerExtension({
             const cachedNodes = Array.isArray(event?.detail?.nodes) ? new Set(event.detail.nodes.map(String)) : null;
             if (!cachedNodes || cachedNodes.size === 0) return;
             forEachTargetNode((node) => {
-                if (cachedNodes.has(String(node.id))) {
+                if (
+                    cachedNodes.has(String(node.id)) ||
+                    (node._filmlabFetchNodeId && cachedNodes.has(node._filmlabFetchNodeId))
+                ) {
                     node._filmlabOnExecutionComplete?.(promptId, false);
                 }
             });
