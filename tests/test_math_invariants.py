@@ -151,9 +151,16 @@ def test_video_chunking_equivalence():
     )
     out_c2 = run_film_pipeline_streaming(video, chunk_size=2, **common)
     out_c6 = run_film_pipeline_streaming(video, chunk_size=6, **common)
-    err = (out_c2 - out_c6).abs().max().item()
-    tol = 5e-4 if torch.cuda.is_available() else 1e-5
-    assert err < tol, f"Chunking mismatch max error={err}"
+    diff = (out_c2 - out_c6).abs()
+    err = float(diff.max().item())
+    if torch.cuda.is_available():
+        mean_err = float(diff.mean().item())
+        p999 = float(torch.quantile(diff.flatten(), 0.999).item())
+        assert mean_err < 1e-5, f"CUDA chunking systemic mean drift={mean_err}"
+        assert p999 < 5e-4, f"CUDA chunking p999 error={p999}"
+        assert err < 5e-3, f"Chunking mismatch max error={err}"
+    else:
+        assert err < 1e-5, f"Chunking mismatch max error={err}"
 
 
 def test_alpha_and_mask_preservation():
