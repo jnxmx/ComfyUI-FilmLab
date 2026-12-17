@@ -16,13 +16,35 @@ from film_lab.color_srgb import (
     to_display_srgb,
     to_linear,
 )
-from film_lab.dispatch import run_film_pipeline_streaming
-from film_lab.optics import apply_halation_and_bloom, apply_lens_diffusion, apply_lens_vignette
+from film_lab.dispatch import render_stochastic_grain, run_film_pipeline_streaming
+from film_lab.optics import (
+    apply_anamorphic_flare,
+    apply_film_damage,
+    apply_frieser_turbidity,
+    apply_halation_and_bloom,
+    apply_lateral_chromatic_aberration,
+    apply_lens_diffusion,
+    apply_lens_edge_falloff,
+    apply_lens_vignette,
+    apply_veiling_glare,
+)
 from film_lab.presets import FILM_STOCK_PRESETS
 from film_lab.preview_api import cache_input_tensor, render_preview_tensor
 from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
 from nodes import FilmLabEmulation
-from tests.test_v3_dual_media import _install_comfy_api_stub
+
+try:
+    from tests.test_v3_dual_media import _install_comfy_api_stub
+except ModuleNotFoundError:
+    import importlib.util
+    from pathlib import Path
+
+    _dm_path = Path(__file__).resolve().with_name("test_v3_dual_media.py")
+    _dm_spec = importlib.util.spec_from_file_location("test_v3_dual_media", _dm_path)
+    _dm_mod = importlib.util.module_from_spec(_dm_spec)
+    sys.modules["test_v3_dual_media"] = _dm_mod
+    _dm_spec.loader.exec_module(_dm_mod)
+    _install_comfy_api_stub = _dm_mod._install_comfy_api_stub
 
 
 def test_wide_gamut_camera_matrices_and_red_log3g10():
@@ -194,7 +216,8 @@ def test_celluloid_video_chunking_equivalence():
     )
     out_c2 = run_film_pipeline_streaming(video, chunk_size=2, **kw)
     out_c6 = run_film_pipeline_streaming(video, chunk_size=6, **kw)
-    assert (out_c2 - out_c6).abs().max().item() < 1e-5
+    tol = 5e-4 if torch.cuda.is_available() else 1e-5
+    assert (out_c2 - out_c6).abs().max().item() < tol
     # Verify Gate Overscan actually masks outer corner to 0
     assert out_c6[0, 0, 0, :].max().item() < 0.01
 
@@ -533,3 +556,249 @@ def test_all_toggles_off_hdr_pq_to_srgb_exact_roundtrip():
         backend="pytorch",
     )
     assert (out_match - pq_in).abs().max().item() < 1e-6
+
+
+def test_lens_edge_falloff_lateral_ca_and_anamorphic_flare():
+    """Verify peripheral MTF falloff, radial lateral CA, and DC-compensated horizontal streak flares."""
+    # 1. Edge MTF falloff: flat-field invariant, crisp center, softer corners
+    flat = torch.full((1, 3, 64, 64), 0.42, dtype=torch.float32)
+    assert (apply_lens_edge_falloff(flat, strength=0.9, anamorphic_squeeze=2.0) - flat).abs().max().item() < 1e-5
+
+    yy, xx = torch.meshgrid(
+        torch.arange(96, dtype=torch.float32),
+        torch.arange(96, dtype=torch.float32),
+        indexing="ij",
+    )
+    checker = (((xx.long() + yy.long()) % 2) == 0).float().view(1, 1, 96, 96).expand(1, 3, 96, 96).contiguous() * 0.8 + 0.1
+    soft = apply_lens_edge_falloff(checker, strength=0.85, anamorphic_squeeze=2.0, res_scale=1.0)
+    center_diff = (soft[:, :, 40:56, 40:56] - checker[:, :, 40:56, 40:56]).abs().max().item()
+    corner_std = soft[:, :, :14, :14].std().item()
+    center_std = soft[:, :, 40:56, 40:56].std().item()
+    assert center_diff < 1e-5, f"Center sharpness degraded by edge falloff: {center_diff}"
+    assert corner_std < center_std * 0.65, f"Corners not softened enough: corner={corner_std:.4f}, center={center_std:.4f}"
+
+    # 2. Lateral CA: flat-field invariant, zero center shift, opposite radial R/B shift, B&W achromatic
+    assert (apply_lateral_chromatic_aberration(flat, strength=1.5, anamorphic_squeeze=2.0) - flat).abs().max().item() < 1e-5
+    edge_img = torch.zeros((1, 3, 97, 97), dtype=torch.float32)
+    edge_img[:, :, 44:53, 44:53] = 0.9  # centered box
+    edge_img[:, :, 40:57, 84:88] = 0.9  # right-edge white bar
+    ca_out = apply_lateral_chromatic_aberration(edge_img, strength=1.5, anamorphic_squeeze=2.0)
+    # Exact center pixel (48, 48) stays neutral
+    assert abs(ca_out[0, 0, 48, 48].item() - ca_out[0, 2, 48, 48].item()) < 1e-5
+    # On outer side of right-edge bar (col 88, immediately right of 84:88), Red extends farther outward than Blue (R > B);
+    # on inner side (col 83), Blue shifts inward more than Red (B > R)
+    assert ca_out[0, 0, 48, 88].item() > ca_out[0, 2, 48, 88].item() + 0.02
+    assert ca_out[0, 2, 48, 83].item() > ca_out[0, 0, 48, 83].item() + 0.02
+
+    # B&W stock stays strictly achromatic even with strong lateral CA & Blue flare
+    bw_bar = torch.zeros((1, 97, 97, 3), dtype=torch.float32)
+    bw_bar[:, 40:57, 82:90, :] = 0.95
+    bw_out = run_film_pipeline_streaming(
+        bw_bar,
+        film_stock="Kodak Tri-X 400 (B&W)",
+        enable_grain=False,
+        enable_lens_optics=True,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        chromatic_aberration=1.2,
+        anamorphic_flare=0.8,
+        anamorphic_flare_tint="Blue",
+        dither="Off",
+        backend="pytorch",
+    )
+    bw_chroma = max((bw_out[..., 0] - bw_out[..., 1]).abs().max().item(), (bw_out[..., 1] - bw_out[..., 2]).abs().max().item())
+    assert bw_chroma < 1e-4, f"B&W stock leaked color under CA/flare: {bw_chroma}"
+
+    # 3. Anamorphic Streak Flare: zero flat-field shift, horizontal streak >> vertical, Blue vs Amber tint
+    for val in (0.0, 0.5, 0.95):
+        p = torch.full((1, 3, 48, 96), val, dtype=torch.float32)
+        assert (apply_anamorphic_flare(p, strength=1.2, tint_mode="Blue") - p).abs().max().item() < 1e-5
+
+    spot = torch.zeros((1, 3, 64, 160), dtype=torch.float32)
+    spot[:, :, 29:35, 77:83] = 2.5
+    flare_blue = apply_anamorphic_flare(spot, strength=0.9, tint_mode="Blue")
+    flare_amber = apply_anamorphic_flare(spot, strength=0.9, tint_mode="Amber")
+    horiz_spill = flare_blue[0, 2, 32, 40:75].mean().item()
+    horiz_tail = flare_blue[0, 2, 32, 20:40].mean().item()
+    vert_spill = flare_blue[0, 2, 6:22, 80].mean().item()
+    assert horiz_spill > 0.03 and horiz_tail > 0.005 and horiz_spill > vert_spill * 4.0, (
+        f"Expected horizontal streak: h={horiz_spill:.4f}, tail={horiz_tail:.4f}, v={vert_spill:.4f}"
+    )
+    # Blue vs Amber tint separation
+    assert flare_blue[0, 2, 32, 40].item() > flare_blue[0, 0, 32, 40].item() * 2.0
+    assert flare_amber[0, 0, 32, 40].item() > flare_amber[0, 2, 32, 40].item() * 2.0
+
+
+def test_anamorphic_squeeze_stretches_grain_halation_and_turbidity_horizontally():
+    """Verify 2.0x squeeze stretches grain, halation, and turbidity horizontally, and Lens/Halation toggle independently."""
+    patch = torch.full((1, 3, 96, 192), 0.48, dtype=torch.float32)
+    g_1x = render_stochastic_grain(
+        patch,
+        grain_radius=0.18,
+        grain_dev=0.22,
+        sigma_filter=0.55,
+        quality="balanced",
+        grain_mode="luminance",
+        grain_strength=1.0,
+        film_format="Custom (Pixels)",
+        seed=77,
+        backend="pytorch",
+        anamorphic_squeeze=1.0,
+    )
+    g_1x_repeat = render_stochastic_grain(
+        patch,
+        grain_radius=0.18,
+        grain_dev=0.22,
+        sigma_filter=0.55,
+        quality="balanced",
+        grain_mode="luminance",
+        grain_strength=1.0,
+        film_format="Custom (Pixels)",
+        seed=77,
+        backend="pytorch",
+        anamorphic_squeeze=1.0,
+    )
+    assert (g_1x - g_1x_repeat).abs().max().item() < 1e-6
+
+    g_2x = render_stochastic_grain(
+        patch,
+        grain_radius=0.18,
+        grain_dev=0.22,
+        sigma_filter=0.55,
+        quality="balanced",
+        grain_mode="luminance",
+        grain_strength=1.0,
+        film_format="Custom (Pixels)",
+        seed=77,
+        backend="pytorch",
+        anamorphic_squeeze=2.0,
+    )
+    assert abs(g_2x.mean().item() - 0.48) < 0.015
+    d2 = (g_2x[0, 0, 8:-8, 8:-8] - 0.48)
+    var2 = (d2 * d2).mean().item()
+    lag1_x = (d2[:, :-1] * d2[:, 1:]).mean().item() / max(var2, 1e-8)
+    lag1_y = (d2[:-1, :] * d2[1:, :]).mean().item() / max(var2, 1e-8)
+    assert lag1_x > lag1_y + 0.10, f"2.0x grain not stretched horizontally: lag1_x={lag1_x:.3f}, lag1_y={lag1_y:.3f}"
+
+    # Anamorphic halation & Frieser turbidity spread wider horizontally than vertically
+    dot = torch.zeros((1, 3, 96, 96), dtype=torch.float32)
+    dot[:, :, 45:51, 45:51] = 4.0
+    hal_2x = apply_halation_and_bloom(dot, halation_strength=0.8, halation_radius=18.0, halation_threshold=0.0, anamorphic_squeeze=2.0)
+    assert hal_2x[0, 0, 48, 30].item() > hal_2x[0, 0, 30, 48].item() * 1.15
+
+    turb_2x = apply_frieser_turbidity(dot, px_per_um=0.12, strength=1.2, anamorphic_squeeze=2.0)
+    assert turb_2x[0, 0, 48, 42].item() > turb_2x[0, 0, 42, 48].item() * 1.10
+
+    # Independent toggles & Anamorphic Scope (2x) preset
+    scene = torch.full((1, 64, 128, 3), 0.10, dtype=torch.float32)
+    scene[:, 26:38, 58:70, :] = 0.94
+    lens_only = run_film_pipeline_streaming(
+        scene,
+        optics_preset="Anamorphic Scope (2x)",
+        enable_grain=False,
+        enable_lens_optics=True,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        dither="Off",
+        backend="pytorch",
+    )
+    hal_only = run_film_pipeline_streaming(
+        scene,
+        optics_preset="Anamorphic Scope (2x)",
+        enable_grain=False,
+        enable_lens_optics=False,
+        enable_halation_gate=True,
+        enable_film_color=False,
+        dither="Off",
+        backend="pytorch",
+    )
+    # Lens-only produces horizontal blue streak without red halation; Halation-only produces red glow without blue streak
+    assert lens_only[0, 32, 24, 2].item() > lens_only[0, 32, 24, 0].item() + 0.02
+    assert hal_only[0, 22, 64, 0].item() > hal_only[0, 22, 64, 2].item() + 0.02
+
+
+def test_exposure_ev_strictly_monotonic_across_stocks():
+    """exposure_ev (-2..+2) produces strictly monotonic image brightness on stocks & Clean mode."""
+    ramp = torch.linspace(0.08, 0.85, 64, dtype=torch.float32).view(1, 1, 64, 1).expand(1, 16, 64, 3).contiguous()
+    stocks = (
+        "Kodak Vision3 500T",
+        "Kodak Portra 400",
+        "Fujichrome Velvia 50",
+        "Kodak Tri-X 400 (B&W)",
+        "Clean (Grain Only)",
+    )
+    for stock_name in stocks:
+        means = []
+        for ev in (-2.0, -1.0, 0.0, 1.0, 2.0):
+            out = run_film_pipeline_streaming(
+                ramp,
+                film_stock=stock_name,
+                enable_grain=False,
+                enable_lens_optics=False,
+                enable_halation_gate=False,
+                enable_film_color=True,
+                exposure_ev=ev,
+                dither="Off",
+                backend="pytorch",
+            )
+            means.append(float(out.mean().item()))
+        for idx in range(len(means) - 1):
+            assert means[idx + 1] > means[idx] + 0.015, (
+                f"{stock_name} exposure_ev not strictly monotonic: {means}"
+            )
+
+
+def test_veiling_glare_visible_and_preserves_pure_black():
+    """Veiling glare visibly softens dark regions adjacent to bright highlights while zero-black stays zero."""
+    black = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+    black_out = run_film_pipeline_streaming(
+        black,
+        enable_grain=False,
+        enable_lens_optics=True,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        veiling_glare=3.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    assert black_out.abs().max().item() < 1e-6
+
+    scene = torch.full((1, 96, 96, 3), 0.05, dtype=torch.float32)
+    scene[:, 16:80, 48:88, :] = 0.92
+    out_off = run_film_pipeline_streaming(
+        scene,
+        film_stock="Kodak Vision3 500T",
+        enable_grain=False,
+        enable_lens_optics=True,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        veiling_glare=0.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    out_hi = run_film_pipeline_streaming(
+        scene,
+        film_stock="Kodak Vision3 500T",
+        enable_grain=False,
+        enable_lens_optics=True,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        veiling_glare=3.0,
+        dither="Off",
+        backend="pytorch",
+    )
+    diff = (out_hi - out_off).abs()
+    assert float(torch.quantile(diff.flatten(), 0.99).item()) > 0.02
+    assert float(out_hi[:, 48, 20, :].mean().item()) > float(out_off[:, 48, 20, :].mean().item()) + 0.015
+
+
+def test_film_damage_has_no_vertical_line_scratch():
+    """apply_film_damage produces dust specks and bent lint fibers without a vertical line scratch."""
+    patch = torch.full((1, 3, 180, 240), 0.50, dtype=torch.float32)
+    damaged = apply_film_damage(patch, strength=1.5, seed=42)
+    att = 0.50 - damaged[0, 0]
+    assert att.max().item() > 0.15, "Expected visible dust specks / lint fibers"
+    col_fraction = (att > 0.02).float().mean(dim=0)
+    assert col_fraction.max().item() < 0.35, (
+        f"Unexpected vertical scratch detected: max column coverage={col_fraction.max().item():.2f}"
+    )

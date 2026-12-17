@@ -13,7 +13,12 @@ if __package__ and "." in __package__:
         detect_input_color_space,
     )
     from ..film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
-    from ..film_lab.optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES
+    from ..film_lab.optics import (
+        ANAMORPHIC_FLARE_TINTS,
+        ANAMORPHIC_SQUEEZE_MODES,
+        LENS_DIFFUSION_FILTERS,
+        OPTICS_PRESET_NAMES,
+    )
     from ..film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
@@ -39,7 +44,12 @@ else:
         detect_input_color_space,
     )
     from film_lab.dispatch import BACKENDS, run_film_pipeline_streaming
-    from film_lab.optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES
+    from film_lab.optics import (
+        ANAMORPHIC_FLARE_TINTS,
+        ANAMORPHIC_SQUEEZE_MODES,
+        LENS_DIFFUSION_FILTERS,
+        OPTICS_PRESET_NAMES,
+    )
     from film_lab.presets import (
         FILM_FORMATS,
         FILM_STOCK_PRESETS,
@@ -96,22 +106,29 @@ class FilmLabEmulation:
                 "temporal_seed": (["per_frame", "fixed"], {"default": "per_frame", "advanced": True}),
                 "constant_planes": ("BOOLEAN", {"default": False, "advanced": True}),
                 "backend": (list(BACKENDS), {"default": "auto", "advanced": True}),
-                # Section 2: Optics, Halation & Gate
-                "enable_halation_gate": ("BOOLEAN", {"default": True, "label_on": "Optics & Halation: ON", "label_off": "Optics & Halation: OFF"}),
+                # Section 2: Lens & Anamorphic
+                "enable_lens_optics": ("BOOLEAN", {"default": True, "label_on": "Lens & Anamorphic: ON", "label_off": "Lens & Anamorphic: OFF"}),
                 "optics_preset": (list(OPTICS_PRESET_NAMES), {"default": "Modern Cinema (Clean)"}),
-                "diffusion_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05, "advanced": True}),
-                "turbidity_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 2.5, "step": 0.05, "advanced": True}),
-                "halation_strength": ("FLOAT", {"default": 0.28, "min": 0.0, "max": 2.0, "step": 0.02}),
                 "lens_vignette": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "film_damage": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
+                "diffusion_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05, "advanced": True}),
                 "lens_diffusion_filter": (list(LENS_DIFFUSION_FILTERS), {"default": "Black Pro-Mist", "advanced": True}),
+                "anamorphic_squeeze": (list(ANAMORPHIC_SQUEEZE_MODES), {"default": "1.0x", "advanced": True}),
+                "lens_edge_softness": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05, "advanced": True}),
+                "chromatic_aberration": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
+                "anamorphic_flare": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05, "advanced": True}),
+                "anamorphic_flare_tint": (list(ANAMORPHIC_FLARE_TINTS), {"default": "Blue", "advanced": True}),
                 "veiling_glare": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
+                "pre_mtf_blur": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.05, "advanced": True}),
+                # Section 3: Halation & Gate
+                "enable_halation_gate": ("BOOLEAN", {"default": True, "label_on": "Halation & Gate: ON", "label_off": "Halation & Gate: OFF"}),
+                "halation_strength": ("FLOAT", {"default": 0.28, "min": 0.0, "max": 2.0, "step": 0.02}),
+                "turbidity_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 2.5, "step": 0.05, "advanced": True}),
+                "film_damage": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
                 "halation_radius": ("FLOAT", {"default": 28.0, "min": 2.0, "max": 120.0, "step": 1.0, "advanced": True}),
                 "halation_aura": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
                 "halation_threshold": ("FLOAT", {"default": 0.62, "min": 0.0, "max": 1.50, "step": 0.02, "advanced": True}),
                 "bloom_strength": ("FLOAT", {"default": 0.06, "min": 0.0, "max": 1.0, "step": 0.02, "advanced": True}),
                 "highlight_expansion": ("FLOAT", {"default": 0.65, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
-                "pre_mtf_blur": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.05, "advanced": True}),
                 "gate_weave": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 3.0, "step": 0.05, "advanced": True}),
                 "film_breath": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05, "advanced": True}),
                 "callier_factor": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.05, "advanced": True}),
@@ -163,9 +180,15 @@ class FilmLabEmulation:
         temporal_seed: str = "per_frame",
         constant_planes: bool = False,
         backend: str = "auto",
+        enable_lens_optics: bool | None = None,
         enable_halation_gate: bool = True,
         optics_preset: str = "Modern Cinema (Clean)",
         diffusion_strength: float = 0.0,
+        anamorphic_squeeze: str = "1.0x",
+        lens_edge_softness: float = 0.0,
+        chromatic_aberration: float = 0.0,
+        anamorphic_flare: float = 0.0,
+        anamorphic_flare_tint: str = "Blue",
         turbidity_strength: float = 0.75,
         halation_strength: float = 0.28,
         lens_vignette: float = 0.0,
@@ -208,6 +231,7 @@ class FilmLabEmulation:
             images,
             mask=mask,
             enable_grain=enable_grain,
+            enable_lens_optics=enable_lens_optics,
             enable_halation_gate=enable_halation_gate,
             enable_film_color=enable_film_color,
             film_stock=film_stock,
@@ -227,6 +251,11 @@ class FilmLabEmulation:
             highlight_expansion=highlight_expansion,
             lens_diffusion_filter=lens_diffusion_filter,
             diffusion_strength=diffusion_strength,
+            anamorphic_squeeze=anamorphic_squeeze,
+            lens_edge_softness=lens_edge_softness,
+            chromatic_aberration=chromatic_aberration,
+            anamorphic_flare=anamorphic_flare,
+            anamorphic_flare_tint=anamorphic_flare_tint,
             lens_vignette=lens_vignette,
             halation_strength=halation_strength,
             halation_radius=halation_radius,

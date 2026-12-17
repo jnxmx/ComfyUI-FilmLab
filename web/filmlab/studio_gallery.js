@@ -14,7 +14,7 @@ function getRelevantGalleryKey(field, source, params, thumbWidth) {
     const grade = `ev=${params.exposure_ev ?? 0}|wrm=${params.warmth ?? 0}|pp=${params.push_pull ?? 0}|bb=${params.bleach_bypass ?? 0}|ill=${params.illuminant_filter ?? ""}`;
     const base = `${field}|tw=${thumbWidth}|${sk}|in=${params.input_space || ""}|out=${params.output_space || ""}|${grade}`;
     if (field === "film_stock") {
-        return `${base}|rm=${params.readout_mode}|hal=${params.enable_halation_gate}|cs=${params.color_strength}`;
+        return `${base}|rm=${params.readout_mode}|lo=${params.enable_lens_optics}|hal=${params.enable_halation_gate}|cs=${params.color_strength}`;
     }
     if (field === "readout_mode") {
         return `${base}|st=${params.film_stock}|cs=${params.color_strength}`;
@@ -72,6 +72,8 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
     let hydrateAbort = null;
     let lastItems = [];
 
+    let activeCategory = "";
+
     const bar = document.createElement("div");
     bar.className = "fl-gallery-bar";
 
@@ -91,10 +93,18 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
     const rightBar = document.createElement("div");
     rightBar.style.cssText = "display:flex;align-items:center;gap:8px;";
 
+    const searchWrap = document.createElement("div");
+    searchWrap.className = "fl-gallery-search-wrap";
     const searchInp = document.createElement("input");
-    searchInp.type = "search";
+    searchInp.type = "text";
     searchInp.className = "fl-gallery-search";
     searchInp.placeholder = "Filter presets...";
+    const clearSearchBtn = document.createElement("button");
+    clearSearchBtn.type = "button";
+    clearSearchBtn.className = "fl-gallery-search-clear";
+    clearSearchBtn.title = "Clear filter";
+    clearSearchBtn.textContent = "×";
+    searchWrap.append(searchInp, clearSearchBtn);
 
     const backBtn = document.createElement("button");
     backBtn.type = "button";
@@ -102,23 +112,57 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
     backBtn.textContent = "Back to Canvas (Esc)";
     backBtn.addEventListener("click", () => close());
 
-    rightBar.append(searchInp, backBtn);
+    rightBar.append(searchWrap, backBtn);
     bar.append(titleWrap, rightBar);
+
+    const pillsBar = document.createElement("div");
+    pillsBar.className = "fl-gallery-pills";
+    pillsBar.style.display = "none";
 
     const bodyEl = document.createElement("div");
     bodyEl.className = "fl-gallery-body";
-    containerEl.append(bar, bodyEl);
+    containerEl.append(bar, pillsBar, bodyEl);
+
+    function renderCategoryPills(items) {
+        const cats = [];
+        for (const it of items) {
+            const c = it.category || "Options";
+            if (!cats.includes(c)) cats.push(c);
+        }
+        pillsBar.textContent = "";
+        if (cats.length <= 1) {
+            pillsBar.style.display = "none";
+            return;
+        }
+        pillsBar.style.display = "flex";
+        const allCats = ["", ...cats];
+        for (const cat of allCats) {
+            const pill = document.createElement("button");
+            pill.type = "button";
+            pill.className = "fl-gallery-pill";
+            if (activeCategory === cat) pill.classList.add("active");
+            pill.textContent = cat || "All";
+            pill.addEventListener("click", () => {
+                if (activeCategory === cat) return;
+                activeCategory = cat;
+                renderItems(lastItems);
+            });
+            pillsBar.appendChild(pill);
+        }
+    }
 
     function renderItems(items) {
+        renderCategoryPills(items);
         const query = searchInp.value.trim().toLowerCase();
-        const filtered = query
-            ? items.filter(
-                  (it) =>
-                      it.name.toLowerCase().includes(query) ||
-                      (it.category || "").toLowerCase().includes(query) ||
-                      (it.subtitle || "").toLowerCase().includes(query)
-              )
-            : items;
+        const filtered = items.filter((it) => {
+            if (activeCategory && (it.category || "Options") !== activeCategory) return false;
+            if (!query) return true;
+            return (
+                it.name.toLowerCase().includes(query) ||
+                (it.category || "").toLowerCase().includes(query) ||
+                (it.subtitle || "").toLowerCase().includes(query)
+            );
+        });
 
         bodyEl.textContent = "";
         if (!filtered.length) {
@@ -147,16 +191,29 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
             grid.className = "fl-gallery-grid";
 
             for (const item of catItems) {
+                const isSelected = item.name === curVal;
                 const card = document.createElement("button");
                 card.type = "button";
                 card.className = "fl-gallery-card";
-                if (item.name === curVal) card.classList.add("selected");
+                if (isSelected) card.classList.add("selected");
 
+                const thumbWrap = document.createElement("div");
+                thumbWrap.className = `fl-gallery-thumb-wrap${item.is_crop ? " is-crop" : ""}`;
                 const thumb = document.createElement("img");
                 thumb.className = "fl-gallery-thumb";
+                thumb.loading = "lazy";
                 thumb.src = item.data_url;
                 thumb.alt = item.name;
+                thumbWrap.appendChild(thumb);
+                if (isSelected) {
+                    const activeBadge = document.createElement("span");
+                    activeBadge.className = "fl-gallery-active-badge";
+                    activeBadge.textContent = "Active";
+                    thumbWrap.appendChild(activeBadge);
+                }
 
+                const meta = document.createElement("div");
+                meta.className = "fl-gallery-card-meta";
                 const nameEl = document.createElement("div");
                 nameEl.className = "fl-gallery-card-name";
                 nameEl.textContent = item.name;
@@ -164,16 +221,10 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
                 const subEl = document.createElement("div");
                 subEl.className = "fl-gallery-card-sub";
                 subEl.textContent = item.subtitle || "";
+                meta.append(nameEl, subEl);
 
-                card.append(thumb, nameEl, subEl);
+                card.append(thumbWrap, meta);
                 card.addEventListener("click", () => {
-                    onSelectValue(activeField, item.name, item.data_url);
-                    for (const c of bodyEl.querySelectorAll(".fl-gallery-card")) {
-                        c.classList.remove("selected");
-                    }
-                    card.classList.add("selected");
-                });
-                card.addEventListener("dblclick", () => {
                     onSelectValue(activeField, item.name, item.data_url);
                     close();
                 });
@@ -184,9 +235,18 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
     }
 
     searchInp.addEventListener("input", () => {
+        clearSearchBtn.style.display = searchInp.value ? "inline-flex" : "none";
         if (activeField && lastItems.length) {
             renderItems(lastItems);
         }
+    });
+    clearSearchBtn.addEventListener("click", () => {
+        searchInp.value = "";
+        clearSearchBtn.style.display = "none";
+        if (activeField && lastItems.length) {
+            renderItems(lastItems);
+        }
+        searchInp.focus();
     });
 
     async function fetchGallery(field, thumbWidth = 200, signal = null) {
@@ -223,12 +283,15 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
             return;
         }
         activeField = field;
+        activeCategory = "";
         const def = PICKER_DEFS[field] || { title: field, searchable: false, count: 0, isCrop: false };
         titleSpan.textContent = def.title;
         countBadge.textContent = def.count ? `${def.count} options` : "";
         cropBadge.style.display = def.isCrop ? "inline-block" : "none";
         searchInp.value = "";
-        searchInp.style.display = def.searchable ? "block" : "none";
+        clearSearchBtn.style.display = "none";
+        searchWrap.style.display = def.searchable ? "flex" : "none";
+        pillsBar.style.display = "none";
         containerEl.style.display = "flex";
 
         const source = getActiveSource();

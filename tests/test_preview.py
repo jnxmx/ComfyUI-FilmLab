@@ -135,7 +135,7 @@ def test_render_stock_gallery_returns_all_24_stocks():
     [
         ("film_stock", 24, False),
         ("readout_mode", 6, False),
-        ("optics_preset", 8, False),
+        ("optics_preset", 9, False),
         ("film_format", 6, True),
         ("illuminant_filter", 5, False),
         ("lens_diffusion_filter", 3, False),
@@ -241,7 +241,7 @@ def test_load_source_image_fallbacks_to_output_folder_and_preserves_security(tmp
 
     out = preview_api._load_source_image({"filename": "clip.mp4", "subfolder": "video", "type": "input"})
     assert out.shape == (1, 16, 16, 3)
-    assert len(seen_paths) == 1 and seen_paths[0].endswith("output/video/clip.mp4")
+    assert len(seen_paths) == 1 and seen_paths[0].replace("\\", "/").endswith("output/video/clip.mp4")
 
     with pytest.raises(ValueError, match="Invalid source path"):
         preview_api._load_source_image({"filename": "../output/video/clip.mp4", "subfolder": "", "type": "input"})

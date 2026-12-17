@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from .chemistry import apply_dir_couplers_and_adjacency, exposure_to_normalized_density
 from .color_srgb import (
@@ -35,6 +36,7 @@ from .grain_triton import HAS_TRITON, film_lab_grain_forward_triton
 from .optics import (
     OPTICS_PRESETS,
     _separable_gaussian_blur,
+    apply_anamorphic_flare,
     apply_callier_contrast,
     apply_film_breath,
     apply_film_damage,
@@ -42,11 +44,14 @@ from .optics import (
     apply_gate_overscan,
     apply_gate_weave,
     apply_halation_and_bloom,
+    apply_lateral_chromatic_aberration,
     apply_lens_diffusion,
+    apply_lens_edge_falloff,
     apply_lens_vignette,
     apply_pre_mtf,
     apply_scanner_acutance,
     apply_veiling_glare,
+    parse_anamorphic_squeeze,
 )
 from .presets import (
     FILM_FORMAT_SPECS,
@@ -289,6 +294,7 @@ def render_stochastic_grain(
     reference_frame_width: Optional[int] = None,
     cloud_kappa: float = 1.75,
     sublayer_rolloff: bool = False,
+    anamorphic_squeeze: float = 1.0,
 ) -> torch.Tensor:
     """Apply stochastic translucent dye-cloud / Boolean film grain in [B, C, H, W]."""
     strength = min(max(float(grain_strength), 0.0), 1.0)
@@ -296,6 +302,37 @@ def render_stochastic_grain(
         return linear_bchw
 
     b, c, h, w = linear_bchw.shape
+    sq = max(float(anamorphic_squeeze), 1.0)
+    if sq > 1.01 and w >= 8:
+        w_sq = max(4, int(round(float(w) / sq)))
+        if w_sq < w:
+            ref_w_eff = int(reference_frame_width) if reference_frame_width is not None else w
+            u_sq = F.interpolate(linear_bchw, size=(h, w_sq), mode="area")
+            g_sq = render_stochastic_grain(
+                u_sq,
+                grain_radius=grain_radius,
+                grain_dev=grain_dev,
+                sigma_filter=sigma_filter,
+                quality=quality,
+                grain_mode=grain_mode,
+                grain_strength=grain_strength,
+                color_correlation=color_correlation,
+                dye_channel_mult=dye_channel_mult,
+                film_format=film_format,
+                seed=seed,
+                frame_offset=frame_offset,
+                constant_frame=constant_frame,
+                constant_planes=constant_planes,
+                backend=backend,
+                reference_frame_width=ref_w_eff,
+                cloud_kappa=cloud_kappa,
+                sublayer_rolloff=sublayer_rolloff,
+                anamorphic_squeeze=1.0,
+            )
+            delta_sq = g_sq - u_sq
+            delta_desq = F.interpolate(delta_sq, size=(h, w), mode="bicubic", align_corners=False)
+            return (linear_bchw + delta_desq).clamp(min=0.0)
+
     q_preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["balanced"])
     eff_sigma = (
         q_preset.filter_override
@@ -478,6 +515,7 @@ def run_film_pipeline_streaming(
     *,
     mask: Optional[torch.Tensor] = None,
     enable_grain: bool = True,
+    enable_lens_optics: Optional[bool] = None,
     enable_halation_gate: bool = True,
     enable_film_color: bool = True,
     film_stock: str = "Kodak Vision3 500T",
@@ -497,6 +535,11 @@ def run_film_pipeline_streaming(
     highlight_expansion: float = 0.65,
     lens_diffusion_filter: str = "Black Pro-Mist",
     diffusion_strength: float = 0.0,
+    anamorphic_squeeze: str = "1.0x",
+    lens_edge_softness: float = 0.0,
+    chromatic_aberration: float = 0.0,
+    anamorphic_flare: float = 0.0,
+    anamorphic_flare_tint: str = "Blue",
     lens_vignette: float = 0.0,
     halation_strength: float = 0.28,
     halation_radius: float = 28.0,
@@ -565,6 +608,7 @@ def run_film_pipeline_streaming(
     fmt_spec = get_film_format_spec(film_format)
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
     px_per_um = get_px_per_um(film_format, ref_w)
+    eff_lens_optics = bool(enable_halation_gate) if enable_lens_optics is None else bool(enable_lens_optics)
     # Apply optional named Optics preset without clobbering explicitly overridden kwargs
     opt_cfg = OPTICS_PRESETS.get(optics_preset, {})
     if opt_cfg and optics_preset != "Modern Cinema (Clean)":
@@ -578,6 +622,11 @@ def run_film_pipeline_streaming(
 
         lens_diffusion_filter = _pick_opt("lens_diffusion_filter", lens_diffusion_filter)
         diffusion_strength = _pick_opt("diffusion_strength", diffusion_strength)
+        anamorphic_squeeze = _pick_opt("anamorphic_squeeze", anamorphic_squeeze)
+        lens_edge_softness = _pick_opt("lens_edge_softness", lens_edge_softness)
+        chromatic_aberration = _pick_opt("chromatic_aberration", chromatic_aberration)
+        anamorphic_flare = _pick_opt("anamorphic_flare", anamorphic_flare)
+        anamorphic_flare_tint = _pick_opt("anamorphic_flare_tint", anamorphic_flare_tint)
         turbidity_strength = _pick_opt("turbidity_strength", turbidity_strength)
         halation_strength = _pick_opt("halation_strength", halation_strength)
         halation_radius = _pick_opt("halation_radius", halation_radius)
@@ -594,6 +643,7 @@ def run_film_pipeline_streaming(
     # In FIT preview `ref_w == fw` (already downscaled); in 1:1 CROP `ref_w == orig_w` (native 1:1 pixels).
     # Therefore `px_per_um` and `res_scale = ref_w / 1920.0` are exact in Run, FIT, and 1:1 CROP!
     res_scale = max(float(ref_w) / 1920.0, 0.1)
+    eff_squeeze = parse_anamorphic_squeeze(anamorphic_squeeze) if eff_lens_optics else 1.0
 
     use_physical_color = (
         enable_film_color
@@ -603,7 +653,11 @@ def run_film_pipeline_streaming(
     eff_grain_mode = "luminance" if (use_physical_color and stock.bw) else grain_mode
     eff_dye_mult = stock.dye_channel_mult if use_physical_color else (1.0, 1.0, 1.0)
     eff_halation_tint = stock.halation_tint if enable_film_color else (1.0, 0.25, 0.04)
-    eff_hi_exp = highlight_expansion if (enable_halation_gate and not is_scene_referred(eff_in_space)) else 0.0
+    eff_hi_exp = (
+        highlight_expansion
+        if ((enable_halation_gate or eff_lens_optics) and not is_scene_referred(eff_in_space))
+        else 0.0
+    )
     constant_frame = temporal_seed == "fixed"
 
     # Resolve Campbell translucent dye-cloud kappa
@@ -626,7 +680,7 @@ def run_film_pipeline_streaming(
     hdr_to_sdr_tonemap = (
         is_scene_referred(eff_in_space)
         and (not hdr_out_headroom)
-        and (enable_grain or enable_halation_gate or enable_film_color)
+        and (enable_grain or eff_lens_optics or enable_halation_gate or enable_film_color)
     )
     batch_hdr_peak: Optional[float] = None
 
@@ -656,6 +710,7 @@ def run_film_pipeline_streaming(
 
             if (
                 not enable_grain
+                and not eff_lens_optics
                 and not enable_halation_gate
                 and not enable_film_color
                 and eff_out_space == eff_in_space
@@ -671,8 +726,21 @@ def run_film_pipeline_streaming(
                 elif eff_hi_exp > 1e-6:
                     x = expand_highlights(x, eff_hi_exp)
 
-                # Stage 1 & 2 & 3: Lens Diffusion, Vignette, Glare, Gate Weave, Breath, Frieser & Fresnel Halation
-                if enable_halation_gate:
+                # Stage 1: Lens & Anamorphic Optics (Edge MTF, Lateral CA, Diffusion, Vignette, Glare, Flare)
+                if eff_lens_optics:
+                    if float(lens_edge_softness) > 1e-5:
+                        x = apply_lens_edge_falloff(
+                            x,
+                            float(lens_edge_softness),
+                            anamorphic_squeeze=eff_squeeze,
+                            res_scale=res_scale,
+                        )
+                    if float(chromatic_aberration) > 1e-5:
+                        x = apply_lateral_chromatic_aberration(
+                            x,
+                            float(chromatic_aberration),
+                            anamorphic_squeeze=eff_squeeze,
+                        )
                     if float(diffusion_strength) > 1e-5:
                         x = apply_lens_diffusion(
                             x,
@@ -680,13 +748,23 @@ def run_film_pipeline_streaming(
                             filter_type=lens_diffusion_filter,
                             res_scale=res_scale,
                         )
-
                     if float(lens_vignette) > 1e-5:
                         x = apply_lens_vignette(x, float(lens_vignette))
-
                     if float(veiling_glare) > 1e-5:
-                        x = apply_veiling_glare(x, fmt_spec.veiling_glare * float(veiling_glare))
+                        x = apply_veiling_glare(x, fmt_spec.veiling_glare * 10.0 * float(veiling_glare))
+                    if float(pre_mtf_blur) > 1e-5:
+                        x = apply_pre_mtf(x, float(pre_mtf_blur) * res_scale)
+                    if float(anamorphic_flare) > 1e-5:
+                        x = apply_anamorphic_flare(
+                            x,
+                            strength=float(anamorphic_flare),
+                            tint_mode=anamorphic_flare_tint,
+                            threshold=max(float(halation_threshold), 0.65),
+                            res_scale=res_scale,
+                        )
 
+                # Stage 2 & 3: Mechanical Gate, Emulsion Turbidity & Fresnel Halation
+                if enable_halation_gate:
                     if float(gate_weave) > 1e-5:
                         weave_px = (
                             float(gate_weave)
@@ -705,15 +783,13 @@ def run_film_pipeline_streaming(
                             unscattered_frac=stock.turbidity_unscattered,
                             px_per_um=px_per_um,
                             strength=float(turbidity_strength),
+                            anamorphic_squeeze=eff_squeeze,
                         )
-
-                    if float(pre_mtf_blur) > 1e-5:
-                        x = apply_pre_mtf(x, float(pre_mtf_blur) * res_scale)
 
                     # Format-scaled & remjet-scaled 3-layer Fresnel halation + Aura (added BEFORE H&D)
                     base_scale = (stock.halation_base_um * px_per_um) / 11.2
                     eff_hal_rad = max(2.0, float(halation_radius) * max(base_scale, 0.25))
-                    remjet_scale = stock.remjet_transmission / 0.26 if enable_film_color else 1.0
+                    remjet_scale = (stock.remjet_transmission / 0.26) ** 0.70 if enable_film_color else 1.0
                     eff_hal_s = float(halation_strength) * remjet_scale
                     x = apply_halation_and_bloom(
                         x,
@@ -723,6 +799,7 @@ def run_film_pipeline_streaming(
                         halation_tint=eff_halation_tint,
                         bloom_strength=bloom_strength,
                         halation_aura=halation_aura,
+                        anamorphic_squeeze=eff_squeeze,
                     )
 
                 # Compute per-frame grain radius (with optional augment_radius_jitter)
@@ -780,16 +857,17 @@ def run_film_pipeline_streaming(
                             reference_frame_width=ref_w,
                             cloud_kappa=eff_kappa,
                             sublayer_rolloff=True,
+                            anamorphic_squeeze=eff_squeeze,
                         )
                     else:
                         u_dens_grained = u_dens_clean
 
                     is_print_medium = is_print_readout(readout_mode)
                     neg_readout_mode = "Scanner (Direct)" if is_print_medium else readout_mode
-                    # Callier Q-factor for collimated optical scanners (boosted on Frontier SP-3000)
+                    # Callier Q-factor for directional optical condensation (boosted on Frontier SP-3000)
                     base_callier = 0.22 if "Frontier" in readout_mode else 0.0
                     eff_callier = base_callier + (float(callier_factor) if enable_halation_gate else 0.0)
-                    if (not is_print_medium) and eff_callier > 1e-5:
+                    if eff_callier > 1e-5:
                         if has_grain:
                             c_both = apply_callier_contrast(
                                 torch.cat([u_dens_clean, u_dens_grained], dim=0), eff_callier
@@ -804,13 +882,10 @@ def run_film_pipeline_streaming(
                         m_sigma = min(max(0.32 * max(res_scale, 0.5), 0.25), 0.85)
                         u_dens_grained = 0.72 * u_dens_grained + 0.28 * _separable_gaussian_blur(u_dens_grained, m_sigma)
 
-                    # Printer auto-timing compensates ~55% of intentional camera over/under-exposure
-                    # so highlighting skin rolls smoothly into the negative shoulder instead of blowing out.
-                    ev_comp_pts = -0.55 * float(exposure_ev) * (0.30103 / 0.025) if abs(float(exposure_ev)) > 1e-5 else 0.0
                     p_lights = (
-                        float(printer_red) + ev_comp_pts,
-                        float(printer_green) + ev_comp_pts,
-                        float(printer_blue) + ev_comp_pts,
+                        float(printer_red),
+                        float(printer_green),
+                        float(printer_blue),
                     )
 
                     def _finalize_stock_color(y_lut: torch.Tensor) -> torch.Tensor:
@@ -891,6 +966,7 @@ def run_film_pipeline_streaming(
                                 reference_frame_width=ref_w,
                                 cloud_kappa=max(eff_kappa * 1.15, 1.8) if eff_kappa > 0.0 else 0.0,
                                 sublayer_rolloff=False,
+                                anamorphic_squeeze=eff_squeeze,
                             )
                             grain_delta = grain_delta + (y_p_grained - y_macro)
                     else:
@@ -932,6 +1008,8 @@ def run_film_pipeline_streaming(
                     else:
                         x = (x_film_clean + grain_delta).clamp(min=0.0)
                 else:
+                    if enable_film_color and abs(float(exposure_ev)) > 1e-5:
+                        x = (x * (2.0 ** float(exposure_ev))).clamp(min=0.0)
                     if enable_grain and float(grain_strength) > 1e-6:
                         if hdr_out_headroom:
                             log_hdr_scale = math.log(17.0)
@@ -955,6 +1033,7 @@ def run_film_pipeline_streaming(
                                 reference_frame_width=ref_w,
                                 cloud_kappa=eff_kappa,
                                 sublayer_rolloff=True,
+                                anamorphic_squeeze=eff_squeeze,
                             )
                             x = torch.expm1(u_hdr_g.clamp(min=0.0) * log_hdr_scale)
                         else:
@@ -981,6 +1060,7 @@ def run_film_pipeline_streaming(
                                 reference_frame_width=ref_w,
                                 cloud_kappa=eff_kappa,
                                 sublayer_rolloff=True,
+                                anamorphic_squeeze=eff_squeeze,
                             )
                             x = to_linear(u_sdr_g.clamp(0.0, 1.0), "sRGB") + spec_ex
                 # Stage 7: Film Damage (Dust/Lint/Scratches), Scanner Acutance, Gate Overscan & Output Encode
@@ -996,9 +1076,11 @@ def run_film_pipeline_streaming(
                     if use_physical_color:
                         x = compress_rgb_gamut(x)
                     elif hdr_to_sdr_tonemap or eff_hi_exp > 1e-6 or (
+                        enable_film_color and float(exposure_ev) > 1e-5
+                    ) or (
                         enable_halation_gate
                         and (float(halation_strength) > 1e-5 or float(bloom_strength) > 1e-5)
-                    ):
+                    ) or (eff_lens_optics and float(anamorphic_flare) > 1e-5):
                         # Smoothly roll off additive bloom/halation or post-Reinhard peaks above 0.93
                         # instead of flat-clipping specular highlights at 1.000.
                         x = tone_map_hdr_to_sdr(x, knee=0.93, ceiling=0.996)

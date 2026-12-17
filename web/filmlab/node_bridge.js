@@ -258,7 +258,7 @@ export function collectUpstreamNodeIds(node) {
 }
 
 function collectNodeParams(node) {
-    const params = {};
+    const params = { ...(node?.properties?.filmlabVirtualWidgets || {}) };
     if (!node?.widgets) return params;
     for (const w of node.widgets) {
         if (!w || !w.name || w.name === "filmlab_editor_bar" || w.name === "filmlab_preview") continue;
@@ -315,6 +315,9 @@ export function attachFilmLabNode(node) {
     node.properties = node.properties || {};
     if (typeof node.properties.filmlabMatchStockGrain !== "boolean") {
         node.properties.filmlabMatchStockGrain = false;
+    }
+    if (!node.properties.filmlabVirtualWidgets || typeof node.properties.filmlabVirtualWidgets !== "object") {
+        node.properties.filmlabVirtualWidgets = {};
     }
 
     const state = {
@@ -446,7 +449,8 @@ export function attachFilmLabNode(node) {
         let changed = false;
         for (const [toggleName, children] of Object.entries(SECTION_CHILDREN)) {
             const tw = node.widgets.find((w) => w?.name === toggleName);
-            const enabled = tw ? Boolean(tw.value) : true;
+            const vw = node.properties?.filmlabVirtualWidgets?.[toggleName];
+            const enabled = tw ? Boolean(tw.value) : vw !== undefined ? Boolean(vw) : true;
             for (const childName of children) {
                 const cw = node.widgets.find((w) => w?.name === childName);
                 if (!cw) continue;
@@ -549,7 +553,18 @@ export function attachFilmLabNode(node) {
 
     function setWidgetValueFromExternal(name, value) {
         const w = node.widgets?.find((cw) => cw?.name === name);
-        if (!w) return;
+        if (!w) {
+            node.properties = node.properties || {};
+            node.properties.filmlabVirtualWidgets = node.properties.filmlabVirtualWidgets || {};
+            node.properties.filmlabVirtualWidgets[name] = value;
+            if (Object.prototype.hasOwnProperty.call(SECTION_CHILDREN, name)) {
+                syncSectionVisibility();
+            }
+            updateStatusBar();
+            node.setDirtyCanvas?.(true, true);
+            app.graph?.setDirtyCanvas?.(true, true);
+            return;
+        }
         state._updatingFromStudio = true;
         try {
             withBulkUpdate(() => {
@@ -715,6 +730,7 @@ export function attachFilmLabNode(node) {
                 if (targetVal !== undefined) writeWidgetValue(node, w, targetVal, true);
             }
             node.properties.filmlabMatchStockGrain = false;
+            node.properties.filmlabVirtualWidgets = {};
             state.bypass = false;
             snapshotWatchedWidgets();
             syncSectionVisibility();

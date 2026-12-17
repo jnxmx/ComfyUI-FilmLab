@@ -779,7 +779,7 @@ def _expansion_alpha(strength: float) -> float:
 def expand_highlights(
     linear: torch.Tensor,
     strength: float,
-    knee: float = 0.75,
+    knee: float = 0.48,
 ) -> torch.Tensor:
     """Invert sRGB highlight compression cleanly above `knee` so halation/grain see HDR speculars."""
     alpha = _expansion_alpha(strength)
@@ -794,7 +794,7 @@ def expand_highlights(
 def compress_highlights(
     linear: torch.Tensor,
     strength: float,
-    knee: float = 0.75,
+    knee: float = 0.48,
 ) -> torch.Tensor:
     """Exact analytical inverse of `expand_highlights` for returning to display-referred range."""
     alpha = _expansion_alpha(strength)

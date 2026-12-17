@@ -24,7 +24,10 @@ export function openFullscreenStudio(node, state, actions) {
     const getWidget = (name) => node.widgets?.find((w) => w?.name === name);
     const getVal = (name) => {
         const w = getWidget(name);
-        return w ? w.value : DEFAULT_PARAMS[name];
+        if (w) return w.value;
+        const vw = node.properties?.filmlabVirtualWidgets;
+        if (vw && Object.prototype.hasOwnProperty.call(vw, name)) return vw[name];
+        return DEFAULT_PARAMS[name];
     };
 
     // --- 1. Top Studio Bar ---
@@ -74,12 +77,6 @@ export function openFullscreenStudio(node, state, actions) {
     fsBypassBtn.className = "fl-btn";
     fsBypassBtn.title = "Toggle Film / Raw bypass (Hold Space)";
 
-    const fsFetchBtn = document.createElement("button");
-    fsFetchBtn.type = "button";
-    fsFetchBtn.className = "fl-btn";
-    fsFetchBtn.textContent = "Fetch";
-    fsFetchBtn.title = "Refresh upstream image (Shift+Click runs upstream nodes)";
-
     const advSeg = document.createElement("div");
     advSeg.className = "fl-seg";
     const basicModeBtn = document.createElement("button");
@@ -102,7 +99,7 @@ export function openFullscreenStudio(node, state, actions) {
     fsCloseBtn.className = "fl-btn accent";
     fsCloseBtn.textContent = "Done (Esc)";
 
-    topRight.append(fsModeBtn, fsBypassBtn, fsFetchBtn, advSeg, fsResetBtn, fsCloseBtn);
+    topRight.append(fsModeBtn, fsBypassBtn, advSeg, fsResetBtn, fsCloseBtn);
     topBar.append(topLeft, topRight);
 
     // --- 2. Upper Stage (Canvas + Gallery Overlay) ---
@@ -115,7 +112,20 @@ export function openFullscreenStudio(node, state, actions) {
 
     const fsEmpty = document.createElement("div");
     fsEmpty.className = "fl-stage-empty";
-    fsEmpty.textContent = "Click Fetch or connect an image/video source on the ComfyUI canvas.";
+    const fsEmptyMsg = document.createElement("div");
+    fsEmptyMsg.textContent = "Connect an image/video source or click Fetch Frame inside the viewport.";
+    const fsEmptyBtn = document.createElement("button");
+    fsEmptyBtn.type = "button";
+    fsEmptyBtn.className = "fl-stage-empty-btn";
+    fsEmptyBtn.textContent = "Fetch Frame";
+    fsEmptyBtn.title = "Refresh upstream image (Shift+Click runs upstream nodes)";
+    fsEmpty.append(fsEmptyMsg, fsEmptyBtn);
+
+    const fsFetchBtn = document.createElement("button");
+    fsFetchBtn.type = "button";
+    fsFetchBtn.className = "fl-stage-fetch";
+    fsFetchBtn.textContent = "Fetch";
+    fsFetchBtn.title = "Refresh upstream image inside viewport (Shift+Click runs upstream nodes)";
 
     const stageHint = document.createElement("div");
     stageHint.className = "fl-stage-hint";
@@ -124,7 +134,7 @@ export function openFullscreenStudio(node, state, actions) {
     const galleryEl = document.createElement("div");
     galleryEl.className = "fl-gallery";
 
-    stage.append(fsEmpty, fsImg, stageHint, galleryEl);
+    stage.append(fsEmpty, fsImg, fsFetchBtn, stageHint, galleryEl);
 
     // --- 3. Resizable Splitter ---
     const splitter = document.createElement("div");
@@ -203,8 +213,12 @@ export function openFullscreenStudio(node, state, actions) {
 
         basicModeBtn.classList.toggle("active", !globalAdv);
         advModeBtn.classList.toggle("active", globalAdv);
-        fsFetchBtn.textContent = state.fetchingUpstream ? "Fetching..." : "Fetch";
-        fsFetchBtn.disabled = Boolean(state.fetchingUpstream);
+        const fetching = Boolean(state.fetchingUpstream);
+        fsFetchBtn.textContent = fetching ? "Fetching..." : "Fetch";
+        fsFetchBtn.disabled = fetching;
+        fsFetchBtn.style.display = galleryCtrl.isOpen() || fsImg.style.display === "none" ? "none" : "inline-flex";
+        fsEmptyBtn.textContent = fetching ? "Fetching..." : "Fetch Frame";
+        fsEmptyBtn.disabled = fetching;
     }
 
     function syncAllControls() {
@@ -457,19 +471,18 @@ export function openFullscreenStudio(node, state, actions) {
             });
             hdrRight.appendChild(advBtn);
 
-            const toggleWidget = colDef.toggle ? getWidget(colDef.toggle) : null;
-            if (toggleWidget) {
+            if (colDef.toggle) {
                 const chk = document.createElement("input");
                 chk.type = "checkbox";
                 chk.style.cssText = "width:15px;height:15px;accent-color:#4d89bf;cursor:pointer;";
                 chk.addEventListener("change", () => {
-                    actions.setWidgetValue(toggleWidget.name, chk.checked);
+                    actions.setWidgetValue(colDef.toggle, chk.checked);
                     syncAllControls();
                     scheduleFsRefresh(15);
                 });
                 hdrRight.appendChild(chk);
                 columnSyncers.push(() => {
-                    chk.checked = Boolean(toggleWidget.value);
+                    chk.checked = Boolean(getVal(colDef.toggle));
                 });
             }
             hdr.append(titleEl, hdrRight);
@@ -501,12 +514,10 @@ export function openFullscreenStudio(node, state, actions) {
             scroll.appendChild(advDrawer);
 
             columnSyncers.push(() => {
-                const tw = colDef.toggle ? getWidget(colDef.toggle) : null;
-                const dimW = colDef.dimWith ? getWidget(colDef.dimWith) : null;
-                const isEnabled = tw ? Boolean(tw.value) : true;
-                const isDimmed = !isEnabled || (dimW ? !Boolean(dimW.value) : false);
+                const isEnabled = colDef.toggle ? Boolean(getVal(colDef.toggle)) : true;
+                const isDimmed = !isEnabled || (colDef.dimWith ? !Boolean(getVal(colDef.dimWith)) : false);
                 colEl.classList.toggle("dimmed", isDimmed);
-                scroll.classList.toggle("off", tw ? !Boolean(tw.value) : false);
+                scroll.classList.toggle("off", colDef.toggle ? !isEnabled : false);
 
                 const isAdv = globalAdv || colAdvOpen.has(colDef.id);
                 advBtn.classList.toggle("open", isAdv);
@@ -523,8 +534,8 @@ export function openFullscreenStudio(node, state, actions) {
         const source = actions.getActiveSource();
         if (!source) {
             fsImg.style.display = "none";
-            fsEmpty.textContent = "Click Fetch or connect an image/video source on the ComfyUI canvas.";
-            fsEmpty.style.display = "block";
+            fsEmptyMsg.textContent = "Connect an image/video source or click Fetch Frame inside the viewport.";
+            fsEmpty.style.display = "flex";
             stageHint.style.display = "none";
             syncHeader();
             return;
@@ -569,8 +580,8 @@ export function openFullscreenStudio(node, state, actions) {
                 }
                 if (!fsBlobUrl) {
                     fsImg.style.display = "none";
-                    fsEmpty.textContent = `Preview unavailable (${errMsg}) — click Fetch to capture upstream frame.`;
-                    fsEmpty.style.display = "block";
+                    fsEmptyMsg.textContent = `Preview unavailable (${errMsg}) — click Fetch Frame to capture upstream frame.`;
+                    fsEmpty.style.display = "flex";
                     stageHint.style.display = "none";
                 }
                 syncHeader();
@@ -699,14 +710,19 @@ export function openFullscreenStudio(node, state, actions) {
         syncHeader();
         renderFsPreview();
     });
-    fsFetchBtn.addEventListener("click", async (ev) => {
+    const triggerViewportFetch = async (ev) => {
+        ev.stopPropagation();
         pickerThumbs.clear();
         const didQueue = await actions.fetchUpstream(Boolean(ev.shiftKey));
         syncAllControls();
         if (!didQueue && !state.fetchingUpstream) {
             renderFsPreview();
         }
-    });
+    };
+    fsFetchBtn.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    fsFetchBtn.addEventListener("click", triggerViewportFetch);
+    fsEmptyBtn.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    fsEmptyBtn.addEventListener("click", triggerViewportFetch);
     const setGlobalAdvanced = (adv) => {
         globalAdv = adv;
         if (adv && deckHeight < 380) {
