@@ -580,6 +580,8 @@ def run_film_pipeline_streaming(
     progress_callback: Optional[Callable[[int, int], None]] = None,
     reference_frame_width: Optional[int] = None,
     video_color_space: Optional[str] = None,
+    crop_uv_rect: Optional[Tuple[float, float, float, float]] = None,
+    full_aspect: Optional[float] = None,
 ) -> torch.Tensor:
     """Execute the 8-stage physical & chemical film emulation pipeline in VRAM-safe chunks."""
     if images_bhwc.dim() != 4:
@@ -734,12 +736,15 @@ def run_film_pipeline_streaming(
                             float(lens_edge_softness),
                             anamorphic_squeeze=eff_squeeze,
                             res_scale=res_scale,
+                            crop_uv_rect=crop_uv_rect,
+                            full_aspect=full_aspect,
                         )
                     if float(chromatic_aberration) > 1e-5:
                         x = apply_lateral_chromatic_aberration(
                             x,
                             float(chromatic_aberration),
                             anamorphic_squeeze=eff_squeeze,
+                            crop_uv_rect=crop_uv_rect,
                         )
                     if float(diffusion_strength) > 1e-5:
                         x = apply_lens_diffusion(
@@ -747,9 +752,15 @@ def run_film_pipeline_streaming(
                             strength=float(diffusion_strength),
                             filter_type=lens_diffusion_filter,
                             res_scale=res_scale,
+                            anamorphic_squeeze=eff_squeeze,
                         )
                     if float(lens_vignette) > 1e-5:
-                        x = apply_lens_vignette(x, float(lens_vignette))
+                        x = apply_lens_vignette(
+                            x,
+                            float(lens_vignette),
+                            crop_uv_rect=crop_uv_rect,
+                            full_aspect=full_aspect,
+                        )
                     if float(veiling_glare) > 1e-5:
                         x = apply_veiling_glare(x, fmt_spec.veiling_glare * 10.0 * float(veiling_glare))
                     if float(pre_mtf_blur) > 1e-5:
@@ -864,6 +875,7 @@ def run_film_pipeline_streaming(
 
                     is_print_medium = is_print_readout(readout_mode)
                     neg_readout_mode = "Scanner (Direct)" if is_print_medium else readout_mode
+                    neg_bleach_bypass = 0.0 if is_print_medium else bleach_bypass
                     # Callier Q-factor for directional optical condensation (boosted on Frontier SP-3000)
                     base_callier = 0.22 if "Frontier" in readout_mode else 0.0
                     eff_callier = base_callier + (float(callier_factor) if enable_halation_gate else 0.0)
@@ -919,7 +931,7 @@ def run_film_pipeline_streaming(
                                 readout_mode=neg_readout_mode,
                                 warmth=warmth,
                                 printer_lights=p_lights,
-                                bleach_bypass=bleach_bypass,
+                                bleach_bypass=neg_bleach_bypass,
                                 hdr_headroom=hdr_out_headroom,
                             ),
                             u_dens_clean,
@@ -976,7 +988,7 @@ def run_film_pipeline_streaming(
                             readout_mode=neg_readout_mode,
                             warmth=warmth,
                             printer_lights=p_lights,
-                            bleach_bypass=bleach_bypass,
+                            bleach_bypass=neg_bleach_bypass,
                             hdr_headroom=hdr_out_headroom,
                         )
                         x_film_clean = _finalize_stock_color(y_clean_lut)

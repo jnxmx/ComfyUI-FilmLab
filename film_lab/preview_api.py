@@ -626,6 +626,12 @@ def render_preview_tensor(
         ref_w = orig_w
         rad_scale = 1.0
         opt_scale = 1.0
+        u0 = (2.0 * px0 / max(orig_w - 1, 1)) - 1.0
+        u1 = (2.0 * (px1 - 1) / max(orig_w - 1, 1)) - 1.0
+        v0 = (2.0 * py0 / max(orig_h - 1, 1)) - 1.0
+        v1 = (2.0 * (py1 - 1) / max(orig_h - 1, 1)) - 1.0
+        crop_uv_rect: Optional[Tuple[float, float, float, float]] = (u0, v0, u1, v1)
+        full_aspect: Optional[float] = float(orig_h) / max(float(orig_w), 1.0)
     else:
         x0, y0, x1, y1 = 0, 0, orig_w, orig_h
         max_dim = max(orig_h, orig_w)
@@ -651,6 +657,8 @@ def render_preview_tensor(
             opt_scale = 1.0
             ref_w = orig_w
         px0, py0 = 0, 0
+        crop_uv_rect = None
+        full_aspect = None
 
     p = params or {}
     input_space = str(p.get("input_space", "Auto (Detect)"))
@@ -722,6 +730,8 @@ def render_preview_tensor(
                 chunk_size=1,
                 backend=be,
                 reference_frame_width=ref_w,
+                crop_uv_rect=crop_uv_rect,
+                full_aspect=full_aspect,
             )
             if eff_out_space != "sRGB" or float(out_patch.max().item()) > 1.05 or float(out_patch.min().item()) < -0.01:
                 out_patch = to_display_srgb(out_patch, eff_out_space)

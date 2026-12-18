@@ -233,20 +233,20 @@ def apply_optical_print_medium_params(
 ) -> torch.Tensor:
     """Differentiable Beer-Lambert + perceptual S-curve optical print stage in [B, 3, H, W]."""
     x = linear_bchw.clamp(min=0.0) * exposure_gain
+    bb = min(max(float(bleach_bypass), 0.0), 1.0)
 
     if not is_bw:
         x = torch.einsum("ij,bjhw->bihw", matrix, x).clamp(min=0.0)
-        bb = min(max(float(bleach_bypass), 0.0), 1.0)
         if bb > 1e-5:
-            # ENR / Bleach-Bypass print silver retention: adds achromatic silver density & contrast
-            lum = _channel_dot(x, (0.2126, 0.7152, 0.0722)).clamp(min=1e-4)
-            x = x * (1.0 - 0.25 * bb) + lum * (0.25 * bb)
-            x = (x * lum.clamp(max=1.0).pow(0.18 * bb)).clamp(min=0.0)
+            # ENR / Bleach-Bypass print silver retention: desaturates dye chroma while silver boosts contrast
+            lum = _channel_dot(x, (0.2126, 0.7152, 0.0722)).clamp(min=0.0)
+            x = (x * (1.0 - 0.34 * bb) + lum * (0.34 * bb)).clamp(min=0.0)
         x = _diff_subtractive_sat(x, subtractive_sat)
         x = apply_stock_hue_response_params(x, hue_shifts, sat_scales, lum_shifts)
 
     s = _to_perceptual(x)
-    s_toned = _apply_print_tone_curve(s.clamp(0.0, 1.0), black_crush, toe_gamma, contrast_gain, pivot)
+    eff_contrast = contrast_gain * (1.0 + 0.42 * bb) if bb > 1e-5 else contrast_gain
+    s_toned = _apply_print_tone_curve(s.clamp(0.0, 1.0), black_crush, toe_gamma, eff_contrast, pivot)
     return _apply_print_zonal_and_headroom(
         s_toned,
         (s - 1.0).clamp(min=0.0),

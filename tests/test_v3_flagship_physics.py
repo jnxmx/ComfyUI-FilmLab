@@ -802,3 +802,99 @@ def test_film_damage_has_no_vertical_line_scratch():
     assert col_fraction.max().item() < 0.35, (
         f"Unexpected vertical scratch detected: max column coverage={col_fraction.max().item():.2f}"
     )
+
+
+def test_halation_two_layer_yellow_core_to_crimson_fringe():
+    """Strong white speculars yield yellow-amber inner core transitioning to crimson outer fringe without flattening."""
+    spec = torch.full((1, 3, 128, 128), 0.04, dtype=torch.float32)
+    spec[:, :, 58:70, 58:70] = 2.0
+    hal = apply_halation_and_bloom(
+        spec,
+        halation_strength=0.80,
+        halation_radius=28.0,
+        halation_threshold=0.55,
+        halation_tint=(1.0, 0.24, 0.04),
+        halation_aura=0.30,
+    )
+    inner = hal[0, :, 64, 72] - 0.04
+    outer = hal[0, :, 64, 95] - 0.04
+    inner_gr = float((inner[1] / inner[0].clamp(min=1e-6)).item())
+    outer_gr = float((outer[1] / outer[0].clamp(min=1e-6)).item())
+    assert 0.60 < inner_gr < 0.95, f"Expected yellow-amber inner core (0.60<G/R<0.95), got {inner_gr:.3f}"
+    assert outer_gr < 0.36, f"Expected crimson outer fringe (G/R<0.36), got {outer_gr:.3f}"
+
+    red_neon = torch.full((1, 3, 128, 128), 0.04, dtype=torch.float32)
+    red_neon[:, 0, 58:70, 58:70] = 2.0
+    hal_red = apply_halation_and_bloom(
+        red_neon, halation_strength=0.80, halation_radius=28.0, halation_threshold=0.55
+    )
+    red_inner = hal_red[0, :, 64, 72] - 0.04
+    assert float((red_inner[1] / red_inner[0].clamp(min=1e-6)).item()) < 0.45
+
+    blue_light = torch.full((1, 3, 128, 128), 0.04, dtype=torch.float32)
+    blue_light[:, 2, 58:70, 58:70] = 2.0
+    hal_blue = apply_halation_and_bloom(
+        blue_light, halation_strength=0.80, halation_radius=28.0, halation_threshold=0.55
+    )
+    assert float((hal_blue - blue_light).abs().max().item()) < 1e-4
+
+    # bloom_radius parameter is actively honored
+    b_tight = apply_halation_and_bloom(
+        spec, halation_strength=0.0, bloom_strength=0.5, bloom_radius=6.0, halation_threshold=0.5
+    )
+    b_wide = apply_halation_and_bloom(
+        spec, halation_strength=0.0, bloom_strength=0.5, bloom_radius=45.0, halation_threshold=0.5
+    )
+    assert (b_wide - b_tight).abs().max().item() > 0.01
+
+    # Flat field neutrality remains exact
+    for lv in (0.0, 0.25, 0.5, 0.95, 2.0):
+        flat = torch.full((1, 3, 32, 32), lv, dtype=torch.float32)
+        assert (apply_halation_and_bloom(flat, halation_threshold=0.0) - flat).abs().max().item() < 1e-5
+
+
+def test_lens_diffusion_pure_black_and_flat_field_conservation():
+    """Diffusion filters keep pure black at exact zero, flat fields neutral, and respect anamorphic squeeze."""
+    black = torch.zeros((1, 3, 64, 64), dtype=torch.float32)
+    flat = torch.full((1, 3, 64, 64), 0.50, dtype=torch.float32)
+    for ftype in ("Black Pro-Mist", "Glimmerglass", "Hollywood Black Magic"):
+        assert apply_lens_diffusion(black, strength=1.0, filter_type=ftype).max().item() < 1e-6
+        f_out = apply_lens_diffusion(flat, strength=0.8, filter_type=ftype)
+        px = f_out[0, :, 32, 32]
+        assert (px.max() - px.min()).item() < 1e-5, f"{ftype} shifted flat gray tint: {px.tolist()}"
+        assert px.mean().item() <= 0.501, f"{ftype} violated flat energy conservation: {px.mean().item():.4f}"
+
+    spot = torch.zeros((1, 3, 96, 96), dtype=torch.float32)
+    spot[:, :, 45:51, 45:51] = 4.0
+    mist_2x = apply_lens_diffusion(spot, strength=0.8, filter_type="Black Pro-Mist", anamorphic_squeeze=2.0)
+    assert mist_2x[0, 1, 48, 30].item() > mist_2x[0, 1, 30, 48].item() * 1.10
+
+
+def test_crop_preview_matches_full_frame_lens_optics():
+    """1:1 Crop preview uses full-frame normalized coordinates so vignette, edge MTF, and CA match full-frame."""
+    full = torch.full((1, 512, 512, 3), 0.35, dtype=torch.float32)
+    full[:, 180:332, 180:332, :] = 0.70
+    full[:, :, 250:254, :] = 0.90
+    full[:, 250:254, :, :] = 0.90
+    params = dict(
+        enable_grain=False,
+        enable_lens_optics=True,
+        enable_halation_gate=False,
+        enable_film_color=False,
+        lens_vignette=0.80,
+        lens_edge_softness=0.80,
+        chromatic_aberration=0.80,
+        veiling_glare=0.0,
+        dither="Off",
+        backend="pytorch",
+        input_space="sRGB",
+        output_space="sRGB",
+    )
+    ref_full = run_film_pipeline_streaming(full, **params)
+    for cx, cy in ((0.5, 0.5), (0.15, 0.15)):
+        crop_out, _, (x0, y0, x1, y1) = render_preview_tensor(
+            full, "FilmLabEmulation", params, mode="crop", cx=cx, cy=cy, crop_size=128
+        )
+        diff = (crop_out - ref_full[:, y0:y1, x0:x1, :]).abs()
+        assert diff.mean().item() < 3e-3
+        assert diff.max().item() < 1.5e-2
