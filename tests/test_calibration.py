@@ -609,3 +609,82 @@ def test_print_media_hdr_headroom_monotonic():
         )
         vals = [out[0, 2, i, :].mean().item() for i in range(4)]
         assert 1.0 < vals[1] < vals[2] < vals[3], f"{pm} HDR headroom not monotonic >1.0: {vals}"
+
+
+def test_js_stock_grain_presets_match_python_presets():
+    """JS STOCK_GRAIN_PRESETS in web/filmlab/constants.js must match Python FILM_STOCK_PRESETS defaults."""
+    import re
+    from pathlib import Path
+
+    js_path = Path(__file__).resolve().parent.parent / "web" / "filmlab" / "constants.js"
+    js_text = js_path.read_text(encoding="utf-8")
+    m = re.search(r"export const STOCK_GRAIN_PRESETS = \{(.*?)\n\};", js_text, re.S)
+    assert m is not None, "STOCK_GRAIN_PRESETS block not found in constants.js"
+    js_grain = {}
+    for line in m.group(1).splitlines():
+        mm = re.search(
+            r'"([^"]+)":\s*\{\s*grain_radius:\s*([\d.]+),\s*grain_strength:\s*([\d.]+),\s*grain_dev:\s*([\d.]+)\s*\}',
+            line,
+        )
+        if mm:
+            js_grain[mm.group(1)] = (float(mm.group(2)), float(mm.group(3)), float(mm.group(4)))
+
+    assert set(js_grain.keys()) == set(FILM_STOCK_PRESETS.keys())
+    for name, st in FILM_STOCK_PRESETS.items():
+        jr, js_s, jd = js_grain[name]
+        assert abs(jr - st.default_radius) < 1e-6, f"{name} grain_radius mismatch"
+        assert abs(js_s - st.default_strength) < 1e-6, f"{name} grain_strength mismatch"
+        assert abs(jd - st.default_dev) < 1e-6, f"{name} grain_dev mismatch"
+
+
+def test_match_stock_grain_uses_stock_iso_defaults():
+    """match_stock_grain=True automatically applies each film stock's calibrated ISO grain parameters."""
+    from film_lab.presets import get_stock_grain_defaults
+
+    patch = torch.full((1, 80, 80, 3), 0.50, dtype=torch.float32)
+    common = dict(
+        enable_grain=True,
+        enable_lens_optics=False,
+        enable_halation_gate=False,
+        enable_film_color=True,
+        film_format="Custom (Pixels)",
+        quality="fast",
+        dither="Off",
+        seed=77,
+        backend="pytorch",
+    )
+    velvia = run_film_pipeline_streaming(patch, film_stock="Fujichrome Velvia 50", match_stock_grain=True, **common)
+    cs800t = run_film_pipeline_streaming(patch, film_stock="CineStill 800T (Remjet Off)", match_stock_grain=True, **common)
+    cr, cs, cd = get_stock_grain_defaults("CineStill 800T (Remjet Off)")
+    cs_explicit = run_film_pipeline_streaming(
+        patch,
+        film_stock="CineStill 800T (Remjet Off)",
+        match_stock_grain=False,
+        grain_radius=cr,
+        grain_strength=cs,
+        grain_dev=cd,
+        **common,
+    )
+    assert (cs800t - cs_explicit).abs().max().item() < 1e-6
+
+    def _spatial_luma_std(t: torch.Tensor) -> float:
+        y = 0.2126 * t[:, 8:-8, 8:-8, 0] + 0.7152 * t[:, 8:-8, 8:-8, 1] + 0.0722 * t[:, 8:-8, 8:-8, 2]
+        return float(y.std().item())
+
+    assert _spatial_luma_std(cs800t) > _spatial_luma_std(velvia) * 3.0
+
+
+def test_stock_halation_physics_single_source_of_truth():
+    """Derived halation properties reflect physical remjet_transmission and base thickness monotonically."""
+    velvia = FILM_STOCK_PRESETS["Fujichrome Velvia 50"]
+    v500t = FILM_STOCK_PRESETS["Kodak Vision3 500T"]
+    p160 = FILM_STOCK_PRESETS["Kodak Portra 160"]
+    p400 = FILM_STOCK_PRESETS["Kodak Portra 400"]
+    p800 = FILM_STOCK_PRESETS["Kodak Portra 800"]
+    cs800t = FILM_STOCK_PRESETS["CineStill 800T (Remjet Off)"]
+    clean = FILM_STOCK_PRESETS["Clean (Grain Only)"]
+
+    assert abs(clean.remjet_transmission - 0.26) < 1e-6
+    assert velvia.halation_strength < v500t.halation_strength < p400.halation_strength < cs800t.halation_strength
+    assert p160.halation_strength < p400.halation_strength < p800.halation_strength
+    assert velvia.halation_radius < v500t.halation_radius < cs800t.halation_radius

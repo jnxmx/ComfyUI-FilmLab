@@ -48,8 +48,6 @@ class FilmStockPreset:
     shadow_toe: float
     highlight_warmth: float
     shadow_coolth: float
-    halation_strength: float
-    halation_radius: float
     halation_tint: Tuple[float, float, float]
     default_radius: float
     default_dev: float
@@ -84,6 +82,16 @@ class FilmStockPreset:
     lum_shift_6: Tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     tone_contrast: float = 0.0
     dmax_tint_rgb: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    @property
+    def halation_strength(self) -> float:
+        """Derived relative halation strength from physical anti-halation/remjet transmission."""
+        return round(0.28 * ((self.remjet_transmission / 0.26) ** 0.70), 3)
+
+    @property
+    def halation_radius(self) -> float:
+        """Derived relative halation radius (px at 1080p 35mm) from physical base thickness."""
+        return round(28.0 * (self.halation_base_um / 145.0), 1)
 
 
 FILM_FORMAT_SPECS: Dict[str, FilmFormatSpec] = {
@@ -146,13 +154,12 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.0,
         highlight_warmth=0.0,
         shadow_coolth=0.0,
-        halation_strength=0.0,
-        halation_radius=20.0,
         halation_tint=(1.0, 0.25, 0.04),
         default_radius=0.11,
         default_dev=0.20,
         default_strength=0.28,
         dye_channel_mult=(1.0, 1.0, 1.0),
+        remjet_transmission=0.26,
     ),
     "Kodak Vision3 500T": FilmStockPreset(
         name="Kodak Vision3 500T",
@@ -168,8 +175,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.14,
         highlight_warmth=0.02,
         shadow_coolth=0.14,
-        halation_strength=0.35,
-        halation_radius=24.0,
         halation_tint=(1.0, 0.24, 0.04),
         default_radius=0.13,
         default_dev=0.25,
@@ -212,8 +217,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.15,
         highlight_warmth=0.06,
         shadow_coolth=0.22,
-        halation_strength=0.95,
-        halation_radius=36.0,
         halation_tint=(1.0, 0.18, 0.02),
         default_radius=0.15,
         default_dev=0.28,
@@ -256,8 +259,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.11,
         highlight_warmth=0.03,
         shadow_coolth=0.00,
-        halation_strength=0.25,
-        halation_radius=20.0,
         halation_tint=(1.0, 0.25, 0.04),
         default_radius=0.10,
         default_dev=0.20,
@@ -300,8 +301,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.20,
         highlight_warmth=0.05,
         shadow_coolth=-0.02,
-        halation_strength=0.18,
-        halation_radius=18.0,
         halation_tint=(1.0, 0.28, 0.05),
         default_radius=0.11,
         default_dev=0.22,
@@ -310,7 +309,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(8.4, 5.2, 3.3),
         turbidity_unscattered=(0.66, 0.74, 0.81),
         halation_base_um=130.0,
-        remjet_transmission=0.35,
+        remjet_transmission=0.32,
         hd_gamma=(0.6249, 0.6341, 0.6454),
         dir_edge_strength=0.16,
         dir_interlayer=0.09,
@@ -344,8 +343,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.09,
         highlight_warmth=0.02,
         shadow_coolth=0.04,
-        halation_strength=0.16,
-        halation_radius=16.0,
         halation_tint=(1.0, 0.24, 0.04),
         default_radius=0.07,
         default_dev=0.15,
@@ -354,7 +351,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(6.0, 3.7, 2.3),
         turbidity_unscattered=(0.76, 0.82, 0.88),
         halation_base_um=125.0,
-        remjet_transmission=0.30,
+        remjet_transmission=0.26,
         hd_gamma=(0.6741, 0.6866, 0.7140),
         dir_edge_strength=0.22,
         dir_interlayer=0.14,
@@ -388,8 +385,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.16,
         highlight_warmth=0.14,
         shadow_coolth=-0.04,
-        halation_strength=0.22,
-        halation_radius=20.0,
         halation_tint=(1.0, 0.26, 0.04),
         default_radius=0.12,
         default_dev=0.24,
@@ -398,7 +393,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(8.6, 5.4, 3.4),
         turbidity_unscattered=(0.64, 0.72, 0.80),
         halation_base_um=135.0,
-        remjet_transmission=0.36,
+        remjet_transmission=0.30,
         hd_gamma=(0.6374, 0.6832, 0.7368),
         dir_edge_strength=0.17,
         dir_interlayer=0.10,
@@ -432,8 +427,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.19,
         highlight_warmth=-0.03,
         shadow_coolth=0.09,
-        halation_strength=0.22,
-        halation_radius=22.0,
         halation_tint=(1.0, 0.24, 0.04),
         default_radius=0.10,
         default_dev=0.20,
@@ -476,8 +469,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.06,
         highlight_warmth=-0.06,
         shadow_coolth=0.14,
-        halation_strength=0.08,
-        halation_radius=12.0,
         halation_tint=(1.0, 0.22, 0.03),
         default_radius=0.08,
         default_dev=0.15,
@@ -523,8 +514,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.04,
         highlight_warmth=0.01,
         shadow_coolth=0.08,
-        halation_strength=0.06,
-        halation_radius=10.0,
         halation_tint=(1.0, 0.20, 0.02),
         default_radius=0.06,
         default_dev=0.12,
@@ -570,8 +559,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.14,
         highlight_warmth=0.0,
         shadow_coolth=0.0,
-        halation_strength=0.12,
-        halation_radius=16.0,
         halation_tint=(1.0, 1.0, 1.0),
         default_radius=0.15,
         default_dev=0.32,
@@ -611,8 +598,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.26,
         highlight_warmth=0.0,
         shadow_coolth=0.0,
-        halation_strength=0.10,
-        halation_radius=14.0,
         halation_tint=(1.0, 1.0, 1.0),
         default_radius=0.13,
         default_dev=0.28,
@@ -652,8 +637,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.11,
         highlight_warmth=0.02,
         shadow_coolth=0.05,
-        halation_strength=0.22,
-        halation_radius=18.0,
         halation_tint=(1.0, 0.25, 0.04),
         default_radius=0.07,
         default_dev=0.18,
@@ -696,8 +679,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.13,
         highlight_warmth=0.02,
         shadow_coolth=0.13,
-        halation_strength=0.28,
-        halation_radius=21.0,
         halation_tint=(1.0, 0.24, 0.04),
         default_radius=0.10,
         default_dev=0.22,
@@ -740,8 +721,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.13,
         highlight_warmth=0.05,
         shadow_coolth=0.08,
-        halation_strength=0.82,
-        halation_radius=30.0,
         halation_tint=(1.0, 0.22, 0.03),
         default_radius=0.08,
         default_dev=0.20,
@@ -784,8 +763,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.17,
         highlight_warmth=0.01,
         shadow_coolth=0.18,
-        halation_strength=0.30,
-        halation_radius=22.0,
         halation_tint=(1.0, 0.24, 0.05),
         default_radius=0.13,
         default_dev=0.24,
@@ -828,8 +805,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.13,
         highlight_warmth=0.04,
         shadow_coolth=0.04,
-        halation_strength=0.14,
-        halation_radius=16.0,
         halation_tint=(1.0, 0.26, 0.05),
         default_radius=0.08,
         default_dev=0.19,
@@ -838,7 +813,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(7.4, 4.6, 2.9),
         turbidity_unscattered=(0.67, 0.75, 0.83),
         halation_base_um=122.0,
-        remjet_transmission=0.18,
+        remjet_transmission=0.26,
         hd_gamma=(0.5860, 0.6115, 0.6228),
         dir_edge_strength=0.15,
         dir_interlayer=0.09,
@@ -872,8 +847,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.16,
         highlight_warmth=0.06,
         shadow_coolth=0.07,
-        halation_strength=0.22,
-        halation_radius=20.0,
         halation_tint=(1.0, 0.25, 0.04),
         default_radius=0.14,
         default_dev=0.26,
@@ -882,7 +855,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(9.8, 6.0, 3.8),
         turbidity_unscattered=(0.60, 0.68, 0.76),
         halation_base_um=135.0,
-        remjet_transmission=0.22,
+        remjet_transmission=0.36,
         hd_gamma=(0.6259, 0.6683, 0.7030),
         dir_edge_strength=0.18,
         dir_interlayer=0.10,
@@ -916,8 +889,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.17,
         highlight_warmth=0.07,
         shadow_coolth=0.09,
-        halation_strength=0.20,
-        halation_radius=18.0,
         halation_tint=(1.0, 0.24, 0.04),
         default_radius=0.13,
         default_dev=0.25,
@@ -926,7 +897,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(9.2, 5.6, 3.5),
         turbidity_unscattered=(0.62, 0.70, 0.78),
         halation_base_um=128.0,
-        remjet_transmission=0.20,
+        remjet_transmission=0.34,
         hd_gamma=(0.6621, 0.7093, 0.7561),
         dir_edge_strength=0.19,
         dir_interlayer=0.11,
@@ -960,8 +931,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.15,
         highlight_warmth=0.01,
         shadow_coolth=0.10,
-        halation_strength=0.16,
-        halation_radius=17.0,
         halation_tint=(1.0, 0.26, 0.05),
         default_radius=0.11,
         default_dev=0.23,
@@ -970,7 +939,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(8.4, 5.1, 3.2),
         turbidity_unscattered=(0.64, 0.73, 0.81),
         halation_base_um=124.0,
-        remjet_transmission=0.19,
+        remjet_transmission=0.30,
         hd_gamma=(0.6067, 0.6253, 0.6424),
         dir_edge_strength=0.16,
         dir_interlayer=0.10,
@@ -1004,8 +973,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.16,
         highlight_warmth=0.02,
         shadow_coolth=0.12,
-        halation_strength=0.18,
-        halation_radius=18.0,
         halation_tint=(1.0, 0.25, 0.05),
         default_radius=0.13,
         default_dev=0.25,
@@ -1014,7 +981,7 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         turbidity_um=(8.9, 5.4, 3.4),
         turbidity_unscattered=(0.63, 0.71, 0.79),
         halation_base_um=128.0,
-        remjet_transmission=0.20,
+        remjet_transmission=0.34,
         hd_gamma=(0.6311, 0.7209, 0.7340),
         dir_edge_strength=0.18,
         dir_interlayer=0.11,
@@ -1048,8 +1015,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.14,
         highlight_warmth=0.01,
         shadow_coolth=0.06,
-        halation_strength=0.15,
-        halation_radius=15.0,
         halation_tint=(1.0, 0.25, 0.04),
         default_radius=0.07,
         default_dev=0.19,
@@ -1095,8 +1060,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.24,
         highlight_warmth=0.0,
         shadow_coolth=0.0,
-        halation_strength=0.14,
-        halation_radius=16.0,
         halation_tint=(1.0, 1.0, 1.0),
         default_radius=0.13,
         default_dev=0.27,
@@ -1136,8 +1099,6 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         shadow_toe=0.20,
         highlight_warmth=0.0,
         shadow_coolth=0.0,
-        halation_strength=0.09,
-        halation_radius=12.0,
         halation_tint=(1.0, 1.0, 1.0),
         default_radius=0.08,
         default_dev=0.20,
@@ -1164,6 +1125,12 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
         lum_shift_6=(0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000),
     ),
 }
+
+
+def get_stock_grain_defaults(film_stock: str) -> Tuple[float, float, float]:
+    """Return calibrated (grain_radius, grain_strength, grain_dev) for a film stock."""
+    st = FILM_STOCK_PRESETS.get(film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"])
+    return (float(st.default_radius), float(st.default_strength), float(st.default_dev))
 
 
 def resolve_grain_radius(

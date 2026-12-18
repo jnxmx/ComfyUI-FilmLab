@@ -582,6 +582,7 @@ def run_film_pipeline_streaming(
     video_color_space: Optional[str] = None,
     crop_uv_rect: Optional[Tuple[float, float, float, float]] = None,
     full_aspect: Optional[float] = None,
+    match_stock_grain: bool = False,
 ) -> torch.Tensor:
     """Execute the 8-stage physical & chemical film emulation pipeline in VRAM-safe chunks."""
     if images_bhwc.dim() != 4:
@@ -607,6 +608,10 @@ def run_film_pipeline_streaming(
     stock: FilmStockPreset = FILM_STOCK_PRESETS.get(
         film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"]
     )
+    if match_stock_grain and stock.name != "Clean (Grain Only)":
+        grain_radius = float(stock.default_radius)
+        grain_strength = float(stock.default_strength)
+        grain_dev = float(stock.default_dev)
     fmt_spec = get_film_format_spec(film_format)
     ref_w = int(reference_frame_width) if reference_frame_width is not None else w
     px_per_um = get_px_per_um(film_format, ref_w)
