@@ -16,7 +16,11 @@ from film_lab.color_srgb import (
     to_display_srgb,
     to_linear,
 )
-from film_lab.dispatch import render_stochastic_grain, run_film_pipeline_streaming
+from film_lab.dispatch import (
+    _apply_grain_edge_breakup,
+    render_stochastic_grain,
+    run_film_pipeline_streaming,
+)
 from film_lab.optics import (
     apply_anamorphic_flare,
     apply_film_damage,
@@ -28,7 +32,7 @@ from film_lab.optics import (
     apply_lens_vignette,
     apply_veiling_glare,
 )
-from film_lab.presets import FILM_STOCK_PRESETS
+from film_lab.presets import FILM_STOCK_PRESETS, get_px_per_um
 from film_lab.preview_api import cache_input_tensor, render_preview_tensor
 from film_lab.spectral import ILLUMINANT_FILTERS, READOUT_MODES
 from nodes import FilmLabEmulation
@@ -223,8 +227,11 @@ def test_celluloid_video_chunking_equivalence():
 
 
 def test_all_12_stocks_and_collapsed_advanced_schema(monkeypatch: pytest.MonkeyPatch):
-    """Ensure 24 distinct stocks + 6 readouts are valid, output node flags are set, and collapsed UI stays concise."""
-    assert len(FILM_STOCK_PRESETS) == 24
+    """Ensure 24 built-in stocks + external JSON Cinema Looks + 6 readouts are valid and UI stays concise."""
+    from film_lab.presets import BUILTIN_FILM_STOCK_PRESETS
+
+    assert len(BUILTIN_FILM_STOCK_PRESETS) == 24
+    assert len(FILM_STOCK_PRESETS) >= 32
     assert len(READOUT_MODES) == 6
     assert len(ILLUMINANT_FILTERS) == 5
 
@@ -898,3 +905,220 @@ def test_crop_preview_matches_full_frame_lens_optics():
         diff = (crop_out - ref_full[:, y0:y1, x0:x1, :]).abs()
         assert diff.mean().item() < 3e-3
         assert diff.max().item() < 1.5e-2
+
+
+def test_emulsion_mtf_scales_with_format_stock_and_layer_depth():
+    """Frieser finite-aperture MTF preserves black/flat fields and scales across format, RGB depth, and stock speed."""
+    black = torch.zeros((1, 3, 64, 64), dtype=torch.float32)
+    flat = torch.full((1, 3, 64, 64), 0.42, dtype=torch.float32)
+    stock_500t = FILM_STOCK_PRESETS["Kodak Vision3 500T"]
+    px_35 = get_px_per_um("35mm 4-Perf", 1920)
+
+    assert apply_frieser_turbidity(black, stock_500t.turbidity_um, stock_500t.turbidity_unscattered, px_35, 1.0).max().item() < 1e-6
+    assert (apply_frieser_turbidity(flat, stock_500t.turbidity_um, stock_500t.turbidity_unscattered, px_35, 1.0) - 0.42).abs().max().item() < 1e-6
+
+    # 1px vertical Nyquist grating [0.2, 0.8, 0.2, 0.8, ...]
+    cols = (torch.arange(64) % 2).to(dtype=torch.float32).view(1, 1, 1, 64)
+    grating = (0.2 + 0.6 * cols).expand(1, 3, 64, 64).clone()
+
+    def _amp(t: torch.Tensor, ch: int = 1) -> float:
+        sl = t[0, ch, 16:-16, 16:-16]
+        return float((sl.max() - sl.min()).item())
+
+    # 1. Layer depth ordering on 35mm Vision3 500T: Blue (top) sharpest > Green > Red (deepest)
+    out_35 = apply_frieser_turbidity(grating, stock_500t.turbidity_um, stock_500t.turbidity_unscattered, px_35, 0.75)
+    amp_r, amp_g, amp_b = _amp(out_35, 0), _amp(out_35, 1), _amp(out_35, 2)
+    assert amp_b > amp_g > amp_r, f"Expected B > G > R MTF ordering, got {(amp_r, amp_g, amp_b)}"
+
+    # 2. Format ordering: 65mm IMAX > 35mm 4-Perf > Super 16mm > Super 8
+    fmt_amps = []
+    for fmt in ("65mm IMAX", "35mm 4-Perf", "Super 16mm", "Super 8"):
+        o = apply_frieser_turbidity(
+            grating, stock_500t.turbidity_um, stock_500t.turbidity_unscattered, get_px_per_um(fmt, 1920), 0.75
+        )
+        fmt_amps.append(_amp(o, 1))
+    assert fmt_amps[0] > fmt_amps[1] > fmt_amps[2] > fmt_amps[3], f"Expected IMAX > 35mm > S16 > S8, got {fmt_amps}"
+
+    # 3. Stock speed ordering at 35mm: Velvia 50 > Vision3 500T > CineStill 800T
+    stock_amps = []
+    for sname in ("Fujichrome Velvia 50", "Kodak Vision3 500T", "CineStill 800T (Remjet Off)"):
+        st = FILM_STOCK_PRESETS[sname]
+        o = apply_frieser_turbidity(grating, st.turbidity_um, st.turbidity_unscattered, px_35, 0.75)
+        stock_amps.append(_amp(o, 1))
+    assert stock_amps[0] > stock_amps[1] > stock_amps[2], f"Expected Velvia > 500T > 800T, got {stock_amps}"
+
+
+def test_grain_edge_breakup_and_automatic_pipeline_sharpness_coupling():
+    """Edge breakup preserves flat fields, chunks deterministically, and pipeline auto-couples 1px MTF across formats."""
+    flat = torch.full((1, 3, 64, 64), 0.50, dtype=torch.float32)
+    warped_flat = _apply_grain_edge_breakup(flat, amp_px=0.55, sigma_disp=0.75, seed=99, frame_offset=0)
+    assert (warped_flat - flat).abs().max().item() < 1e-6
+
+    step = torch.full((4, 3, 64, 64), 0.25, dtype=torch.float32)
+    step[:, :, :, 32:] = 0.75
+    w_full = _apply_grain_edge_breakup(step, amp_px=0.55, sigma_disp=0.75, seed=99, frame_offset=0, constant_frame=False)
+    w_c1 = _apply_grain_edge_breakup(step[:2], amp_px=0.55, sigma_disp=0.75, seed=99, frame_offset=0, constant_frame=False)
+    w_c2 = _apply_grain_edge_breakup(step[2:], amp_px=0.55, sigma_disp=0.75, seed=99, frame_offset=2, constant_frame=False)
+    assert (w_full - torch.cat([w_c1, w_c2], dim=0)).abs().max().item() < 1e-6
+    # Edge columns must exhibit genuine spatial micro-displacement across rows (non-uniform along Y)
+    assert w_full[0, 1, :, 32].std().item() > 0.02
+    assert (w_full[0] - w_full[1]).abs().max().item() > 0.01
+
+    # Full pipeline with default Modern Cinema (Clean) (pre_mtf_blur=0.0):
+    # sharp 1px checkerboard drops monotonically across formats while 16px macro stripes retain strong contrast
+    yy, xx = torch.meshgrid(torch.arange(96), torch.arange(96), indexing="ij")
+    checker_1px = (0.30 + 0.40 * ((xx + yy) % 2)).to(dtype=torch.float32).view(1, 96, 96, 1).expand(1, 96, 96, 3).clone()
+    stripes_16px = (0.25 + 0.50 * ((xx // 16) % 2)).to(dtype=torch.float32).view(1, 96, 96, 1).expand(1, 96, 96, 3).clone()
+
+    def _luma_ptp(t: torch.Tensor) -> float:
+        c = t[0, 16:-16, 16:-16, :]
+        lum = 0.2126 * c[..., 0] + 0.7152 * c[..., 1] + 0.0722 * c[..., 2]
+        return float((lum.max() - lum.min()).item())
+
+    fmt_1px = {}
+    for fmt in ("65mm IMAX", "35mm 4-Perf", "Super 16mm", "Super 8"):
+        out_1px = run_film_pipeline_streaming(
+            checker_1px,
+            film_stock="Kodak Vision3 500T",
+            film_format=fmt,
+            optics_preset="Modern Cinema (Clean)",
+            match_stock_grain=True,
+            enable_grain=False,
+            quality="fast",
+            reference_frame_width=1920,
+            dither="Off",
+            backend="pytorch",
+        )
+        fmt_1px[fmt] = _luma_ptp(out_1px)
+
+    assert fmt_1px["65mm IMAX"] > fmt_1px["35mm 4-Perf"] > fmt_1px["Super 16mm"] > fmt_1px["Super 8"], (
+        f"Expected monotonic 1px MTF rolloff with smaller gauges: {fmt_1px}"
+    )
+    out_macro_35 = run_film_pipeline_streaming(
+        stripes_16px,
+        film_stock="Kodak Vision3 500T",
+        film_format="35mm 4-Perf",
+        optics_preset="Modern Cinema (Clean)",
+        match_stock_grain=True,
+        enable_grain=False,
+        quality="fast",
+        reference_frame_width=1920,
+        dither="Off",
+        backend="pytorch",
+    )
+    macro_contrast = _luma_ptp(out_macro_35)
+    assert macro_contrast > 0.35, f"35mm macro stripe contrast dropped too far (mushy defocus): {macro_contrast:.4f}"
+    assert fmt_1px["35mm 4-Perf"] < macro_contrast * 0.80, (
+        f"35mm 1px Nyquist not sufficiently tamed vs macro detail: 1px={fmt_1px['35mm 4-Perf']:.4f}, macro={macro_contrast:.4f}"
+    )
+
+
+def test_2d_hue_luma_response_zones_and_invariants():
+    """2D Hue×Luma matches 1D when rows are constant, splits shadow vs highlight response, and keeps grays invariant."""
+    from film_lab.color_srgb import apply_stock_hue_response, apply_stock_hue_response_params
+
+    # Constant 2D table == 1D vector
+    h1 = torch.tensor([0.05, -0.04, 0.12, -0.06, 0.08, -0.03], dtype=torch.float32)
+    s1 = torch.tensor([0.10, 0.05, -0.15, 0.20, -0.08, 0.12], dtype=torch.float32)
+    l1 = torch.tensor([0.02, -0.03, 0.04, -0.02, -0.05, 0.01], dtype=torch.float32)
+    h2 = h1.unsqueeze(1).expand(6, 3).contiguous()
+    s2 = s1.unsqueeze(1).expand(6, 3).contiguous()
+    l2 = l1.unsqueeze(1).expand(6, 3).contiguous()
+
+    torch.manual_seed(7)
+    patch = torch.rand((1, 3, 24, 24), dtype=torch.float32)
+    out_1d = apply_stock_hue_response_params(patch, h1, s1, l1)
+    out_2d = apply_stock_hue_response_params(patch, h2, s2, l2)
+    assert (out_1d - out_2d).abs().max().item() < 1e-6
+
+    # Distinct shadow vs highlight saturation on same hue (reddish patch at dark vs bright)
+    zero6 = torch.zeros((6, 3), dtype=torch.float32)
+    sat_split = torch.zeros((6, 3), dtype=torch.float32)
+    sat_split[0, 0] = -0.45  # desaturate dark reds
+    sat_split[0, 2] = +0.45  # boost bright reds
+    dark_red = torch.tensor([0.12, 0.03, 0.03], dtype=torch.float32).view(1, 3, 1, 1).expand(1, 3, 8, 8)
+    bright_red = torch.tensor([0.95, 0.62, 0.62], dtype=torch.float32).view(1, 3, 1, 1).expand(1, 3, 8, 8)
+
+    def _chroma(t: torch.Tensor) -> float:
+        return float((t[:, 0] - t[:, 1]).mean().item())
+
+    dr_out = apply_stock_hue_response_params(dark_red, zero6, sat_split, zero6)
+    br_out = apply_stock_hue_response_params(bright_red, zero6, sat_split, zero6)
+    assert _chroma(dr_out) < _chroma(dark_red) * 0.85
+    assert _chroma(br_out) > _chroma(bright_red) * 1.15
+
+    # Exact neutral-gray invariance across arbitrary 2D tables
+    grays = torch.linspace(0.02, 0.98, 24, dtype=torch.float32).view(1, 1, 24, 1).expand(1, 3, 24, 1).clone()
+    g_out = apply_stock_hue_response_params(grays, h2 * 3.0, sat_split, l2 * 2.0)
+    assert (g_out - grays).abs().max().item() < 1e-6
+
+    # Loaded 2D Cinema Look preserves neutral grays strictly
+    neo = FILM_STOCK_PRESETS["Cinema: Neo-Noir 1999"]
+    assert neo.hue_shift_luma is not None and len(neo.hue_shift_luma) == 6
+    assert (apply_stock_hue_response(grays, neo) - grays).abs().max().item() < 1e-6
+
+
+def test_external_json_preset_loader_and_cinema_looks(tmp_path):
+    """External JSON presets load safely, reject malformed/escaping entries, and differentiate Cinema Looks."""
+    import json
+    from film_lab.preset_loader import load_json_stock_presets
+    from film_lab.presets import BUILTIN_FILM_STOCK_PRESETS, EXTERNAL_STOCK_PRESETS
+
+    assert len(EXTERNAL_STOCK_PRESETS) >= 8
+    expected_looks = {
+        "Cinema: Neo-Noir 1999",
+        "Cinema: Hong Kong 2000",
+        "Cinema: Teal & Orange 2383",
+        "Cinema: Desert Amber 2049",
+        "Cinema: Nordic Winter",
+        "Cinema: Pastel Storybook",
+        "Cinema: Tokyo Neon Night",
+        "Cinema: Silver Noir (B&W)",
+    }
+    assert expected_looks.issubset(set(FILM_STOCK_PRESETS.keys()))
+
+    # Verify visual differentiation vs base Kodak Vision3 500T
+    scene = torch.rand((1, 48, 48, 3), dtype=torch.float32, generator=torch.Generator().manual_seed(12))
+    kw = dict(enable_grain=False, enable_lens_optics=False, enable_halation_gate=False, color_strength=1.0, dither="Off", backend="pytorch")
+    base_out = run_film_pipeline_streaming(scene, film_stock="Kodak Vision3 500T", **kw)
+    noir_out = run_film_pipeline_streaming(scene, film_stock="Cinema: Neo-Noir 1999", **kw)
+    assert (noir_out - base_out).abs().mean().item() * 255.0 > 4.0
+
+    # Custom user directory: 1 valid, 1 malformed JSON, 1 bad shape, 1 overwrite attempt, 1 escaping symlink
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"name": "Escaped Look", "extends": "Kodak Portra 400"}), encoding="utf-8")
+    (user_dir / "valid_look.json").write_text(
+        json.dumps(
+            {
+                "schema": "filmlab_look@1.0",
+                "name": "User: Test Amber",
+                "extends": "Kodak Portra 400",
+                "category": "User Looks",
+                "overrides": {
+                    "tone_contrast": 0.12,
+                    "sat_shift_luma": [[0.1, 0.2, 0.0]] * 6,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (user_dir / "broken.json").write_text("{not valid json", encoding="utf-8")
+    (user_dir / "bad_shape.json").write_text(
+        json.dumps({"name": "Bad Grid", "overrides": {"hue_shift_luma": [[0.0, 0.1]]}}),
+        encoding="utf-8",
+    )
+    (user_dir / "overwrite_builtin.json").write_text(
+        json.dumps({"name": "Kodak Vision3 500T", "extends": "Kodak Portra 400"}),
+        encoding="utf-8",
+    )
+    try:
+        (user_dir / "escape.json").symlink_to(outside)
+    except OSError:
+        pass
+
+    loaded = load_json_stock_presets(BUILTIN_FILM_STOCK_PRESETS, directories=[user_dir])
+    assert list(loaded.keys()) == ["User: Test Amber"]
+    assert loaded["User: Test Amber"].category == "User Looks"
+    assert loaded["User: Test Amber"].sat_shift_luma == ((0.1, 0.2, 0.0),) * 6

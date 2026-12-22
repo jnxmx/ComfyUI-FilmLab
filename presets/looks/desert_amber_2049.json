@@ -1,0 +1,40 @@
+{
+  "schema": "filmlab_look@1.0",
+  "name": "Cinema: Desert Amber 2049",
+  "extends": "Kodak Vision3 250D",
+  "category": "Cinema Looks",
+  "subtitle": "250D · Dust Ochre & Muted Cyan",
+  "description": "Sun-drenched futuristic amber desert grade: compressed cool channels, glowing ochre-gold highlights, soft warm shadow lift, and refined atmospheric rolloff.",
+  "overrides": {
+    "tone_contrast": 0.08,
+    "subtractive_sat": 0.08,
+    "black_lift": 0.0012,
+    "shadow_tint_rgb": [0.03, 0.01, -0.05],
+    "mid_tint_rgb": [0.07, 0.02, -0.08],
+    "highlight_tint_rgb": [0.09, 0.03, -0.10],
+    "hue_shift_luma": [
+      [ 0.04,  0.08,  0.10],
+      [-0.08, -0.06, -0.02],
+      [-0.18, -0.14, -0.08],
+      [-0.10, -0.08, -0.04],
+      [-0.16, -0.10, -0.04],
+      [-0.12, -0.08, -0.04]
+    ],
+    "sat_shift_luma": [
+      [ 0.06,  0.16,  0.08],
+      [ 0.14,  0.22,  0.10],
+      [-0.36, -0.30, -0.24],
+      [-0.42, -0.38, -0.30],
+      [-0.48, -0.44, -0.36],
+      [-0.22, -0.20, -0.18]
+    ],
+    "lum_shift_luma": [
+      [ 0.01,  0.02,  0.02],
+      [ 0.01,  0.02,  0.03],
+      [-0.02, -0.01,  0.00],
+      [-0.03, -0.02, -0.01],
+      [-0.04, -0.03, -0.01],
+      [-0.02, -0.01,  0.00]
+    ]
+  }
+}

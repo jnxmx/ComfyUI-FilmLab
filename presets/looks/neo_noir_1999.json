@@ -1,0 +1,40 @@
+{
+  "schema": "filmlab_look@1.0",
+  "name": "Cinema: Neo-Noir 1999",
+  "extends": "Kodak Vision3 500T",
+  "category": "Cinema Looks",
+  "subtitle": "500T · Sickly Green / Cool Shadow",
+  "description": "Late-90s cyberpunk negative grade with olive-green midtones, deep cool cyan shadows, restrained skin warmth, and crisp print contrast. Uses 2D Hue×Luma tables.",
+  "overrides": {
+    "subtractive_sat": 0.08,
+    "tone_contrast": 0.14,
+    "black_lift": 0.0005,
+    "shadow_tint_rgb": [-0.05, 0.06, -0.02],
+    "mid_tint_rgb": [-0.03, 0.05, -0.04],
+    "highlight_tint_rgb": [-0.01, 0.02, -0.03],
+    "hue_shift_luma": [
+      [-0.04, -0.02,  0.00],
+      [ 0.14,  0.10,  0.04],
+      [-0.12, -0.06, -0.02],
+      [-0.06, -0.04,  0.00],
+      [-0.10, -0.08, -0.04],
+      [ 0.04,  0.02,  0.00]
+    ],
+    "sat_shift_luma": [
+      [-0.22, -0.10, -0.05],
+      [-0.08, -0.04, -0.10],
+      [ 0.18,  0.22,  0.08],
+      [ 0.12,  0.08, -0.06],
+      [ 0.04, -0.08, -0.16],
+      [-0.18, -0.12, -0.08]
+    ],
+    "lum_shift_luma": [
+      [-0.02,  0.00,  0.01],
+      [-0.02,  0.00,  0.02],
+      [ 0.03,  0.02,  0.00],
+      [ 0.00, -0.01, -0.01],
+      [-0.04, -0.03,  0.00],
+      [-0.03, -0.02,  0.00]
+    ]
+  }
+}

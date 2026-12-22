@@ -1,5 +1,5 @@
 import { getApi } from "./runtime.js";
-import { PICKER_DEFS } from "./constants.js";
+import { PICKER_DEFS, STOCK_GRAIN_PRESETS } from "./constants.js";
 
 function getSourceKey(source) {
     if (!source) return "none";
@@ -65,7 +65,17 @@ export function createSegmentedEnumControl({ name, label, values, getValue, onCh
     return { element: row, sync };
 }
 
-export function createGalleryController({ containerEl, getActiveSource, buildPreviewParams, getWidgetValue, onSelectValue, onThumbResolved, onClose }) {
+export function createGalleryController({
+    containerEl,
+    getActiveSource,
+    buildPreviewParams,
+    getWidgetValue,
+    onSelectValue,
+    onThumbResolved,
+    onClose,
+    tooltipCtrl = null,
+    onPresetsReloaded = null,
+}) {
     const cache = new Map(); // key -> items[]
     let activeField = null;
     let activeAbort = null;
@@ -106,14 +116,72 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
     clearSearchBtn.textContent = "×";
     searchWrap.append(searchInp, clearSearchBtn);
 
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "fl-gallery-reload";
+    reloadBtn.textContent = "Reload JSON";
+    reloadBtn.style.display = "none";
+    reloadBtn.title = "Rescan presets/looks/ and presets/user/ for external JSON looks";
+    reloadBtn.addEventListener("click", async () => {
+        if (reloadBtn.disabled) return;
+        reloadBtn.disabled = true;
+        reloadBtn.textContent = "Reloading...";
+        try {
+            const resp = await getApi().fetchApi("/filmlab/reload_presets", { method: "POST" });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            const presets = data.presets || [];
+            if (Array.isArray(presets)) {
+                syncGrainPresetsFromList(presets);
+                if (onPresetsReloaded) onPresetsReloaded(presets);
+            }
+            for (const key of Array.from(cache.keys())) {
+                if (key.startsWith("film_stock|")) cache.delete(key);
+            }
+            if (activeField === "film_stock") {
+                countBadge.textContent = `${presets.length} options`;
+                const items = await fetchGallery("film_stock", 200);
+                if (items && activeField === "film_stock") {
+                    lastItems = items;
+                    renderItems(items);
+                }
+            }
+        } catch (err) {
+            bodyEl.textContent = "";
+            const errEl = document.createElement("div");
+            errEl.style.cssText = "padding:32px;color:#e07a7a;text-align:center;";
+            errEl.textContent = `Reload failed: ${err?.message || err}`;
+            bodyEl.appendChild(errEl);
+        } finally {
+            reloadBtn.disabled = false;
+            reloadBtn.textContent = "Reload JSON";
+        }
+    });
+
     const backBtn = document.createElement("button");
     backBtn.type = "button";
     backBtn.className = "fl-btn accent";
     backBtn.textContent = "Back to Canvas (Esc)";
     backBtn.addEventListener("click", () => close());
 
-    rightBar.append(searchWrap, backBtn);
+    rightBar.append(reloadBtn, searchWrap, backBtn);
     bar.append(titleWrap, rightBar);
+
+    function syncGrainPresetsFromList(items) {
+        for (const it of items) {
+            if (!it?.name) continue;
+            const g = it.grain || (typeof it.grain_radius === "number"
+                ? { grain_radius: it.grain_radius, grain_strength: it.grain_strength, grain_dev: it.grain_dev }
+                : null);
+            if (g && typeof g.grain_radius === "number") {
+                STOCK_GRAIN_PRESETS[it.name] = {
+                    grain_radius: g.grain_radius,
+                    grain_strength: g.grain_strength,
+                    grain_dev: g.grain_dev,
+                };
+            }
+        }
+    }
 
     const pillsBar = document.createElement("div");
     pillsBar.className = "fl-gallery-pills";
@@ -224,7 +292,16 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
                 meta.append(nameEl, subEl);
 
                 card.append(thumbWrap, meta);
+                if (tooltipCtrl && (item.description || item.subtitle)) {
+                    tooltipCtrl.attach(card, {
+                        title: item.name,
+                        badge: item.is_external ? "JSON" : (item.category || ""),
+                        summary: item.description || item.subtitle,
+                        tip: item.description && item.subtitle ? item.subtitle : "",
+                    });
+                }
                 card.addEventListener("click", () => {
+                    tooltipCtrl?.hide();
                     onSelectValue(activeField, item.name, item.data_url);
                     close();
                 });
@@ -269,6 +346,9 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
         const items = data.items || [];
+        if (field === "film_stock") {
+            syncGrainPresetsFromList(items);
+        }
         cache.set(key, items);
         if (cache.size > 24) {
             const oldestKey = cache.keys().next().value;
@@ -288,6 +368,7 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
         titleSpan.textContent = def.title;
         countBadge.textContent = def.count ? `${def.count} options` : "";
         cropBadge.style.display = def.isCrop ? "inline-block" : "none";
+        reloadBtn.style.display = field === "film_stock" ? "inline-flex" : "none";
         searchInp.value = "";
         clearSearchBtn.style.display = "none";
         searchWrap.style.display = def.searchable ? "flex" : "none";
@@ -317,6 +398,7 @@ export function createGalleryController({ containerEl, getActiveSource, buildPre
             const items = await fetchGallery(field, 200);
             if (!items || activeField !== field) return;
             lastItems = items;
+            countBadge.textContent = `${items.length} options`;
             const curVal = getWidgetValue(field);
             const activeItem = items.find((it) => it.name === curVal);
             if (activeItem && onThumbResolved) {

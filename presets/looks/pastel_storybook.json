@@ -1,0 +1,42 @@
+{
+  "schema": "filmlab_look@1.0",
+  "name": "Cinema: Pastel Storybook",
+  "extends": "Kodak Portra 400",
+  "category": "Cinema Looks",
+  "subtitle": "400 · Warm Cream & Mint Pastel",
+  "description": "Symmetrical sunlit storybook palette with creamy rose highlights, warm golden yellows, airy lifted midtones, and softened mint-aqua blues across lightness zones.",
+  "overrides": {
+    "tone_contrast": -0.12,
+    "subtractive_sat": 0.04,
+    "black_lift": 0.0018,
+    "shadow_tint_rgb": [0.03, 0.01, -0.02],
+    "mid_tint_rgb": [0.04, 0.02, -0.02],
+    "highlight_tint_rgb": [0.06, 0.02, -0.03],
+    "default_radius": 0.09,
+    "default_strength": 0.24,
+    "hue_shift_luma": [
+      [-0.08, -0.06, -0.04],
+      [-0.04, -0.02,  0.00],
+      [-0.08, -0.04,  0.00],
+      [-0.06, -0.04,  0.00],
+      [-0.12, -0.10, -0.06],
+      [-0.06, -0.04,  0.00]
+    ],
+    "sat_shift_luma": [
+      [-0.08,  0.10,  0.04],
+      [-0.06,  0.12,  0.08],
+      [-0.10, -0.06, -0.10],
+      [-0.06,  0.06, -0.04],
+      [-0.12, -0.08, -0.12],
+      [ 0.04,  0.12,  0.06]
+    ],
+    "lum_shift_luma": [
+      [ 0.02,  0.04,  0.03],
+      [ 0.02,  0.04,  0.03],
+      [ 0.01,  0.03,  0.02],
+      [ 0.02,  0.03,  0.02],
+      [ 0.02,  0.03,  0.02],
+      [ 0.02,  0.04,  0.02]
+    ]
+  }
+}

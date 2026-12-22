@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from .optics import _separable_gaussian_blur
+from .optics import _separable_erf_blur, _separable_gaussian_blur
 from .presets import FilmStockPreset
 
 
@@ -87,13 +87,15 @@ def apply_dir_couplers_and_adjacency(
     out = u
     push = min(max(float(push_pull), -2.0), 3.0)
 
-    # 1. Spatial Eberhard adjacency effect (amplifies with Push development)
+    # 1. Spatial Eberhard adjacency effect (bandpass mid-frequency Mackie lines; avoids 1px overshoot)
     eff_edge = stock.dir_edge_strength * e_s * max(0.7, 1.0 + 0.18 * push)
     if eff_edge > 1e-5:
         sigma_edge = min(max(stock.dir_diffusion_um * float(px_per_um), 0.6), 6.0)
+        sigma_fine = min(max(0.22 * sigma_edge, 0.34), 0.90)
+        fine_edge = _separable_erf_blur(u, sigma_fine)
         blur_edge = _separable_gaussian_blur(u, sigma_edge)
         activity = 4.0 * u * (1.0 - u)  # Peaks at 1.0 in midtones, 0 at base/shoulder saturation
-        out = out + eff_edge * activity * (u - blur_edge)
+        out = out + eff_edge * activity * (fine_edge - blur_edge)
 
     # 2. Interlayer DIR coupler chemical inhibition (color emulsions only)
     eff_inter = stock.dir_interlayer * d_s * max(0.5, 1.0 - 0.08 * push)

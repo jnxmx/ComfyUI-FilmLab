@@ -1,0 +1,20 @@
+{
+  "schema": "filmlab_look@1.0",
+  "name": "Cinema: Silver Noir (B&W)",
+  "extends": "Kodak 5222 Double-X (B&W)",
+  "category": "Cinema Looks",
+  "subtitle": "B&W Silver · High-Contrast Noir",
+  "description": "Classic 1950s crime-noir panchromatic silver render with deeper blacks, boosted midtone acutance, crisp specular highlights, and punchier Double-X silver granularity.",
+  "overrides": {
+    "bw": true,
+    "tone_contrast": 0.26,
+    "black_lift": 0.0,
+    "exposure_bias_ev": -0.06,
+    "dir_edge_strength": 0.28,
+    "hd_gamma": [0.80, 0.80, 0.80],
+    "hd_toe_slope": [1.08, 1.08, 1.08],
+    "default_radius": 0.14,
+    "default_strength": 0.36,
+    "default_dev": 0.30
+  }
+}

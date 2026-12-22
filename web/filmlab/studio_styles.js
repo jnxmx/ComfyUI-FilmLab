@@ -798,6 +798,88 @@ const CSS_TEXT = `
     background: #203850;
     color: #ffffff;
 }
+.fl-gallery-reload {
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border, #3a3d49);
+    background: var(--secondary, #262729);
+    color: #d6dbea;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.fl-gallery-reload:hover:not(:disabled) {
+    border-color: var(--primary-background, #4d89bf);
+    background: #1b2838;
+    color: #ffffff;
+}
+.fl-gallery-reload:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+.fl-tooltip {
+    position: fixed;
+    z-index: 20;
+    max-width: 280px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid #353b4f;
+    background: rgba(16, 18, 25, 0.96);
+    backdrop-filter: blur(10px);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    color: #e6e9f2;
+    font-family: var(--font-inter, Inter, system-ui, -apple-system, sans-serif);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(3px);
+    transition: opacity 110ms ease, transform 110ms ease;
+}
+.fl-tooltip.visible {
+    opacity: 1;
+    transform: translateY(0);
+}
+.fl-tooltip-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+.fl-tooltip-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #ffffff;
+}
+.fl-tooltip-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #232a3c;
+    border: 1px solid #38425e;
+    color: #8cc2f2;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+}
+.fl-tooltip-body {
+    font-size: 10.8px;
+    line-height: 1.4;
+    color: #c5cbd9;
+}
+.fl-tooltip-tip {
+    margin-top: 5px;
+    padding-top: 4px;
+    border-top: 1px solid #262b3a;
+    font-size: 10px;
+    line-height: 1.35;
+    color: #9bb1cc;
+}
 `;
 
 export function ensureStudioStyles() {

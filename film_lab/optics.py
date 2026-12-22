@@ -352,6 +352,64 @@ def _separable_gaussian_blur(
     return _separable_gaussian_blur_aniso(x_bchw, sigma, sigma, keep_dtype=keep_dtype)
 
 
+@lru_cache(maxsize=128)
+def _cached_erf_1d(
+    radius: int,
+    sigma_q: float,
+    device_type: str,
+    device_index: int,
+    dtype_str: str = "float32",
+) -> torch.Tensor:
+    """Pixel-integrated Gaussian PSF kernel via erf(x +/- 0.5)."""
+    device = torch.device(device_type, device_index) if device_type == "cuda" else torch.device(device_type)
+    dtype = torch.float16 if dtype_str == "float16" else torch.float32
+    coords = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)
+    inv = 1.0 / (math.sqrt(2.0) * max(sigma_q, 1e-4))
+    kernel_1d = 0.5 * (torch.erf((coords + 0.5) * inv) - torch.erf((coords - 0.5) * inv))
+    return (kernel_1d / kernel_1d.sum().clamp(min=1e-8)).to(dtype=dtype)
+
+
+def _separable_erf_blur_aniso(
+    x_bchw: torch.Tensor,
+    sigma_x: float,
+    sigma_y: float,
+    keep_dtype: bool = False,
+) -> torch.Tensor:
+    sx = float(sigma_x)
+    sy = float(sigma_y)
+    if sx <= 0.08 and sy <= 0.08:
+        return x_bchw
+    _, c, h, w = x_bchw.shape
+    compute_dtype = torch.float16 if x_bchw.device.type == "cuda" else torch.float32
+    dtype_str = "float16" if compute_dtype == torch.float16 else "float32"
+    dev_idx = x_bchw.device.index if x_bchw.device.index is not None else 0
+
+    y = x_bchw.to(dtype=compute_dtype)
+    if sx > 0.08 and w >= 2:
+        rx = max(1, min(12, w - 1, int(math.ceil(2.8 * sx + 0.5))))
+        kx = _cached_erf_1d(rx, round(sx, 4), x_bchw.device.type, dev_idx, dtype_str)
+        k_h = kx.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+        y = F.pad(y, (rx, rx, 0, 0), mode="reflect")
+        y = F.conv2d(y, k_h, groups=c)
+
+    if sy > 0.08 and h >= 2:
+        ry = max(1, min(12, h - 1, int(math.ceil(2.8 * sy + 0.5))))
+        ky = _cached_erf_1d(ry, round(sy, 4), x_bchw.device.type, dev_idx, dtype_str)
+        k_v = ky.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+        y = F.pad(y, (0, 0, ry, ry), mode="reflect")
+        y = F.conv2d(y, k_v, groups=c)
+
+    return y if keep_dtype else y.to(dtype=torch.float32)
+
+
+def _separable_erf_blur(
+    x_bchw: torch.Tensor,
+    sigma: float,
+    keep_dtype: bool = False,
+) -> torch.Tensor:
+    return _separable_erf_blur_aniso(x_bchw, sigma, sigma, keep_dtype=keep_dtype)
+
+
 def apply_pre_mtf(x_bchw: torch.Tensor, blur_sigma: float) -> torch.Tensor:
     """Soften digital/AI sharpness before exposing the simulated emulsion."""
     if blur_sigma <= 1e-4:
@@ -415,31 +473,50 @@ def apply_frieser_turbidity(
 
     compute_dtype = torch.float16 if linear_bchw.device.type == "cuda" else torch.float32
     x_c = linear_bchw.to(dtype=compute_dtype)
-    halo = torch.zeros_like(x_c)
     max_rx_allowed = min(12, w - 1)
     max_ry_allowed = min(12, h - 1)
 
-    def _build_rgb_kernel(sigmas_rgb: list[float], max_r: int) -> torch.Tensor:
+    def _build_rgb_erf_kernel(sigmas_rgb: list[float], max_r: int) -> torch.Tensor:
         coords = torch.arange(-max_r, max_r + 1, device=linear_bchw.device, dtype=torch.float32)
         rows = []
         for ci in range(3):
             sig = sigmas_rgb[ci]
-            if sig <= 0.05:
+            if sig <= 0.08:
                 row = torch.zeros_like(coords)
                 row[max_r] = 1.0
             else:
-                row = torch.exp(-0.5 * (coords / sig) ** 2)
+                inv = 1.0 / (math.sqrt(2.0) * sig)
+                row = 0.5 * (torch.erf((coords + 0.5) * inv) - torch.erf((coords - 0.5) * inv))
                 row = row / row.sum().clamp(min=1e-8)
             rows.append(row)
         return torch.stack(rows, dim=0).to(dtype=compute_dtype)
 
+    # Physical finite-aperture emulsion core PSF (eliminates artificial 1px Nyquist digital spike
+    # while scaling with film format px_per_um, layer depth R>G>B, and anamorphic squeeze).
+    s_core = min(s, 2.5) ** 0.75
+    core_um = [math.sqrt(2.8 * 2.8 + (0.52 * float(turbidity_um[ci])) ** 2) * s_core for ci in range(3)]
+    core_sy = [min(core_um[ci] * float(px_per_um), 8.0) for ci in range(3)]
+    core_sx = [min(core_sy[ci] * sq, 10.0) for ci in range(3)]
+    if max(core_sx) > 0.08 or max(core_sy) > 0.08:
+        c_rx = max(1, min(max_rx_allowed, int(math.ceil(2.8 * max(core_sx) + 0.5))))
+        c_ry = max(1, min(max_ry_allowed, int(math.ceil(2.8 * max(core_sy) + 0.5))))
+        kc_h = _build_rgb_erf_kernel(core_sx, c_rx).view(3, 1, 1, -1)
+        kc_v = _build_rgb_erf_kernel(core_sy, c_ry).view(3, 1, -1, 1)
+        core_c = F.pad(x_c, (c_rx, c_rx, 0, 0), mode="reflect")
+        core_c = F.conv2d(core_c, kc_h, groups=3)
+        core_c = F.pad(core_c, (0, 0, c_ry, c_ry), mode="reflect")
+        core_c = F.conv2d(core_c, kc_v, groups=3)
+    else:
+        core_c = x_c
+
+    halo = torch.zeros_like(x_c)
     for mult, wt in zip(scale_mults, scale_wts):
         sigmas_y = [min(max(ell_pxs[ci] * mult, 0.35), 14.0) if w_scats[ci] > 1e-6 else 0.0 for ci in range(3)]
         sigmas_x = [min(max(ell_pxs[ci] * mult * sq, 0.35), 14.0) if w_scats[ci] > 1e-6 else 0.0 for ci in range(3)]
-        max_rx = max(1, min(max_rx_allowed, int(math.ceil(2.8 * max(sigmas_x)))))
-        max_ry = max(1, min(max_ry_allowed, int(math.ceil(2.8 * max(sigmas_y)))))
-        k_h = _build_rgb_kernel(sigmas_x, max_rx).view(3, 1, 1, -1)
-        k_v = _build_rgb_kernel(sigmas_y, max_ry).view(3, 1, -1, 1)
+        max_rx = max(1, min(max_rx_allowed, int(math.ceil(2.8 * max(sigmas_x) + 0.5))))
+        max_ry = max(1, min(max_ry_allowed, int(math.ceil(2.8 * max(sigmas_y) + 0.5))))
+        k_h = _build_rgb_erf_kernel(sigmas_x, max_rx).view(3, 1, 1, -1)
+        k_v = _build_rgb_erf_kernel(sigmas_y, max_ry).view(3, 1, -1, 1)
         y = F.pad(x_c, (max_rx, max_rx, 0, 0), mode="reflect")
         y = F.conv2d(y, k_h, groups=3)
         y = F.pad(y, (0, 0, max_ry, max_ry), mode="reflect")
@@ -447,7 +524,7 @@ def apply_frieser_turbidity(
         halo = halo + wt * y
 
     w_t = linear_bchw.new_tensor(w_scats, dtype=compute_dtype).view(1, 3, 1, 1)
-    return ((1.0 - w_t) * x_c + w_t * halo).to(dtype=torch.float32).clamp(min=0.0)
+    return ((1.0 - w_t) * core_c + w_t * halo).to(dtype=torch.float32).clamp(min=0.0)
 
 
 def _multi_scale_scatter(src: torch.Tensor, radius: float, anamorphic_squeeze: float = 1.0) -> torch.Tensor:
@@ -847,6 +924,43 @@ def apply_callier_contrast(
     coarse = _separable_gaussian_blur(u, 1.65)
     mid_weight = 4.0 * u * (1.0 - u)
     return (u + mid_weight * (0.78 * q * (fine - coarse) + 0.45 * (q * q) * (coarse - 0.5))).clamp(0.0, 1.0)
+
+
+def compute_readout_mtf_rms_comp(
+    sigma_px: float,
+    anamorphic_squeeze: float = 1.0,
+    rho_lag1: float = 0.42,
+) -> float:
+    """Wiener-Khinchin inverse RMS factor so shared scanner aperture preserves calibrated Selwyn grain RMS."""
+    sig = float(sigma_px)
+    if sig <= 0.08:
+        return 1.0
+    sq = max(float(anamorphic_squeeze), 1.0)
+    sig_y = min(sig, 0.75)
+    sig_x = min(sig_y * (sq ** 0.35), 0.90)
+
+    def _var_1d(s_axis: float) -> float:
+        r = max(1, min(12, int(math.ceil(2.8 * s_axis + 0.5))))
+        k = _cached_erf_1d(r, round(s_axis, 4), "cpu", 0, "float32")
+        return float((k * k).sum().item()) + float(rho_lag1) * float((k[:-1] * k[1:]).sum().item())
+
+    rms_2d = math.sqrt(max(_var_1d(sig_x) * _var_1d(sig_y), 0.20))
+    return min(1.0 / rms_2d, 1.45)
+
+
+def apply_scanner_readout_mtf(
+    x_bchw: torch.Tensor,
+    sigma_px: float,
+    anamorphic_squeeze: float = 1.0,
+) -> torch.Tensor:
+    """Shared optical aperture PSF of scanner/enlarger reading film detail and grain together."""
+    sig = float(sigma_px)
+    if sig <= 0.08:
+        return x_bchw
+    sq = max(float(anamorphic_squeeze), 1.0)
+    sig_y = min(sig, 0.75)
+    sig_x = min(sig_y * (sq ** 0.35), 0.90)
+    return _separable_erf_blur_aniso(x_bchw, sig_x, sig_y).clamp(min=0.0)
 
 
 def apply_scanner_acutance(

@@ -612,9 +612,10 @@ def test_print_media_hdr_headroom_monotonic():
 
 
 def test_js_stock_grain_presets_match_python_presets():
-    """JS STOCK_GRAIN_PRESETS in web/filmlab/constants.js must match Python FILM_STOCK_PRESETS defaults."""
+    """JS STOCK_GRAIN_PRESETS in web/filmlab/constants.js must match Python BUILTIN_FILM_STOCK_PRESETS defaults."""
     import re
     from pathlib import Path
+    from film_lab.presets import BUILTIN_FILM_STOCK_PRESETS
 
     js_path = Path(__file__).resolve().parent.parent / "web" / "filmlab" / "constants.js"
     js_text = js_path.read_text(encoding="utf-8")
@@ -629,8 +630,8 @@ def test_js_stock_grain_presets_match_python_presets():
         if mm:
             js_grain[mm.group(1)] = (float(mm.group(2)), float(mm.group(3)), float(mm.group(4)))
 
-    assert set(js_grain.keys()) == set(FILM_STOCK_PRESETS.keys())
-    for name, st in FILM_STOCK_PRESETS.items():
+    assert set(js_grain.keys()) == set(BUILTIN_FILM_STOCK_PRESETS.keys())
+    for name, st in BUILTIN_FILM_STOCK_PRESETS.items():
         jr, js_s, jd = js_grain[name]
         assert abs(jr - st.default_radius) < 1e-6, f"{name} grain_radius mismatch"
         assert abs(js_s - st.default_strength) < 1e-6, f"{name} grain_strength mismatch"

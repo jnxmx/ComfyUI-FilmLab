@@ -82,6 +82,14 @@ class FilmStockPreset:
     lum_shift_6: Tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     tone_contrast: float = 0.0
     dmax_tint_rgb: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Optional 2D Hue × Luma tables (6 hue sectors × L perceptual lightness nodes, L >= 2)
+    hue_shift_luma: Optional[Tuple[Tuple[float, ...], ...]] = None
+    sat_shift_luma: Optional[Tuple[Tuple[float, ...], ...]] = None
+    lum_shift_luma: Optional[Tuple[Tuple[float, ...], ...]] = None
+    category: Optional[str] = None
+    subtitle: Optional[str] = None
+    description: str = ""
+    source_file: Optional[str] = None
 
     @property
     def halation_strength(self) -> float:
@@ -139,7 +147,7 @@ QUALITY_PRESETS: Dict[str, QualityPreset] = {
     "draft": QualityPreset(name="draft", n_samples=8, filter_override=0.0),
 }
 
-FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
+BUILTIN_FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
     "Clean (Grain Only)": FilmStockPreset(
         name="Clean (Grain Only)",
         bw=False,
@@ -1127,10 +1135,47 @@ FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = {
 }
 
 
+def reload_stock_presets(directories=None) -> Dict[str, FilmStockPreset]:
+    """Reload external JSON look presets in-place while preserving FILM_STOCK_PRESETS dict identity."""
+    from .preset_loader import load_json_stock_presets
+
+    loaded = load_json_stock_presets(BUILTIN_FILM_STOCK_PRESETS, directories=directories)
+    EXTERNAL_STOCK_PRESETS.clear()
+    EXTERNAL_STOCK_PRESETS.update(loaded)
+    FILM_STOCK_PRESETS.clear()
+    FILM_STOCK_PRESETS.update(BUILTIN_FILM_STOCK_PRESETS)
+    FILM_STOCK_PRESETS.update(EXTERNAL_STOCK_PRESETS)
+    return EXTERNAL_STOCK_PRESETS
+
+
+def list_stock_presets_metadata() -> list[Dict[str, object]]:
+    """Return lightweight metadata for built-in stocks and loaded external JSON looks."""
+    out = []
+    for name, st in FILM_STOCK_PRESETS.items():
+        out.append(
+            {
+                "name": name,
+                "category": st.category or "",
+                "subtitle": st.subtitle or "",
+                "description": st.description or "",
+                "is_external": bool(st.source_file),
+                "grain_radius": float(st.default_radius),
+                "grain_strength": float(st.default_strength),
+                "grain_dev": float(st.default_dev),
+            }
+        )
+    return out
+
+
 def get_stock_grain_defaults(film_stock: str) -> Tuple[float, float, float]:
     """Return calibrated (grain_radius, grain_strength, grain_dev) for a film stock."""
-    st = FILM_STOCK_PRESETS.get(film_stock, FILM_STOCK_PRESETS["Clean (Grain Only)"])
+    st = FILM_STOCK_PRESETS.get(film_stock, BUILTIN_FILM_STOCK_PRESETS["Clean (Grain Only)"])
     return (float(st.default_radius), float(st.default_strength), float(st.default_dev))
+
+
+EXTERNAL_STOCK_PRESETS: Dict[str, FilmStockPreset] = {}
+FILM_STOCK_PRESETS: Dict[str, FilmStockPreset] = dict(BUILTIN_FILM_STOCK_PRESETS)
+reload_stock_presets()
 
 
 def resolve_grain_radius(

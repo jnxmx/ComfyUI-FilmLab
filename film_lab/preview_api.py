@@ -31,7 +31,13 @@ from .color_srgb import (
 )
 from .dispatch import render_stochastic_grain, run_film_pipeline_streaming
 from .optics import LENS_DIFFUSION_FILTERS, OPTICS_PRESET_NAMES, OPTICS_PRESETS, apply_halation_and_bloom, apply_pre_mtf
-from .presets import FILM_FORMATS, FILM_STOCK_PRESETS, GRAIN_MODES
+from .presets import (
+    FILM_FORMATS,
+    FILM_STOCK_PRESETS,
+    GRAIN_MODES,
+    list_stock_presets_metadata,
+    reload_stock_presets,
+)
 from .spectral import ILLUMINANT_FILTERS, READOUT_MODES
 
 logger = logging.getLogger("ComfyUI-FilmLab")
@@ -121,6 +127,9 @@ def _resolve_optics_kwargs(p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _stock_category(stock_name: str, stock: Any) -> str:
+    custom_cat = getattr(stock, "category", None)
+    if isinstance(custom_cat, str) and custom_cat.strip():
+        return custom_cat.strip()
     if getattr(stock, "bw", False):
         return "B&W"
     if getattr(stock, "is_reversal", False):
@@ -133,6 +142,9 @@ def _stock_category(stock_name: str, stock: Any) -> str:
 
 
 def _stock_subtitle(stock_name: str, stock: Any) -> str:
+    custom_sub = getattr(stock, "subtitle", None)
+    if isinstance(custom_sub, str) and custom_sub.strip():
+        return custom_sub.strip()
     if stock_name == "Clean (Grain Only)":
         return "Identity Color · Grain Only"
     if getattr(stock, "bw", False):
@@ -344,6 +356,13 @@ def render_stock_gallery(
         )
         item["bw"] = bool(stock.bw)
         item["is_reversal"] = bool(stock.is_reversal)
+        item["description"] = str(getattr(stock, "description", "") or "")
+        item["is_external"] = bool(getattr(stock, "source_file", None))
+        item["grain"] = {
+            "grain_radius": float(stock.default_radius),
+            "grain_strength": float(stock.default_strength),
+            "grain_dev": float(stock.default_dev),
+        }
         results.append(item)
     return results
 
@@ -1140,9 +1159,38 @@ def register_preview_routes() -> None:
                 logger.debug("Option gallery request failed: %s", exc)
                 return web.json_response({"error": str(exc)}, status=400)
 
+        @server.PromptServer.instance.routes.get("/filmlab/presets")
+        async def film_lab_list_presets_handler(request):
+            try:
+                presets = list_stock_presets_metadata()
+                return web.json_response(
+                    {"presets": presets, "count": len(presets)},
+                    headers={"Cache-Control": "no-store"},
+                )
+            except Exception as exc:
+                logger.debug("List presets failed: %s", exc)
+                return web.json_response({"error": str(exc)}, status=500)
+
+        @server.PromptServer.instance.routes.post("/filmlab/reload_presets")
+        async def film_lab_reload_presets_handler(request):
+            try:
+                def _work():
+                    with _GPU_RENDER_LOCK:
+                        reload_stock_presets()
+                        return list_stock_presets_metadata()
+
+                presets = await asyncio.to_thread(_work)
+                return web.json_response(
+                    {"presets": presets, "count": len(presets)},
+                    headers={"Cache-Control": "no-store"},
+                )
+            except Exception as exc:
+                logger.debug("Reload presets failed: %s", exc)
+                return web.json_response({"error": str(exc)}, status=500)
+
         _ROUTES_REGISTERED = True
         logger.info(
-            "Registered ComfyUI live preview routes /filmlab/preview, /filmlab/stock_gallery, and /filmlab/option_gallery"
+            "Registered ComfyUI live preview routes /filmlab/preview, /filmlab/stock_gallery, /filmlab/option_gallery, /filmlab/presets, and /filmlab/reload_presets"
         )
     except Exception:
         pass

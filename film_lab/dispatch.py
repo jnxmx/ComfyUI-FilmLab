@@ -35,6 +35,7 @@ from .grain_reference import compute_cell_size, film_lab_grain_forward_pytorch
 from .grain_triton import HAS_TRITON, film_lab_grain_forward_triton
 from .optics import (
     OPTICS_PRESETS,
+    _separable_erf_blur,
     _separable_gaussian_blur,
     apply_anamorphic_flare,
     apply_callier_contrast,
@@ -50,7 +51,9 @@ from .optics import (
     apply_lens_vignette,
     apply_pre_mtf,
     apply_scanner_acutance,
+    apply_scanner_readout_mtf,
     apply_veiling_glare,
+    compute_readout_mtf_rms_comp,
     parse_anamorphic_squeeze,
 )
 from .presets import (
@@ -275,6 +278,63 @@ def _run_grain_plane_kernel(
     )
 
 
+def _apply_grain_edge_breakup(
+    x_bchw: torch.Tensor,
+    amp_px: float,
+    sigma_disp: float,
+    seed: int = 12345,
+    frame_offset: int = 0,
+    constant_frame: bool = False,
+) -> torch.Tensor:
+    """Micro-displace crisp digital edges on the exact dye-cloud spatial scale (zero drift on flat areas)."""
+    amp = max(float(amp_px), 0.0)
+    if amp <= 1e-4:
+        return x_bchw
+    b, _, h, w = x_bchw.shape
+    if h < 4 or w < 4:
+        return x_bchw
+
+    dev = x_bchw.device
+    mask32 = 0xFFFFFFFF
+    xs = torch.arange(w, device=dev, dtype=torch.int64).view(1, 1, w)
+    ys = torch.arange(h, device=dev, dtype=torch.int64).view(1, h, 1)
+    ts = torch.arange(b, device=dev, dtype=torch.int64)
+    if constant_frame:
+        ts = ts.zero_()
+    else:
+        ts = ts + int(frame_offset)
+    t_term = (ts.view(b, 1, 1) * 0x45D9F3B) & mask32
+    s_term = (int(seed) * 0x27D4EB2F) & mask32
+    base_h = ((xs * 0x517CC1B7 + ys * 0x3C6EF35F + t_term + s_term) & mask32)
+
+    def _hash_plane(salt: int) -> torch.Tensor:
+        z = (base_h ^ int(salt)) & mask32
+        z = (z ^ (z >> 16)) & mask32
+        z = (z * 0x7FEB352D) & mask32
+        z = (z ^ (z >> 15)) & mask32
+        z = (z * 0x7A6D4E59) & mask32
+        z = (z ^ (z >> 16)) & mask32
+        return ((z >> 8) & 0xFFFFFF).to(dtype=torch.float32) * (1.0 / 8388607.5) - 1.0
+
+    noise = torch.stack([_hash_plane(0x13579BDF), _hash_plane(0x2468ACE1)], dim=1)
+    sig = max(float(sigma_disp), 0.35)
+    disp = _separable_gaussian_blur(noise, sig)
+
+    r = max(1, min(12, int(math.ceil(2.8 * sig))))
+    coords = torch.arange(-r, r + 1, device=dev, dtype=torch.float32)
+    k = torch.exp(-0.5 * (coords / sig) ** 2)
+    k = k / k.sum().clamp(min=1e-8)
+    expected_std = (1.0 / math.sqrt(3.0)) * float((k * k).sum().item())
+    disp = (disp / max(expected_std, 1e-4)).clamp(-2.5, 2.5)
+
+    gx_base = torch.linspace(-1.0, 1.0, w, device=dev, dtype=torch.float32).view(1, 1, w)
+    gy_base = torch.linspace(-1.0, 1.0, h, device=dev, dtype=torch.float32).view(1, h, 1)
+    wx = gx_base + disp[:, 0] * (amp * 2.0 / max(float(w - 1), 1.0))
+    wy = gy_base + disp[:, 1] * (amp * 2.0 / max(float(h - 1), 1.0))
+    grid = torch.stack([wx, wy], dim=-1)
+    return F.grid_sample(x_bchw, grid, mode="bilinear", padding_mode="border", align_corners=True).clamp(min=0.0)
+
+
 def render_stochastic_grain(
     linear_bchw: torch.Tensor,
     grain_radius: float = 0.13,
@@ -379,10 +439,10 @@ def render_stochastic_grain(
             cloud_kappa=cloud_kappa,
         )
         if eff_sigma > 1e-4:
-            # Continuous optical scanner aperture PSF suppresses 1px QMC Nyquist white noise
-            # and gently scales dye-cloud cluster size when moving up to 16mm / Super 8 gauges.
-            sigma_recon = min(0.62 * eff_sigma + 0.35 * max(eff_rad - 0.14, 0.0), 1.15)
-            sigma_comp = min(sigma_recon, 0.65)
+            # Continuous QMC anti-aliasing PSF with Selwyn variance preservation;
+            # Stage 7 shared scanner aperture brings image detail and grain into the same focus plane.
+            sigma_recon = min(0.52 * eff_sigma + 0.32 * max(eff_rad - 0.14, 0.0), 1.05)
+            sigma_comp = min(sigma_recon, 0.58)
             d_lum_s = _separable_gaussian_blur(carrier_g - carrier, sigma_recon) * math.sqrt(
                 1.0 + 3.2 * sigma_comp * sigma_comp
             )
@@ -494,10 +554,17 @@ def render_stochastic_grain(
         hi_env = (1.0 - 0.85 * (u_base.clamp(0.0, 1.0) ** 3)).clamp(min=0.20)
         grain_delta = grain_delta * toe_env * hi_env
 
-    grained_full = (u_base + grain_delta).clamp(min=0.0) + specular_excess
-    if strength < 1.0 - 1e-6:
-        return linear_bchw + strength * (grained_full - linear_bchw)
-    return grained_full
+    amp_px = min((0.18 + 0.65 * eff_rad) * fmt_spec.grain_strength_mult * (strength ** 0.70), 0.85)
+    sigma_disp = min(max(0.45, 0.55 * eff_sigma + 0.40 * eff_rad), 1.25)
+    base_warped = _apply_grain_edge_breakup(
+        linear_bchw,
+        amp_px=amp_px,
+        sigma_disp=sigma_disp,
+        seed=seed,
+        frame_offset=frame_offset,
+        constant_frame=constant_frame,
+    )
+    return (base_warped + strength * grain_delta).clamp(min=0.0)
 
 
 def _get_compute_device(input_device: torch.device) -> torch.device:
@@ -651,11 +718,36 @@ def run_film_pipeline_streaming(
     # Therefore `px_per_um` and `res_scale = ref_w / 1920.0` are exact in Run, FIT, and 1:1 CROP!
     res_scale = max(float(ref_w) / 1920.0, 0.1)
     eff_squeeze = parse_anamorphic_squeeze(anamorphic_squeeze) if eff_lens_optics else 1.0
+    q_preset_pipe = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["balanced"])
+    eff_grain_sigma = (
+        float(q_preset_pipe.filter_override)
+        if q_preset_pipe.filter_override is not None
+        else float(sigma_filter)
+    )
 
     use_physical_color = (
         enable_film_color
         and float(color_strength) > 1e-6
         and stock.name != "Clean (Grain Only)"
+    )
+    pipe_has_grain = enable_grain and float(grain_strength) > 1e-6
+    turb_sig = (
+        0.30 * (min(float(turbidity_strength), 1.5) ** 0.5)
+        if (enable_halation_gate and float(turbidity_strength) > 1e-5)
+        else 0.0
+    )
+    grain_sig = (
+        0.36
+        * min(eff_grain_sigma / 0.65, 1.3)
+        * min(1.0, (float(grain_strength) / 0.22) ** 0.5)
+        if (pipe_has_grain and eff_grain_sigma > 1e-4)
+        else 0.0
+    )
+    sigma_readout = min(max(turb_sig, grain_sig), 0.48)
+    if use_physical_color and is_print_readout(readout_mode):
+        sigma_readout *= 0.75
+    readout_grain_comp = compute_readout_mtf_rms_comp(
+        sigma_readout, anamorphic_squeeze=eff_squeeze
     )
     eff_grain_mode = "luminance" if (use_physical_color and stock.bw) else grain_mode
     eff_dye_mult = stock.dye_channel_mult if use_physical_color else (1.0, 1.0, 1.0)
@@ -894,10 +986,29 @@ def run_film_pipeline_streaming(
                             u_dens_clean = apply_callier_contrast(u_dens_clean, eff_callier)
                             u_dens_grained = u_dens_clean
 
-                    # Optical printer lens MTF mildly softens coarse negative grain before printing
-                    if is_print_medium and has_grain:
-                        m_sigma = min(max(0.32 * max(res_scale, 0.5), 0.25), 0.85)
-                        u_dens_grained = 0.72 * u_dens_grained + 0.28 * _separable_gaussian_blur(u_dens_grained, m_sigma)
+                    def _apply_paired_or_split(
+                        fn: Callable[[torch.Tensor], torch.Tensor],
+                        first: torch.Tensor,
+                        second: torch.Tensor,
+                        max_elems: int = 16_000_000,
+                    ) -> Tuple[torch.Tensor, torch.Tensor]:
+                        """Batch two tensors to amortize kernel overhead while bounding 4K VRAM peak."""
+                        if first.numel() <= max_elems:
+                            return fn(torch.cat([first, second], dim=0)).chunk(2, dim=0)
+                        return fn(first), fn(second)
+
+                    # Optical printer lens MTF integrates negative detail and grain into one optical plane
+                    if is_print_medium and (has_grain or (enable_halation_gate and float(turbidity_strength) > 1e-5)):
+                        printer_sigma = min(max(0.38 * max(res_scale, 0.65), 0.30), 0.72)
+                        if has_grain:
+                            u_dens_clean, u_dens_grained = _apply_paired_or_split(
+                                lambda dens: _separable_erf_blur(dens, printer_sigma).clamp(0.0, 1.0),
+                                u_dens_clean,
+                                u_dens_grained,
+                            )
+                        else:
+                            u_dens_clean = _separable_erf_blur(u_dens_clean, printer_sigma).clamp(0.0, 1.0)
+                            u_dens_grained = u_dens_clean
 
                     p_lights = (
                         float(printer_red),
@@ -916,17 +1027,6 @@ def run_film_pipeline_streaming(
                         y = apply_stock_hue_response(y, stock)
                         y = apply_stock_zonal_tint(y, stock, black_lift_offset=black_lift_offset)
                         return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
-
-                    def _apply_paired_or_split(
-                        fn: Callable[[torch.Tensor], torch.Tensor],
-                        first: torch.Tensor,
-                        second: torch.Tensor,
-                        max_elems: int = 16_000_000,
-                    ) -> Tuple[torch.Tensor, torch.Tensor]:
-                        """Batch two tensors to amortize kernel overhead while bounding 4K VRAM peak."""
-                        if first.numel() <= max_elems:
-                            return fn(torch.cat([first, second], dim=0)).chunk(2, dim=0)
-                        return fn(first), fn(second)
 
                     if has_grain:
                         y_clean_lut, y_grain_lut = _apply_paired_or_split(
@@ -1021,9 +1121,9 @@ def run_film_pipeline_streaming(
                         s_base = _to_perceptual(x_base)
                         s_film = _to_perceptual(x_film_clean)
                         x_graded = _from_perceptual(s_base + float(color_strength) * (s_film - s_base))
-                        x = (x_graded + grain_delta).clamp(min=0.0)
+                        x = (x_graded + grain_delta * readout_grain_comp).clamp(min=0.0)
                     else:
-                        x = (x_film_clean + grain_delta).clamp(min=0.0)
+                        x = (x_film_clean + grain_delta * readout_grain_comp).clamp(min=0.0)
                 else:
                     if enable_film_color and abs(float(exposure_ev)) > 1e-5:
                         x = (x * (2.0 ** float(exposure_ev))).clamp(min=0.0)
@@ -1052,6 +1152,8 @@ def run_film_pipeline_streaming(
                                 sublayer_rolloff=True,
                                 anamorphic_squeeze=eff_squeeze,
                             )
+                            if readout_grain_comp > 1.001:
+                                u_hdr_g = (u_hdr + (u_hdr_g - u_hdr) * readout_grain_comp).clamp(min=0.0)
                             x = torch.expm1(u_hdr_g.clamp(min=0.0) * log_hdr_scale)
                         else:
                             # Render Clean/color-disabled grain in perceptual sRGB density space so
@@ -1079,8 +1181,12 @@ def run_film_pipeline_streaming(
                                 sublayer_rolloff=True,
                                 anamorphic_squeeze=eff_squeeze,
                             )
+                            if readout_grain_comp > 1.001:
+                                u_sdr_g = (x_sdr + (u_sdr_g - x_sdr) * readout_grain_comp).clamp(0.0, 1.0)
                             x = to_linear(u_sdr_g.clamp(0.0, 1.0), "sRGB") + spec_ex
-                # Stage 7: Film Damage (Dust/Lint/Scratches), Scanner Acutance, Gate Overscan & Output Encode
+                # Stage 7: Shared Scanner Readout MTF, Film Damage, Scanner Acutance, Gate Overscan & Output Encode
+                if sigma_readout > 0.08:
+                    x = apply_scanner_readout_mtf(x, sigma_readout, anamorphic_squeeze=eff_squeeze)
                 if enable_halation_gate and float(film_damage) > 1e-5:
                     x = apply_film_damage(x, film_damage, px_per_um=px_per_um, seed=seed, frame_offset=start)
                 if enable_halation_gate and float(scanner_acutance) > 1e-5:

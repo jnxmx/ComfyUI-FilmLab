@@ -356,13 +356,31 @@ def _from_perceptual(s: torch.Tensor) -> torch.Tensor:
     return ((s.clamp(min=0.0) + _PERCEPTUAL_OFFSET).pow(1.0 / 0.45) - 1e-6).clamp(min=0.0)
 
 
+def _eval_hue_sector_shift(
+    w_norm: torch.Tensor,
+    luma_p: torch.Tensor,
+    shift: torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate 1D [6] or 2D [6, L] hue-sector shift with C1 partition-of-unity lightness interpolation."""
+    if shift.dim() == 2 and shift.shape[1] == 1:
+        shift = shift[:, 0]
+    if shift.dim() == 1:
+        return (w_norm * shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
+    n_luma = int(shift.shape[1])
+    pos = luma_p.clamp(0.0, 1.0) * float(n_luma - 1)
+    grid_l = torch.arange(n_luma, device=luma_p.device, dtype=luma_p.dtype).view(1, n_luma, 1, 1)
+    t_l = (1.0 - (pos - grid_l).abs()).clamp(0.0, 1.0)
+    w_l = t_l * t_l * (3.0 - 2.0 * t_l)
+    return torch.einsum("bshw,sl,blhw->bhw", w_norm, shift, w_l).unsqueeze(1)
+
+
 def apply_stock_hue_response_params(
     y_bchw: torch.Tensor,
     hue_shift: torch.Tensor,
     sat_shift: torch.Tensor,
     lum_shift: torch.Tensor,
 ) -> torch.Tensor:
-    """Apply smooth 6-sector chroma-gated Hue/Sat/Lum dye response in opponent polar coordinates."""
+    """Apply smooth 6-sector chroma-gated Hue/Sat/Lum dye response (1D [6] or 2D [6, L] over lightness)."""
     y = y_bchw.clamp(min=0.0)
     if y.shape[1] != 3:
         return y
@@ -382,9 +400,9 @@ def apply_stock_hue_response_params(
 
     # Smooth zero-exact chroma gate guarantees neutral grays (u=v=0) remain 100% invariant
     gate = (chroma / (chroma + 0.035)) * (chroma_sq / (chroma_sq + 1e-6))
-    dtheta = gate * (w_norm * hue_shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
-    dsat = gate * (w_norm * sat_shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
-    dlum = gate * (w_norm * lum_shift.view(1, 6, 1, 1)).sum(dim=1, keepdim=True)
+    dtheta = gate * _eval_hue_sector_shift(w_norm, luma, hue_shift)
+    dsat = gate * _eval_hue_sector_shift(w_norm, luma, sat_shift)
+    dlum = gate * _eval_hue_sector_shift(w_norm, luma, lum_shift)
 
     cos_r = torch.cos(dtheta)
     sin_r = torch.sin(dtheta)
@@ -403,22 +421,39 @@ def apply_stock_hue_response_params(
     return _from_perceptual(torch.cat([sr, sg, sb], dim=1))
 
 
+def _has_nonzero_2d(grid: Optional[tuple]) -> bool:
+    return bool(grid) and any(abs(v) > 1e-6 for row in grid for v in row)
+
+
 def apply_stock_hue_response(
     y_bchw: torch.Tensor,
     stock: FilmStockPreset,
 ) -> torch.Tensor:
-    """Apply preset 6-sector dye Hue/Sat/Lum shifts (no-op for B&W or zero shifts)."""
+    """Apply preset 6-sector 1D or 2D Hue×Luma dye shifts (no-op for B&W or zero shifts)."""
     if stock.bw:
         return y_bchw.clamp(min=0.0)
-    if (
-        not any(abs(v) > 1e-6 for v in stock.hue_shift_6)
-        and not any(abs(v) > 1e-6 for v in stock.sat_shift_6)
-        and not any(abs(v) > 1e-6 for v in stock.lum_shift_6)
-    ):
+    has_1d = (
+        any(abs(v) > 1e-6 for v in stock.hue_shift_6)
+        or any(abs(v) > 1e-6 for v in stock.sat_shift_6)
+        or any(abs(v) > 1e-6 for v in stock.lum_shift_6)
+    )
+    has_2d = (
+        _has_nonzero_2d(stock.hue_shift_luma)
+        or _has_nonzero_2d(stock.sat_shift_luma)
+        or _has_nonzero_2d(stock.lum_shift_luma)
+    )
+    if not has_1d and not has_2d:
         return y_bchw.clamp(min=0.0)
-    h_t = y_bchw.new_tensor(stock.hue_shift_6)
-    s_t = y_bchw.new_tensor(stock.sat_shift_6)
-    l_t = y_bchw.new_tensor(stock.lum_shift_6)
+
+    def _combine_shift(vec6: tuple, grid2d: Optional[tuple]) -> torch.Tensor:
+        t1 = y_bchw.new_tensor(vec6)
+        if grid2d is None:
+            return t1
+        return y_bchw.new_tensor(grid2d) + t1.view(6, 1)
+
+    h_t = _combine_shift(stock.hue_shift_6, stock.hue_shift_luma)
+    s_t = _combine_shift(stock.sat_shift_6, stock.sat_shift_luma)
+    l_t = _combine_shift(stock.lum_shift_6, stock.lum_shift_luma)
     return apply_stock_hue_response_params(y_bchw, h_t, s_t, l_t)
 
 

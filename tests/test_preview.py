@@ -120,20 +120,23 @@ def test_crop_uses_original_frame_width_for_grain_scaling():
     assert crop_out.std().item() > small_out.std().item() * 1.25
 
 
-def test_render_stock_gallery_returns_all_24_stocks():
+def test_render_stock_gallery_returns_all_stocks_and_cinema_looks():
+    from film_lab.presets import FILM_STOCK_PRESETS
+
     img = torch.rand((1, 96, 128, 3), dtype=torch.float32)
     items = render_stock_gallery(img, params={"readout_mode": "Scanner (Direct)"}, thumb_width=96)
-    assert len(items) == 24
+    assert len(items) == len(FILM_STOCK_PRESETS) >= 32
     categories = {item["category"] for item in items}
-    assert {"Cinema Negative", "Still Negative", "Slide / Reversal", "B&W"}.issubset(categories)
+    assert {"Cinema Negative", "Still Negative", "Slide / Reversal", "B&W", "Cinema Looks"}.issubset(categories)
     for item in items:
         assert item["data_url"].startswith("data:image/png;base64,")
+        assert "grain" in item and "description" in item
 
 
 @pytest.mark.parametrize(
     ("field_name", "expected_count", "expect_crop"),
     [
-        ("film_stock", 24, False),
+        ("film_stock", 32, False),
         ("readout_mode", 6, False),
         ("optics_preset", 9, False),
         ("film_format", 6, True),

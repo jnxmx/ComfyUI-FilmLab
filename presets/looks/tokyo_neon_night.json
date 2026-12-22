@@ -1,0 +1,39 @@
+{
+  "schema": "filmlab_look@1.0",
+  "name": "Cinema: Tokyo Neon Night",
+  "extends": "CineStill 800T (Remjet Off)",
+  "category": "Cinema Looks",
+  "subtitle": "800T · Electric Magenta & Cyan",
+  "description": "High-speed nocturnal remjet-off look designed for wet streets and neon signs: electric cyan-blue shadows, vivid magenta/red midtone emission, and clean cool highlights.",
+  "overrides": {
+    "tone_contrast": 0.14,
+    "subtractive_sat": 0.15,
+    "shadow_tint_rgb": [-0.04, 0.02, 0.06],
+    "mid_tint_rgb": [0.02, -0.01, 0.03],
+    "highlight_tint_rgb": [0.03, 0.00, 0.02],
+    "hue_shift_luma": [
+      [-0.04, -0.02,  0.02],
+      [-0.06, -0.04,  0.00],
+      [ 0.14,  0.08,  0.00],
+      [-0.08, -0.06, -0.02],
+      [ 0.04,  0.02,  0.00],
+      [ 0.08,  0.04,  0.00]
+    ],
+    "sat_shift_luma": [
+      [ 0.10,  0.22,  0.10],
+      [-0.06,  0.04, -0.04],
+      [-0.10, -0.06, -0.10],
+      [ 0.24,  0.22,  0.06],
+      [ 0.20,  0.18,  0.04],
+      [ 0.22,  0.28,  0.12]
+    ],
+    "lum_shift_luma": [
+      [ 0.00,  0.02,  0.02],
+      [-0.01,  0.01,  0.01],
+      [-0.02, -0.01,  0.00],
+      [ 0.01,  0.02,  0.01],
+      [-0.02,  0.00,  0.01],
+      [ 0.01,  0.03,  0.02]
+    ]
+  }
+}

@@ -1,7 +1,8 @@
 import { getApi } from "./runtime.js";
-import { DEFAULT_PARAMS, OPTICS_PRESET_FIELDS, PICKER_DEFS, STOCK_GRAIN_FIELDS, STUDIO_COLUMNS } from "./constants.js";
+import { DEFAULT_PARAMS, OPTICS_PRESET_FIELDS, PICKER_DEFS, STOCK_GRAIN_FIELDS, STOCK_GRAIN_PRESETS, STUDIO_COLUMNS } from "./constants.js";
 import { createGalleryController, createSegmentedEnumControl } from "./studio_gallery.js";
 import { ensureStudioStyles } from "./studio_styles.js";
+import { PARAM_TOOLTIPS, createStudioTooltipController } from "./tooltips.js";
 
 function isDefaultApprox(name, val) {
     if (!Object.prototype.hasOwnProperty.call(DEFAULT_PARAMS, name)) return true;
@@ -161,12 +162,44 @@ export function openFullscreenStudio(node, state, actions) {
     const pickerThumbs = new Map();
     const controlSyncers = [];
     const columnSyncers = [];
+    const tooltipCtrl = createStudioTooltipController(overlay);
+
+    tooltipCtrl.attach(inPill, PARAM_TOOLTIPS.input_space);
+    tooltipCtrl.attach(outPill, PARAM_TOOLTIPS.output_space);
+    tooltipCtrl.attach(fsModeBtn, PARAM_TOOLTIPS.mode_toggle);
+    tooltipCtrl.attach(fsBypassBtn, PARAM_TOOLTIPS.bypass_toggle);
+    tooltipCtrl.attach(advSeg, PARAM_TOOLTIPS.adv_toggle);
+    tooltipCtrl.attach(fsResetBtn, PARAM_TOOLTIPS.reset_btn);
+    tooltipCtrl.attach(fsFetchBtn, PARAM_TOOLTIPS.fetch_btn);
+    tooltipCtrl.attach(fsEmptyBtn, PARAM_TOOLTIPS.fetch_btn);
 
     const galleryCtrl = createGalleryController({
         containerEl: galleryEl,
         getActiveSource: actions.getActiveSource,
         buildPreviewParams: actions.buildPreviewParams,
         getWidgetValue: getVal,
+        tooltipCtrl,
+        onPresetsReloaded: (presets) => {
+            if (!Array.isArray(presets) || !presets.length) return;
+            const sw = getWidget("film_stock");
+            const names = presets.map((p) => p.name).filter(Boolean);
+            if (sw && sw.options && names.length) {
+                sw.options.values = names;
+            }
+            for (const p of presets) {
+                if (p?.name && typeof p.grain_radius === "number") {
+                    STOCK_GRAIN_PRESETS[p.name] = {
+                        grain_radius: p.grain_radius,
+                        grain_strength: p.grain_strength,
+                        grain_dev: p.grain_dev,
+                    };
+                }
+            }
+            if (PICKER_DEFS.film_stock && names.length) {
+                PICKER_DEFS.film_stock.count = names.length;
+            }
+            syncAllControls();
+        },
         onSelectValue: (field, value, thumbUrl) => {
             if (thumbUrl) pickerThumbs.set(field, thumbUrl);
             actions.setWidgetValue(field, value);
@@ -262,6 +295,8 @@ export function openFullscreenStudio(node, state, actions) {
             });
 
             controlSyncers.push(() => {
+                const dynamicCount = getWidget(spec.name)?.options?.values?.length ?? def.count;
+                kicker.textContent = `${def.label} (${dynamicCount})`;
                 valSpan.textContent = String(getVal(spec.name) ?? "");
                 const isOpen = galleryCtrl.getActiveField() === spec.name;
                 card.classList.toggle("active", isOpen);
@@ -275,6 +310,7 @@ export function openFullscreenStudio(node, state, actions) {
                     miniTxt.style.display = "block";
                 }
             });
+            tooltipCtrl.attach(card, PARAM_TOOLTIPS[spec.name]);
             return card;
         }
 
@@ -298,6 +334,7 @@ export function openFullscreenStudio(node, state, actions) {
                 btn.classList.toggle("on", on);
                 badge.textContent = on ? "ON" : "OFF";
             });
+            tooltipCtrl.attach(btn, PARAM_TOOLTIPS._match_stock_grain);
             return btn;
         }
 
@@ -322,6 +359,7 @@ export function openFullscreenStudio(node, state, actions) {
                 btn.classList.toggle("on", on);
                 badge.textContent = on ? "ON" : "OFF";
             });
+            tooltipCtrl.attach(btn, PARAM_TOOLTIPS[spec.name]);
             return btn;
         }
 
@@ -342,6 +380,7 @@ export function openFullscreenStudio(node, state, actions) {
                 },
             });
             controlSyncers.push(ctrl.sync);
+            tooltipCtrl.attach(ctrl.element, PARAM_TOOLTIPS[w.name]);
             return ctrl.element;
         }
 
@@ -380,6 +419,7 @@ export function openFullscreenStudio(node, state, actions) {
             });
             wrap.append(lbl, inp, randBtn);
             row.appendChild(wrap);
+            tooltipCtrl.attach(row, PARAM_TOOLTIPS[w.name]);
             return row;
         }
 
@@ -439,6 +479,7 @@ export function openFullscreenStudio(node, state, actions) {
         });
 
         row.append(top, slider);
+        tooltipCtrl.attach(row, PARAM_TOOLTIPS[w.name]);
         return row;
     }
 
@@ -484,11 +525,14 @@ export function openFullscreenStudio(node, state, actions) {
                 columnSyncers.push(() => {
                     chk.checked = Boolean(getVal(colDef.toggle));
                 });
+                tooltipCtrl.attach(chk, PARAM_TOOLTIPS[colDef.toggle]);
             }
+            tooltipCtrl.attach(advBtn, PARAM_TOOLTIPS.adv_toggle);
             hdr.append(titleEl, hdrRight);
 
             const scroll = document.createElement("div");
             scroll.className = "fl-col-scroll";
+            scroll.addEventListener("scroll", () => tooltipCtrl.hide(), { passive: true });
 
             for (const spec of colDef.basic) {
                 const el = buildControlRow(spec);
@@ -750,6 +794,7 @@ export function openFullscreenStudio(node, state, actions) {
         if (fsTimer) clearTimeout(fsTimer);
         if (fsBlobUrl) URL.revokeObjectURL(fsBlobUrl);
         galleryCtrl.destroy();
+        tooltipCtrl.destroy();
         state._closeStudio = null;
         state._onExternalRefresh = null;
         overlay.remove();
@@ -763,6 +808,7 @@ export function openFullscreenStudio(node, state, actions) {
     }
     function onKeyDown(ev) {
         if (ev.key === "Escape") {
+            tooltipCtrl.hide();
             if (galleryCtrl.isOpen()) {
                 galleryCtrl.close();
                 syncAllControls();

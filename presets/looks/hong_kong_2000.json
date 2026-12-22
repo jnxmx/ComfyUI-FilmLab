@@ -1,0 +1,42 @@
+{
+  "schema": "filmlab_look@1.0",
+  "name": "Cinema: Hong Kong 2000",
+  "extends": "Kodak Vision3 500T",
+  "category": "Cinema Looks",
+  "subtitle": "500T · Crimson & Emerald Push",
+  "description": "Romantic pushed-tungsten night cinema look with lush crimson-red midtones, warm amber practicals, and deep emerald-cyan shadows via 2D Hue×Luma modulation.",
+  "overrides": {
+    "exposure_bias_ev": -0.08,
+    "tone_contrast": 0.10,
+    "subtractive_sat": 0.16,
+    "shadow_tint_rgb": [-0.04, 0.04, 0.02],
+    "mid_tint_rgb": [0.05, 0.01, -0.03],
+    "highlight_tint_rgb": [0.04, 0.01, -0.04],
+    "default_radius": 0.14,
+    "default_strength": 0.34,
+    "hue_shift_luma": [
+      [ 0.02, -0.02, -0.04],
+      [-0.06, -0.04,  0.02],
+      [ 0.16,  0.08,  0.00],
+      [ 0.08,  0.04,  0.00],
+      [-0.06, -0.04, -0.02],
+      [-0.08, -0.04,  0.00]
+    ],
+    "sat_shift_luma": [
+      [ 0.18,  0.26,  0.14],
+      [ 0.06,  0.14,  0.04],
+      [ 0.14,  0.06, -0.08],
+      [ 0.10,  0.02, -0.10],
+      [-0.08, -0.12, -0.14],
+      [ 0.12,  0.08,  0.00]
+    ],
+    "lum_shift_luma": [
+      [ 0.00,  0.02,  0.01],
+      [-0.02,  0.01,  0.03],
+      [-0.03, -0.02,  0.00],
+      [-0.02, -0.01,  0.00],
+      [-0.04, -0.03,  0.00],
+      [-0.01,  0.00,  0.00]
+    ]
+  }
+}
