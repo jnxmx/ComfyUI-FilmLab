@@ -380,8 +380,8 @@ def _separable_erf_blur_aniso(
     if sx <= 0.08 and sy <= 0.08:
         return x_bchw
     _, c, h, w = x_bchw.shape
-    compute_dtype = torch.float16 if x_bchw.device.type == "cuda" else torch.float32
-    dtype_str = "float16" if compute_dtype == torch.float16 else "float32"
+    compute_dtype = torch.float32
+    dtype_str = "float32"
     dev_idx = x_bchw.device.index if x_bchw.device.index is not None else 0
 
     y = x_bchw.to(dtype=compute_dtype)

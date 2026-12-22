@@ -318,12 +318,14 @@ def _apply_grain_edge_breakup(
 
     noise = torch.stack([_hash_plane(0x13579BDF), _hash_plane(0x2468ACE1)], dim=1)
     sig = max(float(sigma_disp), 0.35)
-    disp = _separable_gaussian_blur(noise, sig)
-
-    r = max(1, min(12, int(math.ceil(2.8 * sig))))
+    r = max(1, min(12, w - 1, h - 1, int(math.ceil(2.8 * sig))))
     coords = torch.arange(-r, r + 1, device=dev, dtype=torch.float32)
     k = torch.exp(-0.5 * (coords / sig) ** 2)
     k = k / k.sum().clamp(min=1e-8)
+    k_h = k.view(1, 1, 1, -1).expand(2, 1, 1, -1)
+    k_v = k.view(1, 1, -1, 1).expand(2, 1, -1, 1)
+    disp = F.conv2d(F.pad(noise, (r, r, 0, 0), mode="reflect"), k_h, groups=2)
+    disp = F.conv2d(F.pad(disp, (0, 0, r, r), mode="reflect"), k_v, groups=2)
     expected_std = (1.0 / math.sqrt(3.0)) * float((k * k).sum().item())
     disp = (disp / max(expected_std, 1e-4)).clamp(-2.5, 2.5)
 
