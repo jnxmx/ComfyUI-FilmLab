@@ -2,6 +2,7 @@ export const TARGET_NODES = new Set(["FilmLabEmulation"]);
 
 export const DEFAULT_NODE_WIDTH = 420;
 export const EDITOR_BAR_HEIGHT = 46;
+export const DEFAULT_TEMPLATE_IMAGE_URL = "/templates/image_moss_image_edit-2.webp";
 
 export const SECTION_CHILDREN = {
     enable_grain: [

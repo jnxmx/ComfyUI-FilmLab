@@ -1,5 +1,5 @@
 import { getApi } from "./runtime.js";
-import { DEFAULT_PARAMS, OPTICS_PRESET_FIELDS, PICKER_DEFS, STOCK_GRAIN_FIELDS, STOCK_GRAIN_PRESETS, STUDIO_COLUMNS } from "./constants.js";
+import { DEFAULT_PARAMS, DEFAULT_TEMPLATE_IMAGE_URL, OPTICS_PRESET_FIELDS, PICKER_DEFS, STOCK_GRAIN_FIELDS, STOCK_GRAIN_PRESETS, STUDIO_COLUMNS } from "./constants.js";
 import { createGalleryController, createSegmentedEnumControl } from "./studio_gallery.js";
 import { ensureStudioStyles } from "./studio_styles.js";
 import { PARAM_TOOLTIPS, createStudioTooltipController } from "./tooltips.js";
@@ -111,6 +111,63 @@ export function openFullscreenStudio(node, state, actions) {
     fsImg.className = "fl-stage-img";
     fsImg.draggable = false;
 
+    const fsDefaultImg = document.createElement("img");
+    fsDefaultImg.className = "fl-stage-default-img";
+    fsDefaultImg.alt = "Default template preview";
+    fsDefaultImg.draggable = false;
+    let defaultImgAvailable = true;
+    let defaultImgDataUrl = null;
+    let prevWasDefaultPreview = false;
+    let activeBlobIsDefault = false;
+    fsDefaultImg.addEventListener("load", () => {
+        try {
+            const c = document.createElement("canvas");
+            c.width = fsDefaultImg.naturalWidth;
+            c.height = fsDefaultImg.naturalHeight;
+            if (c.width > 0 && c.height > 0) {
+                c.getContext("2d").drawImage(fsDefaultImg, 0, 0);
+                defaultImgDataUrl = c.toDataURL("image/png");
+            }
+        } catch (_) {
+            defaultImgDataUrl = null;
+        }
+        if (closed) return;
+        syncHeader();
+        if (!actions.getActiveSource() && defaultImgDataUrl) {
+            renderFsPreview().then(() => {
+                setTimeout(async () => {
+                    for (const f of ["film_stock", "readout_mode", "optics_preset"]) {
+                        if (closed || actions.getActiveSource()) break;
+                        await galleryCtrl.hydrateSelectedThumb(f);
+                    }
+                }, 120);
+            });
+        }
+    });
+    fsDefaultImg.addEventListener("error", () => {
+        defaultImgAvailable = false;
+        defaultImgDataUrl = null;
+        fsDefaultImg.style.display = "none";
+        syncHeader();
+    });
+    fsDefaultImg.src = DEFAULT_TEMPLATE_IMAGE_URL;
+
+    const fsDefaultBadge = document.createElement("div");
+    fsDefaultBadge.className = "fl-stage-default-badge";
+    fsDefaultBadge.textContent = "Default ComfyUI template preview · Click Fetch to load your frame";
+
+    const fsFetchingOverlay = document.createElement("div");
+    fsFetchingOverlay.className = "fl-stage-fetching";
+    const fsFetchingPill = document.createElement("div");
+    fsFetchingPill.className = "fl-fetching-pill";
+    const fsSpinner = document.createElement("span");
+    fsSpinner.className = "fl-spinner";
+    fsSpinner.setAttribute("aria-hidden", "true");
+    const fsFetchingLabel = document.createElement("span");
+    fsFetchingLabel.textContent = "Fetching...";
+    fsFetchingPill.append(fsSpinner, fsFetchingLabel);
+    fsFetchingOverlay.appendChild(fsFetchingPill);
+
     const fsEmpty = document.createElement("div");
     fsEmpty.className = "fl-stage-empty";
     const fsEmptyMsg = document.createElement("div");
@@ -125,7 +182,13 @@ export function openFullscreenStudio(node, state, actions) {
     const fsFetchBtn = document.createElement("button");
     fsFetchBtn.type = "button";
     fsFetchBtn.className = "fl-stage-fetch";
-    fsFetchBtn.textContent = "Fetch";
+    const fsFetchSpinner = document.createElement("span");
+    fsFetchSpinner.className = "fl-spinner fl-spinner-sm";
+    fsFetchSpinner.setAttribute("aria-hidden", "true");
+    fsFetchSpinner.style.display = "none";
+    const fsFetchText = document.createElement("span");
+    fsFetchText.textContent = "Fetch";
+    fsFetchBtn.append(fsFetchSpinner, fsFetchText);
     fsFetchBtn.title = "Refresh upstream image inside viewport (Shift+Click runs upstream nodes)";
 
     const stageHint = document.createElement("div");
@@ -135,7 +198,7 @@ export function openFullscreenStudio(node, state, actions) {
     const galleryEl = document.createElement("div");
     galleryEl.className = "fl-gallery";
 
-    stage.append(fsEmpty, fsImg, fsFetchBtn, stageHint, galleryEl);
+    stage.append(fsDefaultImg, fsEmpty, fsImg, fsDefaultBadge, fsFetchingOverlay, fsFetchBtn, stageHint, galleryEl);
 
     // --- 3. Resizable Splitter ---
     const splitter = document.createElement("div");
@@ -173,10 +236,30 @@ export function openFullscreenStudio(node, state, actions) {
     tooltipCtrl.attach(fsFetchBtn, PARAM_TOOLTIPS.fetch_btn);
     tooltipCtrl.attach(fsEmptyBtn, PARAM_TOOLTIPS.fetch_btn);
 
+    function resolvePreviewTarget() {
+        const realSrc = actions.getActiveSource();
+        if (realSrc) return { source: realSrc, isDefault: false };
+        if (defaultImgDataUrl) return { source: { data_url: defaultImgDataUrl }, isDefault: true };
+        return { source: null, isDefault: false };
+    }
+
+    function getGallerySource() {
+        return resolvePreviewTarget().source;
+    }
+
+    function buildEffectivePreviewParams(source) {
+        const params = actions.buildPreviewParams(source);
+        const isDefault = Boolean(defaultImgDataUrl && source?.data_url === defaultImgDataUrl);
+        if (isDefault && params.input_space && params.input_space !== "sRGB" && params.input_space !== "Auto (Detect)") {
+            return { ...params, input_space: "sRGB" };
+        }
+        return params;
+    }
+
     const galleryCtrl = createGalleryController({
         containerEl: galleryEl,
-        getActiveSource: actions.getActiveSource,
-        buildPreviewParams: actions.buildPreviewParams,
+        getActiveSource: getGallerySource,
+        buildPreviewParams: buildEffectivePreviewParams,
         getWidgetValue: getVal,
         tooltipCtrl,
         onPresetsReloaded: (presets) => {
@@ -241,15 +324,35 @@ export function openFullscreenStudio(node, state, actions) {
         inPill.classList.toggle("active", gField === "input_space");
         outPill.classList.toggle("active", gField === "output_space");
 
-        const dims = state.origWidth && state.origHeight ? `${state.origWidth}×${state.origHeight}` : "No media";
+        const dims = activeBlobIsDefault
+            ? "Template preview"
+            : state.origWidth && state.origHeight
+              ? `${state.origWidth}×${state.origHeight}`
+              : "No media";
         dimsEl.textContent = dims;
 
         basicModeBtn.classList.toggle("active", !globalAdv);
         advModeBtn.classList.toggle("active", globalAdv);
         const fetching = Boolean(state.fetchingUpstream);
-        fsFetchBtn.textContent = fetching ? "Fetching..." : "Fetch";
+        const hasRenderedImg = Boolean(fsBlobUrl) && fsImg.style.display !== "none";
+        const showRawDefaultImg = !hasRenderedImg && defaultImgAvailable;
+        const showDefaultBadge = (showRawDefaultImg || (hasRenderedImg && activeBlobIsDefault)) && !fetching && !galleryCtrl.isOpen();
+
+        fsDefaultImg.style.display = showRawDefaultImg ? "block" : "none";
+        fsDefaultImg.classList.toggle("dimmed", fetching);
+        fsDefaultBadge.classList.toggle("visible", showDefaultBadge);
+        fsFetchingOverlay.classList.toggle("visible", fetching && !galleryCtrl.isOpen());
+
+        if (showRawDefaultImg || hasRenderedImg) {
+            fsEmpty.style.display = "none";
+        } else {
+            fsEmpty.style.display = fetching ? "none" : "flex";
+        }
+
+        fsFetchText.textContent = fetching ? "Fetching..." : "Fetch";
+        fsFetchSpinner.style.display = fetching ? "inline-block" : "none";
         fsFetchBtn.disabled = fetching;
-        fsFetchBtn.style.display = galleryCtrl.isOpen() || fsImg.style.display === "none" ? "none" : "inline-flex";
+        fsFetchBtn.style.display = galleryCtrl.isOpen() || (!hasRenderedImg && !showRawDefaultImg) ? "none" : "inline-flex";
         fsEmptyBtn.textContent = fetching ? "Fetching..." : "Fetch Frame";
         fsEmptyBtn.disabled = fetching;
     }
@@ -575,11 +678,15 @@ export function openFullscreenStudio(node, state, actions) {
 
     async function renderFsPreview(retryOnExpired = true) {
         if (closed) return;
-        const source = actions.getActiveSource();
+        const { source, isDefault } = resolvePreviewTarget();
         if (!source) {
             fsImg.style.display = "none";
-            fsEmptyMsg.textContent = "Connect an image/video source or click Fetch Frame inside the viewport.";
-            fsEmpty.style.display = "flex";
+            if (!defaultImgAvailable) {
+                fsEmptyMsg.textContent = "Connect an image/video source or click Fetch Frame inside the viewport.";
+                fsEmpty.style.display = "flex";
+            } else {
+                fsEmpty.style.display = "none";
+            }
             stageHint.style.display = "none";
             syncHeader();
             return;
@@ -590,7 +697,7 @@ export function openFullscreenStudio(node, state, actions) {
         const rect = stage.getBoundingClientRect();
         const fitSize = Math.min(1600, Math.max(768, Math.round(Math.max(rect.width || 1024, rect.height || 600))));
         const cropSize = Math.min(960, Math.max(420, Math.round(Math.min(rect.width || 800, rect.height || 600))));
-        const params = actions.buildPreviewParams(source);
+        const params = buildEffectivePreviewParams(source);
         try {
             const resp = await getApi().fetchApi("/filmlab/preview", {
                 method: "POST",
@@ -625,7 +732,7 @@ export function openFullscreenStudio(node, state, actions) {
                 if (!fsBlobUrl) {
                     fsImg.style.display = "none";
                     fsEmptyMsg.textContent = `Preview unavailable (${errMsg}) — click Fetch Frame to capture upstream frame.`;
-                    fsEmpty.style.display = "flex";
+                    fsEmpty.style.display = defaultImgAvailable ? "none" : "flex";
                     stageHint.style.display = "none";
                 }
                 syncHeader();
@@ -633,7 +740,7 @@ export function openFullscreenStudio(node, state, actions) {
             }
             const ow = Number(resp.headers.get("X-FilmLab-Orig-Width") || 0);
             const oh = Number(resp.headers.get("X-FilmLab-Orig-Height") || 0);
-            if (ow > 0 && oh > 0) {
+            if (!isDefault && ow > 0 && oh > 0) {
                 state.origWidth = ow;
                 state.origHeight = oh;
             }
@@ -642,10 +749,21 @@ export function openFullscreenStudio(node, state, actions) {
             const url = URL.createObjectURL(blob);
             if (fsBlobUrl) URL.revokeObjectURL(fsBlobUrl);
             fsBlobUrl = url;
+            activeBlobIsDefault = isDefault;
+            if (!isDefault && prevWasDefaultPreview) {
+                pickerThumbs.clear();
+                setTimeout(async () => {
+                    for (const f of ["film_stock", "readout_mode", "optics_preset"]) {
+                        if (closed) break;
+                        await galleryCtrl.hydrateSelectedThumb(f);
+                    }
+                }, 80);
+            }
+            prevWasDefaultPreview = isDefault;
             fsImg.src = url;
             fsImg.style.display = "block";
             fsEmpty.style.display = "none";
-            stageHint.style.display = "block";
+            stageHint.style.display = isDefault ? "none" : "block";
             syncHeader();
         } catch (err) {
             if (err?.name !== "AbortError") syncHeader();
@@ -704,12 +822,14 @@ export function openFullscreenStudio(node, state, actions) {
         fsImg.setPointerCapture?.(ev.pointerId);
     });
     fsImg.addEventListener("pointermove", (ev) => {
-        if (!panDragging || state.mode !== "crop" || !state.origWidth || !state.origHeight) return;
+        const refW = state.origWidth || fsImg.naturalWidth || fsDefaultImg.naturalWidth;
+        const refH = state.origHeight || fsImg.naturalHeight || fsDefaultImg.naturalHeight;
+        if (!panDragging || state.mode !== "crop" || !refW || !refH) return;
         const dx = ev.clientX - panStartX;
         const dy = ev.clientY - panStartY;
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) panDragged = true;
-        state.cx = Math.max(0, Math.min(1, panStartCx - dx / Math.max(state.origWidth, 1)));
-        state.cy = Math.max(0, Math.min(1, panStartCy - dy / Math.max(state.origHeight, 1)));
+        state.cx = Math.max(0, Math.min(1, panStartCx - dx / Math.max(refW, 1)));
+        state.cy = Math.max(0, Math.min(1, panStartCy - dy / Math.max(refH, 1)));
     });
     fsImg.addEventListener("pointerup", () => {
         if (!panDragging) return;
@@ -797,6 +917,7 @@ export function openFullscreenStudio(node, state, actions) {
         tooltipCtrl.destroy();
         state._closeStudio = null;
         state._onExternalRefresh = null;
+        state._onSyncHeader = null;
         overlay.remove();
     }
 
@@ -853,6 +974,9 @@ export function openFullscreenStudio(node, state, actions) {
     state._onExternalRefresh = () => {
         syncAllControls();
         scheduleFsRefresh(20);
+    };
+    state._onSyncHeader = () => {
+        syncHeader();
     };
 
     buildDeckColumns();

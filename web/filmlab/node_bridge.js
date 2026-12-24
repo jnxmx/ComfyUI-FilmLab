@@ -340,6 +340,7 @@ export function attachFilmLabNode(node) {
         _updatingFromStudio: false,
         _closeStudio: null,
         _onExternalRefresh: null,
+        _onSyncHeader: null,
     };
 
     function withBulkUpdate(fn) {
@@ -360,6 +361,11 @@ export function attachFilmLabNode(node) {
     openBtn.textContent = "Open Editor";
     openBtn.title = "Open Fullscreen FilmLab Studio v2";
 
+    const statusSpinner = document.createElement("span");
+    statusSpinner.className = "fl-spinner fl-spinner-sm";
+    statusSpinner.setAttribute("aria-hidden", "true");
+    statusSpinner.style.display = "none";
+
     const statusEl = document.createElement("span");
     statusEl.className = "filmlab-node-status";
 
@@ -369,7 +375,7 @@ export function attachFilmLabNode(node) {
     fetchBtn.textContent = "Fetch";
     fetchBtn.title = "Fetch preview frame from upstream (Shift+Click runs upstream nodes)";
 
-    bar.append(openBtn, statusEl, fetchBtn);
+    bar.append(openBtn, statusSpinner, statusEl, fetchBtn);
 
     if (Array.isArray(node.widgets)) {
         for (const w of node.widgets) {
@@ -403,14 +409,18 @@ export function attachFilmLabNode(node) {
         const nonSrgbOut = effOut && effOut !== "sRGB" && effOut !== "Auto (Detect)";
         statusEl.className = nonSrgbOut ? "filmlab-node-status warn" : "filmlab-node-status";
         if (state.fetchingUpstream) {
-            statusEl.textContent = "Fetching upstream frame...";
+            statusSpinner.style.display = "inline-block";
+            statusEl.textContent = "Fetching...";
         } else if (nonSrgbOut) {
+            statusSpinner.style.display = "none";
             statusEl.textContent = `${stock} · OUT: ${effOut}`;
         } else {
+            statusSpinner.style.display = "none";
             statusEl.textContent = `${stock} · ${fmt}`;
         }
         fetchBtn.textContent = state.fetchingUpstream ? "..." : "Fetch";
         fetchBtn.disabled = Boolean(state.fetchingUpstream);
+        state._onSyncHeader?.();
     }
 
     function computeVisibleWidgetsHeight(curW) {
@@ -896,6 +906,7 @@ export function attachFilmLabNode(node) {
         }
         state._closeStudio?.();
         state._onExternalRefresh = null;
+        state._onSyncHeader = null;
         return origRemoved?.apply(this, arguments);
     };
 

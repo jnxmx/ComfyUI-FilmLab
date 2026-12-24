@@ -214,6 +214,89 @@ const CSS_TEXT = `
     object-fit: contain;
     display: none;
 }
+.fl-stage-default-img {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    display: block;
+    user-select: none;
+    pointer-events: none;
+    transition: opacity 150ms ease, filter 150ms ease;
+}
+.fl-stage-default-img.dimmed {
+    opacity: 0.72;
+    filter: brightness(0.85);
+}
+.fl-stage-fetching {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(8, 9, 12, 0.34);
+    backdrop-filter: blur(2px);
+    pointer-events: none;
+}
+.fl-stage-fetching.visible {
+    display: flex;
+}
+.fl-fetching-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 18px;
+    border-radius: 999px;
+    background: rgba(16, 19, 26, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    color: #f0f3fa;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+}
+@keyframes fl-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+.fl-spinner {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.22);
+    border-top-color: #6aa7de;
+    animation: fl-spin 0.75s linear infinite;
+    flex-shrink: 0;
+}
+.fl-spinner-sm {
+    width: 11px;
+    height: 11px;
+    border-width: 1.8px;
+}
+.fl-stage-default-badge {
+    position: absolute;
+    bottom: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 4;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(13, 15, 21, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #d6dbe8;
+    font-size: 11px;
+    pointer-events: none;
+    white-space: nowrap;
+}
+.fl-stage-default-badge.visible {
+    display: inline-flex;
+}
 .fl-stage-empty {
     color: #9ba1b4;
     font-size: 13px;
