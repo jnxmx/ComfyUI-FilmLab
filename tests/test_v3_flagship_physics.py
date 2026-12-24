@@ -1122,3 +1122,30 @@ def test_external_json_preset_loader_and_cinema_looks(tmp_path):
     assert list(loaded.keys()) == ["User: Test Amber"]
     assert loaded["User: Test Amber"].category == "User Looks"
     assert loaded["User: Test Amber"].sat_shift_luma == ((0.1, 0.2, 0.0),) * 6
+
+
+def test_coupled_grain_colorimetry_and_cloud_fusion():
+    """Grain passes through full stock colorimetry + coupled cloud blur in both Scanner and Print modes."""
+    sat_red = torch.tensor([0.75, 0.22, 0.18], dtype=torch.float32).view(1, 1, 1, 3).expand(1, 96, 96, 3).contiguous()
+    for mode in ("Scanner (Direct)", "Kodak 2383 Print"):
+        out = run_film_pipeline_streaming(
+            sat_red,
+            film_stock="Kodak Vision3 500T",
+            readout_mode=mode,
+            enable_grain=True,
+            reference_frame_width=1920,
+            dither="Off",
+            seed=42,
+            backend="pytorch",
+        )
+        r, g, b = out[0, ..., 0], out[0, ..., 1], out[0, ..., 2]
+        y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        yc = y - y.mean()
+        rg_pure = (r / r.mean().clamp(min=1e-4)) - (g / g.mean().clamp(min=1e-4))
+        rg_pure = rg_pure - rg_pure.mean()
+        c2l = (rg_pure.std().item() * y.mean().item()) / max(yc.std().item(), 1e-8)
+        lag1_y = (yc[:, :-1] * yc[:, 1:]).mean().item() / max(yc.var().item(), 1e-12)
+        # Previously Scanner bypassed _finalize_stock_color (c2l=1.205, lag1_y=0.496)
+        # and Print muted dye chroma (c2l=0.050, lag1_y=0.561).
+        assert 0.12 < c2l < 0.65, f"{mode}: uncoupled grain chroma/luma={c2l:.3f}"
+        assert lag1_y > 0.60, f"{mode}: grain lacks coupled emulsion cloud clumping lag1_y={lag1_y:.3f}"

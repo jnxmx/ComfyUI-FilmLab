@@ -36,6 +36,7 @@ from .grain_triton import HAS_TRITON, film_lab_grain_forward_triton
 from .optics import (
     OPTICS_PRESETS,
     _separable_erf_blur,
+    _separable_erf_blur_aniso,
     _separable_gaussian_blur,
     apply_anamorphic_flare,
     apply_callier_contrast,
@@ -542,8 +543,10 @@ def render_stochastic_grain(
                 luma_ref = (
                     0.2126 * u_base[:, 0:1] + 0.7152 * u_base[:, 1:2] + 0.0722 * u_base[:, 2:3]
                 ).clamp(0.0, 1.0)
-                d_chroma = d_chroma * ((luma_ref / (luma_ref + 0.16)) ** 2)
-            w_chroma = (1.0 - corr) * 0.55
+                # Keep organic dye-layer chroma alive through mid-shadows and skin tones
+                # while still suppressing rainbow confetti near D_min base fog.
+                d_chroma = d_chroma * ((luma_ref / (luma_ref + 0.11)) ** 1.8)
+            w_chroma = (1.0 - corr) * 0.62
             grained_base = (g_lum + w_chroma * d_chroma).clamp(0.0, 1.0)
 
     grain_delta = grained_base - u_base
@@ -552,8 +555,10 @@ def render_stochastic_grain(
         grain_delta = grain_delta * grain_scale_amp
     if sublayer_rolloff:
         # Silver-halide latent-image shadow toe threshold + slow-sublayer highlight rolloff
+        # (fast sublayer holds full grain through skin/midtones; fine slow sublayer takes over > 0.42)
         toe_env = u_base / (u_base + 0.065)
-        hi_env = (1.0 - 0.85 * (u_base.clamp(0.0, 1.0) ** 3)).clamp(min=0.20)
+        slow_t = ((u_base - 0.42).clamp(min=0.0) / 0.58) ** 1.3
+        hi_env = (1.0 - 0.92 * slow_t).clamp(min=0.14)
         grain_delta = grain_delta * toe_env * hi_env
 
     amp_px = min((0.18 + 0.65 * eff_rad) * fmt_spec.grain_strength_mult * (strength ** 0.70), 0.85)
@@ -934,19 +939,23 @@ def run_film_pipeline_streaming(
                         push_pull=push_pull,
                         pre_flash=pre_flash,
                     )
-                    u_dens_clean = apply_dir_couplers_and_adjacency(
-                        u_dens_clean,
-                        stock,
-                        px_per_um=px_per_um,
-                        dir_strength=dir_strength,
-                        edge_strength=dir_strength,
-                        push_pull=push_pull,
-                    )
 
                     # Push development physically enlarges silver halide & dye clouds
                     push_clamped = min(max(float(push_pull), -2.0), 3.0)
                     neg_radius = eff_radius * max(0.75, 1.0 + 0.14 * push_clamped)
                     has_grain = enable_grain and float(grain_strength) > 1e-6
+
+                    def _apply_paired_or_split(
+                        fn: Callable[[torch.Tensor], torch.Tensor],
+                        first: torch.Tensor,
+                        second: torch.Tensor,
+                        max_elems: int = 16_000_000,
+                    ) -> Tuple[torch.Tensor, torch.Tensor]:
+                        """Batch two tensors to amortize kernel overhead while bounding 4K VRAM peak."""
+                        if first.numel() <= max_elems:
+                            return fn(torch.cat([first, second], dim=0)).chunk(2, dim=0)
+                        return fn(first), fn(second)
+
                     if has_grain:
                         u_dens_grained = render_stochastic_grain(
                             u_dens_clean,
@@ -969,7 +978,48 @@ def run_film_pipeline_streaming(
                             sublayer_rolloff=True,
                             anamorphic_squeeze=eff_squeeze,
                         )
+                        # Coupled dye-cloud / emulsion scatter PSF applied identically to BOTH
+                        # image and grain density BEFORE DIR development so crisp digital edges
+                        # soften and fuse into the dye clouds on one optical plane.
+                        if eff_grain_sigma > 1e-4:
+                            eff_rad_neg = resolve_grain_radius(neg_radius, film_format, ref_w)
+                            cloud_phys_px = 4.2 * px_per_um * (eff_grain_sigma / 0.65)
+                            cloud_sy = min(
+                                max(0.24 + 0.95 * cloud_phys_px + 0.20 * max(eff_rad_neg - 0.12, 0.0), 0.28),
+                                1.05,
+                            )
+                            cloud_sx = min(cloud_sy * (eff_squeeze ** 0.35), 1.25)
+                            u_dens_clean, u_dens_grained = _apply_paired_or_split(
+                                lambda dens: _separable_erf_blur_aniso(dens, cloud_sx, cloud_sy).clamp(
+                                    0.0, 1.0 - 1e-5
+                                ),
+                                u_dens_clean,
+                                u_dens_grained,
+                            )
+
+                        # Run wet-chemical DIR couplers & Eberhard adjacency on BOTH clean and
+                        # grained density so stochastic dye clouds participate in interlayer inhibition.
+                        u_dens_clean, u_dens_grained = _apply_paired_or_split(
+                            lambda dens: apply_dir_couplers_and_adjacency(
+                                dens,
+                                stock,
+                                px_per_um=px_per_um,
+                                dir_strength=dir_strength,
+                                edge_strength=dir_strength,
+                                push_pull=push_pull,
+                            ),
+                            u_dens_clean,
+                            u_dens_grained,
+                        )
                     else:
+                        u_dens_clean = apply_dir_couplers_and_adjacency(
+                            u_dens_clean,
+                            stock,
+                            px_per_um=px_per_um,
+                            dir_strength=dir_strength,
+                            edge_strength=dir_strength,
+                            push_pull=push_pull,
+                        )
                         u_dens_grained = u_dens_clean
 
                     is_print_medium = is_print_readout(readout_mode)
@@ -980,24 +1030,14 @@ def run_film_pipeline_streaming(
                     eff_callier = base_callier + (float(callier_factor) if enable_halation_gate else 0.0)
                     if eff_callier > 1e-5:
                         if has_grain:
-                            c_both = apply_callier_contrast(
-                                torch.cat([u_dens_clean, u_dens_grained], dim=0), eff_callier
+                            u_dens_clean, u_dens_grained = _apply_paired_or_split(
+                                lambda dens: apply_callier_contrast(dens, eff_callier),
+                                u_dens_clean,
+                                u_dens_grained,
                             )
-                            u_dens_clean, u_dens_grained = c_both.chunk(2, dim=0)
                         else:
                             u_dens_clean = apply_callier_contrast(u_dens_clean, eff_callier)
                             u_dens_grained = u_dens_clean
-
-                    def _apply_paired_or_split(
-                        fn: Callable[[torch.Tensor], torch.Tensor],
-                        first: torch.Tensor,
-                        second: torch.Tensor,
-                        max_elems: int = 16_000_000,
-                    ) -> Tuple[torch.Tensor, torch.Tensor]:
-                        """Batch two tensors to amortize kernel overhead while bounding 4K VRAM peak."""
-                        if first.numel() <= max_elems:
-                            return fn(torch.cat([first, second], dim=0)).chunk(2, dim=0)
-                        return fn(first), fn(second)
 
                     # Optical printer lens MTF integrates negative detail and grain into one optical plane
                     if is_print_medium and (has_grain or (enable_halation_gate and float(turbidity_strength) > 1e-5)):
@@ -1031,6 +1071,9 @@ def run_film_pipeline_streaming(
                         return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
 
                     if has_grain:
+                        # Pass BOTH clean and grained density through spectral readout, full
+                        # stock colorimetry (matrix, subtractive sat, 2D Hue×Luma, zonal tint),
+                        # and optical print medium so grain carries authentic film color coupling.
                         y_clean_lut, y_grain_lut = _apply_paired_or_split(
                             lambda dens: apply_spectral_readout(
                                 dens,
@@ -1044,9 +1087,12 @@ def run_film_pipeline_streaming(
                             u_dens_clean,
                             u_dens_grained,
                         )
-                        x_neg_clean = _finalize_stock_color(y_clean_lut)
+                        x_neg_clean, x_neg_grain = _apply_paired_or_split(
+                            _finalize_stock_color,
+                            y_clean_lut,
+                            y_grain_lut,
+                        )
                         if is_print_medium:
-                            x_neg_grain = (x_neg_clean + (y_grain_lut - y_clean_lut)).clamp(min=0.0)
                             x_film_clean, x_film_grain = _apply_paired_or_split(
                                 lambda img_t: apply_optical_print_medium(
                                     img_t,
@@ -1058,10 +1104,12 @@ def run_film_pipeline_streaming(
                                 x_neg_clean,
                                 x_neg_grain,
                             )
-                            grain_delta = x_film_grain - x_film_clean
                         else:
-                            x_film_clean = x_neg_clean
-                            grain_delta = y_grain_lut - y_clean_lut
+                            x_film_clean, x_film_grain = x_neg_clean, x_neg_grain
+
+                        s_film_clean = _to_perceptual(x_film_clean)
+                        s_grain_delta = (_to_perceptual(x_film_grain) - s_film_clean) * readout_grain_comp
+
                         if is_print_medium and float(print_grain_strength) > 1e-5:
                             print_rad = max(0.08, eff_radius * 0.48)
                             print_s = min(1.0, float(grain_strength) * float(print_grain_strength) * 0.50)
@@ -1087,7 +1135,33 @@ def run_film_pipeline_streaming(
                                 sublayer_rolloff=False,
                                 anamorphic_squeeze=eff_squeeze,
                             )
-                            grain_delta = grain_delta + (y_p_grained - y_macro)
+                            s_print_delta = (
+                                _to_perceptual((x_film_clean + (y_p_grained - y_macro)).clamp(min=0.0))
+                                - s_film_clean
+                            )
+                            s_grain_delta = s_grain_delta + s_print_delta * readout_grain_comp
+
+                        if abs(float(color_strength) - 1.0) > 1e-5:
+                            if stock.bw:
+                                bw_w = x_pre_color.new_tensor(stock.bw_weights).view(1, 3, 1, 1)
+                                x_base = (x_pre_color * bw_w).sum(dim=1, keepdim=True).expand_as(x_pre_color)
+                            else:
+                                x_base = x_pre_color
+                            if not hdr_out_headroom:
+                                x_base = compress_rgb_gamut(
+                                    _soft_highlight_shoulder(x_base, knee=0.72, ceiling=0.996)
+                                )
+                            # Blend color grade and ride coupled grain delta in perceptual space
+                            s_base = _to_perceptual(x_base)
+                            s_graded = s_base + float(color_strength) * (s_film_clean - s_base)
+                            x = _from_perceptual((s_graded + s_grain_delta).clamp(min=0.0))
+                        elif (
+                            abs(readout_grain_comp - 1.0) <= 1e-4
+                            and not (is_print_medium and float(print_grain_strength) > 1e-5)
+                        ):
+                            x = x_film_grain.clamp(min=0.0)
+                        else:
+                            x = _from_perceptual((s_film_clean + s_grain_delta).clamp(min=0.0))
                     else:
                         y_clean_lut = apply_spectral_readout(
                             u_dens_clean,
@@ -1107,25 +1181,21 @@ def run_film_pipeline_streaming(
                                 hdr_headroom=hdr_out_headroom,
                                 is_bw=stock.bw,
                             )
-                        grain_delta = 0.0
-
-                    if abs(float(color_strength) - 1.0) > 1e-5:
-                        if stock.bw:
-                            bw_w = x_pre_color.new_tensor(stock.bw_weights).view(1, 3, 1, 1)
-                            x_base = (x_pre_color * bw_w).sum(dim=1, keepdim=True).expand_as(x_pre_color)
+                        if abs(float(color_strength) - 1.0) > 1e-5:
+                            if stock.bw:
+                                bw_w = x_pre_color.new_tensor(stock.bw_weights).view(1, 3, 1, 1)
+                                x_base = (x_pre_color * bw_w).sum(dim=1, keepdim=True).expand_as(x_pre_color)
+                            else:
+                                x_base = x_pre_color
+                            if not hdr_out_headroom:
+                                x_base = compress_rgb_gamut(
+                                    _soft_highlight_shoulder(x_base, knee=0.72, ceiling=0.996)
+                                )
+                            s_base = _to_perceptual(x_base)
+                            s_film = _to_perceptual(x_film_clean)
+                            x = _from_perceptual(s_base + float(color_strength) * (s_film - s_base))
                         else:
-                            x_base = x_pre_color
-                        if not hdr_out_headroom:
-                            x_base = compress_rgb_gamut(
-                                _soft_highlight_shoulder(x_base, knee=0.72, ceiling=0.996)
-                            )
-                        # Blend in perceptual space so color_strength < 1.0 never injects linear fog into deep print blacks
-                        s_base = _to_perceptual(x_base)
-                        s_film = _to_perceptual(x_film_clean)
-                        x_graded = _from_perceptual(s_base + float(color_strength) * (s_film - s_base))
-                        x = (x_graded + grain_delta * readout_grain_comp).clamp(min=0.0)
-                    else:
-                        x = (x_film_clean + grain_delta * readout_grain_comp).clamp(min=0.0)
+                            x = x_film_clean.clamp(min=0.0)
                 else:
                     if enable_film_color and abs(float(exposure_ev)) > 1e-5:
                         x = (x * (2.0 ** float(exposure_ev))).clamp(min=0.0)
