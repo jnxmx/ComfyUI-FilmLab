@@ -1,3 +1,5 @@
+import { STUDIO_V2_CSS } from "./studio_theme_v2.js";
+
 const STYLE_ID = "filmlab-studio-v2-styles";
 
 const CSS_TEXT = `
@@ -679,7 +681,7 @@ const CSS_TEXT = `
     gap: 6px;
 }
 .fl-col-scroll.off {
-    display: none;
+    display: flex;
 }
 
 .fl-picker-card {
@@ -970,6 +972,6 @@ export function ensureStudioStyles() {
     if (document.getElementById(STYLE_ID)) return;
     const styleEl = document.createElement("style");
     styleEl.id = STYLE_ID;
-    styleEl.textContent = CSS_TEXT;
+    styleEl.textContent = CSS_TEXT + "\n" + STUDIO_V2_CSS;
     document.head.appendChild(styleEl);
 }

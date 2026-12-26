@@ -44,6 +44,90 @@ export const PARAM_TOOLTIPS = {
         summary: "Captures the latest image or first video frame from the connected upstream node.",
         tip: "Shift+Click executes upstream nodes when no cached frame exists yet.",
     },
+    format_pill: {
+        title: "Global Film Gauge",
+        badge: "FORMAT",
+        summary: "Quick-switch physical gate size (65mm IMAX → Super 8) scaling grain, MTF, halation, and weave together.",
+        tip: "Opens the live 1:1 Crop format comparison grid.",
+    },
+    zoom_2x: {
+        title: "Viewport Zoom (Fit / 1:1 / 2:1)",
+        badge: "VIEW",
+        summary: "Cycles between full-frame Fit, native 1:1 pixel inspection, and 2:1 loupe zoom for dye-cloud grain.",
+        tip: "Shortcut: Z (or Ctrl/Cmd + Scroll Wheel). Drag inside zoomed viewport to pan.",
+    },
+    split_compare: {
+        title: "A/B Split-Screen Wipe",
+        badge: "VIEW",
+        summary: "Compares untouched Raw (left) against FilmLab Grade (right) with a draggable vertical wipe divider.",
+        tip: "Shortcut: C. Hold Space anytime for instant full-frame Raw bypass.",
+    },
+    scopes_toggle: {
+        title: "Live Color Scopes",
+        badge: "HUD",
+        summary: "Displays real-time RGB+Luma Histogram or RGB Parade plus shadow black/highlight clipping percentages.",
+        tip: "Shortcut: S. Click mode label inside the HUD to switch Histogram ↔ Parade.",
+    },
+    motion_sim: {
+        title: "Motion & Frame Simulation",
+        badge: "VIDEO",
+        summary: "Enables Gate Weave, Film Breath, and Temporal Seed previews across stepped frames F0, F1, F2…",
+        tip: "Shortcut: M. Keep OFF for dead-still pixel registration while grading.",
+    },
+    frame_stepper: {
+        title: "Frame Index Stepper",
+        badge: "VIDEO",
+        summary: "Steps the simulated frame index forward/backward to verify temporal grain, dust, weave, and breath.",
+        tip: "Shortcuts: [ (previous frame) and ] (next frame).",
+    },
+    undo_btn: {
+        title: "Undo Grade Change",
+        badge: "HISTORY",
+        summary: "Reverts the last slider drag, preset switch, or stage reset.",
+        tip: "Shortcut: Ctrl/Cmd + Z.",
+    },
+    redo_btn: {
+        title: "Redo Grade Change",
+        badge: "HISTORY",
+        summary: "Reapplies a previously undone grading change.",
+        tip: "Shortcut: Ctrl/Cmd + Shift + Z (or Ctrl + Y).",
+    },
+    ab_slots: {
+        title: "A/B Grade Slots",
+        badge: "COMPARE",
+        summary: "Stores two independent full grades in memory so you can rapidly switch and compare looks.",
+        tip: "Click A or B to switch; click A⇄B to copy active grade to the other slot.",
+    },
+    layout_toggle: {
+        title: "Deck / Right Dock Layout",
+        badge: "UI",
+        summary: "Switches between 5-column horizontal grading deck (ultrawide/16:9) and compact right-side inspector dock.",
+        tip: "Shortcut: L.",
+    },
+    param_search: {
+        title: "Quick Parameter Filter",
+        badge: "UI",
+        summary: "Filters controls across all five stages and temporarily expands matching Lab / Advanced drawers.",
+        tip: "Shortcut: / to focus, Esc to clear filter.",
+    },
+    stage_reset: {
+        title: "Reset This Stage",
+        badge: "UI",
+        summary: "Restores only this stage's parameters to defaults without disturbing other stages.",
+        tip: "Use Reset in the top bar to restore the entire pipeline.",
+    },
+    raw_signal_toggle: {
+        title: "Raw Output Signal View",
+        badge: "VFX",
+        summary: "Shows the exact encoded output tensor (e.g. LogC3/PQ/ACEScg) without display sRGB tone mapping.",
+        tip: "Useful when authoring Log/HDR intermediates for downstream nodes.",
+    },
+    shortcuts_btn: {
+        title: "Keyboard Shortcuts",
+        badge: "HELP",
+        summary: "Shows all Studio 2.0 navigation, grading, and inspection keyboard shortcuts.",
+        tip: "Shortcut: ?.",
+    },
 
     // --- Column Enable Toggles ---
     enable_film_color: {

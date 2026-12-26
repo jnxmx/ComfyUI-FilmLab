@@ -70,7 +70,14 @@ from .presets import (
     resolve_grain_radius,
 )
 from .print_media import apply_optical_print_medium, is_print_readout
-from .spectral import _soft_highlight_shoulder, apply_spectral_capture, apply_spectral_readout
+from .spectral import (
+    _WL,
+    _illuminant_spd,
+    _soft_highlight_shoulder,
+    _wratten_filter_transmittance,
+    apply_spectral_capture,
+    apply_spectral_readout,
+)
 
 logger = logging.getLogger("ComfyUI-FilmLab")
 
@@ -473,10 +480,11 @@ def render_stochastic_grain(
             )
 
         m0, m1, m2 = dye_channel_mult
-        if abs(m0 - m1) < 1e-4 and abs(m1 - m2) < 1e-4:
+        if constant_planes or (abs(m0 - m1) < 1e-4 and abs(m1 - m2) < 1e-4):
+            m_avg = (float(m0) + float(m1) + float(m2)) / 3.0 if constant_planes else float(m0)
             return _run_grain_plane_kernel(
                 u_base,
-                rad=kernel_rad * m0,
+                rad=kernel_rad * m_avg,
                 dev=grain_dev,
                 sigma_filter=eff_sigma,
                 n_samples=q_preset.n_samples,
@@ -657,6 +665,7 @@ def run_film_pipeline_streaming(
     crop_uv_rect: Optional[Tuple[float, float, float, float]] = None,
     full_aspect: Optional[float] = None,
     match_stock_grain: bool = False,
+    frame_offset: int = 0,
 ) -> torch.Tensor:
     """Execute the 8-stage physical & chemical film emulation pipeline in VRAM-safe chunks."""
     if images_bhwc.dim() != 4:
@@ -732,10 +741,30 @@ def run_film_pipeline_streaming(
         else float(sigma_filter)
     )
 
+    has_clean_manual_overrides = (
+        abs(float(warmth)) > 1e-5
+        or abs(float(subtractive_sat_offset)) > 1e-5
+        or abs(float(shadow_toe_offset)) > 1e-5
+        or abs(float(black_lift_offset)) > 1e-5
+        or abs(float(push_pull)) > 1e-5
+        or abs(float(bleach_bypass)) > 1e-5
+        or abs(float(pre_flash)) > 1e-6
+        or abs(float(printer_red)) > 1e-5
+        or abs(float(printer_green)) > 1e-5
+        or abs(float(printer_blue)) > 1e-5
+        or str(illuminant_filter or "Auto (Stock Balanced)") != "Auto (Stock Balanced)"
+        or is_print_readout(readout_mode)
+    )
     use_physical_color = (
         enable_film_color
         and float(color_strength) > 1e-6
         and stock.name != "Clean (Grain Only)"
+    )
+    use_clean_manual_grade = (
+        enable_film_color
+        and float(color_strength) > 1e-6
+        and stock.name == "Clean (Grain Only)"
+        and has_clean_manual_overrides
     )
     pipe_has_grain = enable_grain and float(grain_strength) > 1e-6
     turb_sig = (
@@ -870,15 +899,21 @@ def run_film_pipeline_streaming(
                     if float(pre_mtf_blur) > 1e-5:
                         x = apply_pre_mtf(x, float(pre_mtf_blur) * res_scale)
                     if float(anamorphic_flare) > 1e-5:
+                        flare_thresh = (
+                            min(max(float(halation_threshold), 0.65), 0.92)
+                            if enable_halation_gate
+                            else 0.68
+                        )
                         x = apply_anamorphic_flare(
                             x,
                             strength=float(anamorphic_flare),
                             tint_mode=anamorphic_flare_tint,
-                            threshold=max(float(halation_threshold), 0.65),
+                            threshold=flare_thresh,
                             res_scale=res_scale,
                         )
 
                 # Stage 2 & 3: Mechanical Gate, Emulsion Turbidity & Fresnel Halation
+                abs_frame_offset = int(frame_offset) + start
                 if enable_halation_gate:
                     if float(gate_weave) > 1e-5:
                         weave_px = (
@@ -886,10 +921,10 @@ def run_film_pipeline_streaming(
                             if fmt_spec.gate_width_mm is None
                             else float(gate_weave) * fmt_spec.weave_um * px_per_um
                         )
-                        x = apply_gate_weave(x, weave_px, seed=seed, frame_offset=start)
+                        x = apply_gate_weave(x, weave_px, seed=seed, frame_offset=abs_frame_offset)
 
                     if float(film_breath) > 1e-5:
-                        x = apply_film_breath(x, float(film_breath), seed=seed, frame_offset=start)
+                        x = apply_film_breath(x, float(film_breath), seed=seed, frame_offset=abs_frame_offset)
 
                     if float(turbidity_strength) > 1e-5:
                         x = apply_frieser_turbidity(
@@ -921,7 +956,7 @@ def run_film_pipeline_streaming(
                 eff_radius = grain_radius
                 if enable_grain and augment_radius_jitter > 1e-5:
                     gen = torch.Generator(device="cpu")
-                    gen.manual_seed((int(seed) + start) & 0x7FFFFFFF)
+                    gen.manual_seed((int(seed) + abs_frame_offset) & 0x7FFFFFFF)
                     j_val = (torch.rand((1,), generator=gen).item() * 2.0 - 1.0) * float(augment_radius_jitter)
                     eff_radius = max(0.005, float(grain_radius) * (1.0 + j_val))
 
@@ -969,7 +1004,7 @@ def run_film_pipeline_streaming(
                             dye_channel_mult=eff_dye_mult,
                             film_format=film_format,
                             seed=seed,
-                            frame_offset=start,
+                            frame_offset=abs_frame_offset,
                             constant_frame=constant_frame,
                             constant_planes=constant_planes,
                             backend=backend,
@@ -1067,7 +1102,12 @@ def run_film_pipeline_streaming(
                             if abs(eff_sub_sat) > 1e-5:
                                 y = apply_subtractive_saturation(y, eff_sub_sat)
                         y = apply_stock_hue_response(y, stock)
-                        y = apply_stock_zonal_tint(y, stock, black_lift_offset=black_lift_offset)
+                        y = apply_stock_zonal_tint(
+                            y,
+                            stock,
+                            black_lift_offset=black_lift_offset,
+                            extra_warmth=float(warmth) if stock.bw else 0.0,
+                        )
                         return compress_rgb_gamut(y) if not hdr_out_headroom else y.clamp(min=0.0)
 
                     if has_grain:
@@ -1126,7 +1166,7 @@ def run_film_pipeline_streaming(
                                 dye_channel_mult=eff_dye_mult,
                                 film_format=film_format,
                                 seed=(int(seed) ^ 0x5BF03635) & 0x7FFFFFFF,
-                                frame_offset=start,
+                                frame_offset=abs_frame_offset,
                                 constant_frame=constant_frame,
                                 constant_planes=constant_planes,
                                 backend=backend,
@@ -1199,6 +1239,84 @@ def run_film_pipeline_streaming(
                 else:
                     if enable_film_color and abs(float(exposure_ev)) > 1e-5:
                         x = (x * (2.0 ** float(exposure_ev))).clamp(min=0.0)
+                    if use_clean_manual_grade:
+                        x_clean_ref = x
+                        g = x.clamp(min=0.0)
+                        if float(pre_flash) > 1e-6:
+                            g = g + 0.04 * float(pre_flash)
+                        ill_mode = str(illuminant_filter or "Auto (Stock Balanced)")
+                        if ill_mode != "Auto (Stock Balanced)" and g.shape[1] == 3:
+                            wl_d = _WL.to(device=g.device, dtype=torch.float32)
+                            spd_eff = _wratten_filter_transmittance(ill_mode, 5500.0, wl_d)
+                            spd_ref = _illuminant_spd(5500.0, wl_d)
+                            band_idx = (45, 31, 14)  # R, G, B centroid bands
+                            ratio = (spd_eff[list(band_idx)] / spd_ref[list(band_idx)].clamp(min=1e-6)).clamp(0.4, 2.2)
+                            ratio = ratio / ratio[1].clamp(min=1e-6)
+                            g = (g * ratio.view(1, 3, 1, 1).to(dtype=g.dtype)).clamp(min=0.0)
+                        if (
+                            abs(float(printer_red)) > 1e-5
+                            or abs(float(printer_green)) > 1e-5
+                            or abs(float(printer_blue)) > 1e-5
+                        ) and g.shape[1] == 3:
+                            pl_gain = g.new_tensor(
+                                (
+                                    10.0 ** (0.035 * float(printer_red)),
+                                    10.0 ** (0.035 * float(printer_green)),
+                                    10.0 ** (0.035 * float(printer_blue)),
+                                )
+                            ).view(1, 3, 1, 1)
+                            g = (g * pl_gain).clamp(min=0.0)
+                        if abs(float(warmth)) > 1e-5 and g.shape[1] == 3:
+                            w_gain = g.new_tensor(
+                                (1.0 + 0.09 * float(warmth), 1.0, 1.0 - 0.09 * float(warmth))
+                            ).view(1, 3, 1, 1).clamp(min=0.4)
+                            g = (g * w_gain).clamp(min=0.0)
+                        push_c = min(max(float(push_pull), -2.0), 3.0)
+                        if abs(push_c) > 1e-5:
+                            exp_g = min(max(1.0 + 0.18 * push_c, 0.62), 1.65)
+                            g = (0.18 * torch.pow((g.clamp(min=1e-6) / 0.18), exp_g) + 0.004 * max(push_c, 0.0)).clamp(min=0.0)
+                            eff_radius = eff_radius * max(0.75, 1.0 + 0.14 * push_c)
+                        bb_c = min(max(float(bleach_bypass), 0.0), 1.0)
+                        if bb_c > 1e-5 and g.shape[1] == 3:
+                            lum_g = (
+                                0.2126 * g[:, 0:1] + 0.7152 * g[:, 1:2] + 0.0722 * g[:, 2:3]
+                            ).clamp(min=0.0)
+                            g = (g * (1.0 - 0.38 * bb_c) + lum_g * (0.38 * bb_c)).clamp(min=0.0)
+                            sg = _to_perceptual(g)
+                            sg_n = sg.clamp(0.0, 1.0)
+                            sg_hr = (sg - 1.0).clamp(min=0.0)
+                            g = _from_perceptual(
+                                sg_n + (0.28 * bb_c) * sg_n * (1.0 - sg_n) * (2.0 * sg_n - 1.0) + sg_hr
+                            )
+                        if abs(float(subtractive_sat_offset)) > 1e-5 and g.shape[1] == 3:
+                            g = apply_subtractive_saturation(g, max(-0.5, float(subtractive_sat_offset)))
+                        if abs(float(shadow_toe_offset)) > 1e-5:
+                            toe = float(shadow_toe_offset)
+                            c_toe = 0.12
+                            if toe > 0.0:
+                                norm = (1.0 + c_toe + toe) / (1.0 + c_toe)
+                                g = (norm * g * (g + c_toe) / (g + c_toe + toe)).clamp(min=0.0)
+                            else:
+                                t_pos = -toe
+                                norm = (1.0 + c_toe) / (1.0 + c_toe + t_pos)
+                                g = (norm * g * (g + c_toe + t_pos) / (g + c_toe)).clamp(min=0.0)
+                        if abs(float(black_lift_offset)) > 1e-5:
+                            bl = float(black_lift_offset)
+                            g = (g * (1.0 - bl) + bl).clamp(min=0.0)
+                        if is_print_readout(readout_mode):
+                            g = apply_optical_print_medium(
+                                g,
+                                readout_mode,
+                                bleach_bypass=bb_c,
+                                hdr_headroom=hdr_out_headroom,
+                                is_bw=False,
+                            )
+                        if abs(float(color_strength) - 1.0) > 1e-5:
+                            s_ref = _to_perceptual(x_clean_ref)
+                            s_g = _to_perceptual(g)
+                            x = _from_perceptual((s_ref + float(color_strength) * (s_g - s_ref)).clamp(min=0.0))
+                        else:
+                            x = g.clamp(min=0.0)
                     if enable_grain and float(grain_strength) > 1e-6:
                         if hdr_out_headroom:
                             log_hdr_scale = math.log(17.0)
@@ -1215,7 +1333,7 @@ def run_film_pipeline_streaming(
                                 dye_channel_mult=eff_dye_mult,
                                 film_format=film_format,
                                 seed=seed,
-                                frame_offset=start,
+                                frame_offset=abs_frame_offset,
                                 constant_frame=constant_frame,
                                 constant_planes=constant_planes,
                                 backend=backend,
@@ -1244,7 +1362,7 @@ def run_film_pipeline_streaming(
                                 dye_channel_mult=eff_dye_mult,
                                 film_format=film_format,
                                 seed=seed,
-                                frame_offset=start,
+                                frame_offset=abs_frame_offset,
                                 constant_frame=constant_frame,
                                 constant_planes=constant_planes,
                                 backend=backend,
@@ -1256,11 +1374,37 @@ def run_film_pipeline_streaming(
                             if readout_grain_comp > 1.001:
                                 u_sdr_g = (x_sdr + (u_sdr_g - x_sdr) * readout_grain_comp).clamp(0.0, 1.0)
                             x = to_linear(u_sdr_g.clamp(0.0, 1.0), "sRGB") + spec_ex
+                        if use_clean_manual_grade and is_print_readout(readout_mode) and float(print_grain_strength) > 1e-5:
+                            print_rad = max(0.08, eff_radius * 0.48)
+                            print_s = min(1.0, float(grain_strength) * float(print_grain_strength) * 0.50)
+                            y_macro = _separable_gaussian_blur(x.clamp(0.0, 1.0), 1.0)
+                            y_p_g = render_stochastic_grain(
+                                y_macro,
+                                grain_radius=print_rad,
+                                grain_dev=grain_dev * 0.7,
+                                sigma_filter=max(sigma_filter * 0.8, 0.45),
+                                quality="fast" if quality in ("balanced", "high", "ultra") else quality,
+                                grain_mode=eff_grain_mode,
+                                grain_strength=print_s,
+                                color_correlation=min(1.0, float(color_correlation) + 0.18),
+                                dye_channel_mult=eff_dye_mult,
+                                film_format=film_format,
+                                seed=(int(seed) ^ 0x5BF03635) & 0x7FFFFFFF,
+                                frame_offset=abs_frame_offset,
+                                constant_frame=constant_frame,
+                                constant_planes=constant_planes,
+                                backend=backend,
+                                reference_frame_width=ref_w,
+                                cloud_kappa=max(eff_kappa * 1.15, 1.8) if eff_kappa > 0.0 else 0.0,
+                                sublayer_rolloff=False,
+                                anamorphic_squeeze=eff_squeeze,
+                            )
+                            x = (x + (y_p_g - y_macro) * readout_grain_comp).clamp(min=0.0)
                 # Stage 7: Shared Scanner Readout MTF, Film Damage, Scanner Acutance, Gate Overscan & Output Encode
                 if sigma_readout > 0.08:
                     x = apply_scanner_readout_mtf(x, sigma_readout, anamorphic_squeeze=eff_squeeze)
                 if enable_halation_gate and float(film_damage) > 1e-5:
-                    x = apply_film_damage(x, film_damage, px_per_um=px_per_um, seed=seed, frame_offset=start)
+                    x = apply_film_damage(x, film_damage, px_per_um=px_per_um, seed=seed, frame_offset=abs_frame_offset)
                 if enable_halation_gate and float(scanner_acutance) > 1e-5:
                     x = apply_scanner_acutance(x, scanner_acutance)
                 if enable_halation_gate and float(gate_overscan) > 1e-5:
@@ -1286,7 +1430,7 @@ def run_film_pipeline_streaming(
 
                 x = from_linear(x, eff_out_space)
                 if enable_film_color and not unbounded_out:
-                    x = apply_tpdf_dither(x, mode=dither, seed=seed, frame_offset=start)
+                    x = apply_tpdf_dither(x, mode=dither, seed=seed, frame_offset=abs_frame_offset)
 
                 processed_rgb = x.permute(0, 2, 3, 1).contiguous()
 

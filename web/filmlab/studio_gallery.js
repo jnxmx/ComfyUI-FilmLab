@@ -1,5 +1,5 @@
 import { getApi } from "./runtime.js";
-import { PICKER_DEFS, STOCK_GRAIN_PRESETS } from "./constants.js";
+import { PICKER_DEFS, registerDynamicStockPresets } from "./constants.js";
 
 function getSourceKey(source) {
     if (!source) return "none";
@@ -11,19 +11,36 @@ function getSourceKey(source) {
 
 function getRelevantGalleryKey(field, source, params, thumbWidth) {
     const sk = getSourceKey(source);
-    const grade = `ev=${params.exposure_ev ?? 0}|wrm=${params.warmth ?? 0}|pp=${params.push_pull ?? 0}|bb=${params.bleach_bypass ?? 0}|ill=${params.illuminant_filter ?? ""}`;
+    const grade = [
+        `ev=${params.exposure_ev ?? 0}`,
+        `wrm=${params.warmth ?? 0}`,
+        `pp=${params.push_pull ?? 0}`,
+        `bb=${params.bleach_bypass ?? 0}`,
+        `ill=${params.illuminant_filter ?? ""}`,
+        `pr=${params.printer_red ?? 0}`,
+        `pg=${params.printer_green ?? 0}`,
+        `pb=${params.printer_blue ?? 0}`,
+        `pf=${params.pre_flash ?? 0}`,
+        `sat=${params.subtractive_sat_offset ?? 0}`,
+        `toe=${params.shadow_toe_offset ?? 0}`,
+        `bl=${params.black_lift_offset ?? 0}`,
+        `dir=${params.dir_strength ?? 0.85}`,
+    ].join("|");
     const base = `${field}|tw=${thumbWidth}|${sk}|in=${params.input_space || ""}|out=${params.output_space || ""}|${grade}`;
     if (field === "film_stock") {
-        return `${base}|rm=${params.readout_mode}|lo=${params.enable_lens_optics}|hal=${params.enable_halation_gate}|cs=${params.color_strength}`;
+        return `${base}|rm=${params.readout_mode}|lo=${params.enable_lens_optics}|hal=${params.enable_halation_gate}|hs=${params.halation_strength}|lv=${params.lens_vignette}|cs=${params.color_strength}`;
     }
     if (field === "readout_mode") {
-        return `${base}|st=${params.film_stock}|cs=${params.color_strength}`;
+        return `${base}|st=${params.film_stock}|cs=${params.color_strength}|fc=${params.enable_film_color}`;
     }
     if (field === "film_format" || field === "grain_mode") {
-        return `${base}|st=${params.film_stock}|fmt=${params.film_format}|gs=${params.grain_strength}|gr=${params.grain_radius}`;
+        return `${base}|st=${params.film_stock}|fmt=${params.film_format}|gs=${params.grain_strength}|gr=${params.grain_radius}|gd=${params.grain_dev}|csf=${params.cloud_softness}|cc=${params.color_correlation}|sf=${params.sigma_filter}|sq=${params.anamorphic_squeeze}`;
     }
     if (field === "optics_preset" || field === "lens_diffusion_filter") {
-        return `${base}|st=${params.film_stock}|fc=${params.enable_film_color}`;
+        return `${base}|st=${params.film_stock}|fc=${params.enable_film_color}|ds=${params.diffusion_strength}|hs=${params.halation_strength}|lv=${params.lens_vignette}`;
+    }
+    if (field === "illuminant_filter") {
+        return `${base}|st=${params.film_stock}|rm=${params.readout_mode}|cs=${params.color_strength}`;
     }
     return base;
 }
@@ -168,19 +185,7 @@ export function createGalleryController({
     bar.append(titleWrap, rightBar);
 
     function syncGrainPresetsFromList(items) {
-        for (const it of items) {
-            if (!it?.name) continue;
-            const g = it.grain || (typeof it.grain_radius === "number"
-                ? { grain_radius: it.grain_radius, grain_strength: it.grain_strength, grain_dev: it.grain_dev }
-                : null);
-            if (g && typeof g.grain_radius === "number") {
-                STOCK_GRAIN_PRESETS[it.name] = {
-                    grain_radius: g.grain_radius,
-                    grain_strength: g.grain_strength,
-                    grain_dev: g.grain_dev,
-                };
-            }
-        }
+        registerDynamicStockPresets(items);
     }
 
     const pillsBar = document.createElement("div");

@@ -514,6 +514,19 @@ def apply_stock_zonal_tint_params(
             sg = torch.ones_like(luma_y)
             sb = 1.0 - hi_w * hi_m + sh_c * sh_m
             y = (y * torch.cat([sr, sg, sb], dim=1)).clamp(min=0.0)
+    elif abs(float(extra_warmth)) > 1e-6:
+        # Darkroom silver-gelatin warmtone/cooltone paper split-tone (pure black stays 0.0)
+        w = float(extra_warmth)
+        tone_w = p_y * (1.2 - 0.2 * p_y)
+        gain_bw = torch.cat(
+            [
+                1.0 + 0.11 * w * tone_w,
+                1.0 + 0.015 * w * tone_w,
+                1.0 - 0.12 * w * tone_w,
+            ],
+            dim=1,
+        ).clamp(min=0.45, max=1.55)
+        y = (y * gain_bw).clamp(min=0.0)
 
     if not bw:
         dmax_w = (1.0 - p_y) ** 4

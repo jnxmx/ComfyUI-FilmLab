@@ -412,9 +412,16 @@ def _separable_erf_blur(
 
 def apply_pre_mtf(x_bchw: torch.Tensor, blur_sigma: float) -> torch.Tensor:
     """Soften digital/AI sharpness before exposing the simulated emulsion."""
-    if blur_sigma <= 1e-4:
+    sig = float(blur_sigma)
+    if sig <= 1e-4:
         return x_bchw
-    return _separable_gaussian_blur(x_bchw, float(blur_sigma)).clamp(min=0.0)
+    if sig < 0.85:
+        blurred = _separable_erf_blur(x_bchw, max(sig, 0.081)).clamp(min=0.0)
+        if sig <= 0.12:
+            t = sig / 0.12
+            return (x_bchw + t * (blurred - x_bchw)).clamp(min=0.0)
+        return blurred
+    return _separable_gaussian_blur(x_bchw, sig).clamp(min=0.0)
 
 
 def apply_veiling_glare(

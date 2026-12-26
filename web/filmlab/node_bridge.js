@@ -6,54 +6,62 @@ import {
     EDITOR_BAR_HEIGHT,
     OPTICS_PRESETS,
     OPTICS_PRESET_FIELDS,
+    PARAM_SPECS,
+    PICKER_DEFS,
     SECTION_CHILDREN,
     STOCK_GRAIN_FIELDS,
-    STOCK_GRAIN_PRESETS,
+    STUDIO_COLUMNS,
+    getStockGrainConfig,
+    registerDynamicStockPresets,
 } from "./constants.js";
+import {
+    PLAIN_MEDIA_LOADER_CLASSES,
+    collectNodeParams,
+    collectUpstreamNodeIds,
+    computeImageClickNormalized,
+    detectFetchNodes,
+    getMediaInputLinks,
+    resolveUpstreamSource,
+    writeWidgetValue,
+} from "./media_source.js";
 import { openFullscreenStudio } from "./studio_modal.js";
 import { ensureStudioStyles } from "./studio_styles.js";
 import { buildSingleFrameFetchPrompt, getFetchSinkId } from "./fetch_graph.js";
 
-const PLAIN_MEDIA_LOADER_CLASSES = new Set([
-    "LoadImage",
-    "LoadImageMask",
-    "LoadVideo",
-    "VHS_LoadVideo",
-    "VHS_LoadVideoPath",
-]);
+export { collectUpstreamNodeIds };
 
-let cachedFetchCapabilities = null;
+let _presetsHydrationPromise = null;
 
-async function detectFetchNodes(api) {
-    if (cachedFetchCapabilities?.hasFetchSink) {
-        return cachedFetchCapabilities;
+function ensurePresetsHydrated(api, onDone) {
+    if (!_presetsHydrationPromise) {
+        _presetsHydrationPromise = (async () => {
+            try {
+                const fetcher = typeof api?.fetchApi === "function"
+                    ? (p) => api.fetchApi(p)
+                    : (p) => fetch(p);
+                const resp = await fetcher("/filmlab/presets");
+                if (!resp?.ok) return null;
+                const data = await resp.json();
+                const presets = data?.presets || [];
+                if (Array.isArray(presets) && presets.length) {
+                    registerDynamicStockPresets(presets);
+                    const names = presets.map((p) => p.name).filter(Boolean);
+                    if (names.length) {
+                        if (PICKER_DEFS.film_stock) PICKER_DEFS.film_stock.count = names.length;
+                        if (PARAM_SPECS.film_stock) PARAM_SPECS.film_stock.options = names;
+                    }
+                    return presets;
+                }
+            } catch (_) {
+                _presetsHydrationPromise = null;
+            }
+            return null;
+        })();
     }
-    try {
-        const fetcher = typeof api?.fetchApi === "function"
-            ? (path) => api.fetchApi(path)
-            : (path) => fetch(path);
-        const [sinkRes, vidRes] = await Promise.all([
-            fetcher("/object_info/FilmLabPreviewFetch"),
-            fetcher("/object_info/FilmLabLoadVideoFrame"),
-        ]);
-        let hasFetchSink = false;
-        let hasVideoFrameLoader = false;
-        if (sinkRes?.ok) {
-            const data = await sinkRes.json().catch(() => null);
-            hasFetchSink = Boolean(data && data.FilmLabPreviewFetch);
-        }
-        if (vidRes?.ok) {
-            const data = await vidRes.json().catch(() => null);
-            hasVideoFrameLoader = Boolean(data && data.FilmLabLoadVideoFrame);
-        }
-        if (hasFetchSink) {
-            cachedFetchCapabilities = { hasFetchSink, hasVideoFrameLoader };
-            return cachedFetchCapabilities;
-        }
-    } catch (_) {
-        // Fallback cleanly to legacy node partial execution below
-    }
-    return { hasFetchSink: false, hasVideoFrameLoader: false };
+    _presetsHydrationPromise.then((presets) => {
+        if (presets && typeof onDone === "function") onDone(presets);
+    });
+    return _presetsHydrationPromise;
 }
 
 function isShowAdvancedEnabled(node) {
@@ -63,246 +71,6 @@ function isShowAdvancedEnabled(node) {
 function isWidgetAdvancedHidden(w, showAdv) {
     if (!w || showAdv) return false;
     return Boolean(w.advanced || w.options?.advanced || ADVANCED_WIDGET_NAMES.has(w.name));
-}
-
-function parseAnnotatedPath(rawValue) {
-    if (typeof rawValue !== "string" || !rawValue.trim()) return null;
-    let text = rawValue.trim();
-    let type = "input";
-    const match = text.match(/^(.*)\s+\[(input|output|temp)\]$/);
-    if (match) {
-        text = match[1].trim();
-        type = match[2];
-    }
-    const slashIdx = text.lastIndexOf("/");
-    if (slashIdx >= 0) {
-        return { subfolder: text.slice(0, slashIdx), filename: text.slice(slashIdx + 1), type };
-    }
-    return { subfolder: "", filename: text, type };
-}
-
-function parseViewUrl(src) {
-    if (!src || typeof src !== "string") return null;
-    if (src.startsWith("data:")) return { data_url: src };
-    try {
-        const url = new URL(src, window.location.origin);
-        const filename = url.searchParams.get("filename");
-        if (filename) {
-            return {
-                filename,
-                subfolder: url.searchParams.get("subfolder") || "",
-                type: url.searchParams.get("type") || "input",
-            };
-        }
-    } catch (_) {
-        // Ignore parse error
-    }
-    return null;
-}
-
-function mediaElementToDataUrl(el) {
-    if (!el) return null;
-    try {
-        if (el.tagName === "VIDEO") {
-            if (el.readyState < 2 || !el.videoWidth || !el.videoHeight) return null;
-            const c = document.createElement("canvas");
-            c.width = el.videoWidth;
-            c.height = el.videoHeight;
-            c.getContext("2d").drawImage(el, 0, 0);
-            return c.toDataURL("image/png");
-        }
-        if (el.tagName === "IMG") {
-            if (!el.complete || !el.naturalWidth || !el.naturalHeight) return null;
-            const c = document.createElement("canvas");
-            c.width = el.naturalWidth;
-            c.height = el.naturalHeight;
-            c.getContext("2d").drawImage(el, 0, 0);
-            return c.toDataURL("image/png");
-        }
-    } catch (_) {
-        return null;
-    }
-    return null;
-}
-
-function findAnnotatedMediaWidget(upNode) {
-    if (!upNode?.widgets?.length) return null;
-    for (const wName of ["image", "file", "video"]) {
-        const w = upNode.widgets.find((item) => item?.name === wName && typeof item.value === "string" && item.value.trim());
-        if (!w) continue;
-        const parsed = parseAnnotatedPath(w.value);
-        if (parsed) {
-            return { ...parsed, hasExplicitType: /\s+\[(input|output|temp)\]$/.test(w.value.trim()) };
-        }
-    }
-    return null;
-}
-
-function extractMediaFromNode(upNode, onAsyncReady) {
-    const app = getApp();
-    const nodeOut = app.nodeOutputs?.[String(upNode.id)];
-    const annotatedWidget = findAnnotatedMediaWidget(upNode);
-    for (const key of ["filmlab_preview", "images", "gifs", "videos"]) {
-        if (nodeOut?.[key]?.length) {
-            const meta = nodeOut[key][0];
-            if (meta?.filename) {
-                const sub = meta.subfolder || "";
-                const useWidgetType =
-                    annotatedWidget?.hasExplicitType &&
-                    annotatedWidget.filename === meta.filename &&
-                    annotatedWidget.subfolder === sub;
-                return {
-                    filename: meta.filename,
-                    subfolder: sub,
-                    type: useWidgetType ? annotatedWidget.type : meta.type || "temp",
-                };
-            }
-        }
-    }
-    if (upNode.imgs?.length) {
-        const imgEl = upNode.imgs[0];
-        const parsed = parseViewUrl(imgEl?.src);
-        if (parsed) return parsed;
-        const dataUrl = mediaElementToDataUrl(imgEl);
-        if (dataUrl) return { data_url: dataUrl };
-    }
-    if (upNode.widgets?.length) {
-        for (const w of upNode.widgets) {
-            const els = [];
-            if (w?.videoEl) els.push(w.videoEl);
-            if (w?.imgEl) els.push(w.imgEl);
-            if (w?.element instanceof HTMLElement) {
-                if (w.element.tagName === "VIDEO" || w.element.tagName === "IMG") els.push(w.element);
-                else {
-                    const nested = w.element.querySelectorAll?.("video, img");
-                    if (nested) els.push(...nested);
-                }
-            }
-            for (const el of els) {
-                if (el.tagName === "VIDEO") {
-                    const du = mediaElementToDataUrl(el);
-                    if (du) return { data_url: du };
-                    const parsed = parseViewUrl(el.currentSrc || el.src);
-                    if (parsed) return parsed;
-                    if (onAsyncReady && !el._filmlabListening) {
-                        el._filmlabListening = true;
-                        el.addEventListener("loadeddata", () => onAsyncReady(), { once: true });
-                    }
-                } else if (el.tagName === "IMG") {
-                    const parsed = parseViewUrl(el.currentSrc || el.src);
-                    if (parsed) return parsed;
-                    const du = mediaElementToDataUrl(el);
-                    if (du) return { data_url: du };
-                }
-            }
-        }
-        if (annotatedWidget) {
-            return { filename: annotatedWidget.filename, subfolder: annotatedWidget.subfolder, type: annotatedWidget.type };
-        }
-    }
-    return null;
-}
-
-export function getMediaInputLinks(node) {
-    const app = getApp();
-    if (!node?.inputs?.length || !app.graph?.links) return [];
-    const links = [];
-    for (const inp of node.inputs) {
-        if (!inp || inp.link == null) continue;
-        if (inp.name === "mask" || inp.type === "MASK") continue;
-        const link = app.graph.links[inp.link];
-        if (link) links.push(link);
-    }
-    return links;
-}
-
-export function resolveUpstreamSource(node, onAsyncReady) {
-    const app = getApp();
-    if (!node || !app.graph) return null;
-    const visited = new Set([node.id]);
-    const queue = [];
-    for (const link of getMediaInputLinks(node)) queue.push({ id: link.origin_id, depth: 1 });
-    let hops = 0;
-    while (queue.length > 0 && hops < 20) {
-        const { id: upId, depth } = queue.shift();
-        if (visited.has(upId)) continue;
-        visited.add(upId);
-        hops++;
-        const upNode = app.graph.getNodeById?.(upId);
-        if (!upNode) continue;
-        const found = extractMediaFromNode(upNode, onAsyncReady);
-        if (found) return { ...found, direct: depth === 1 };
-        for (const upLink of getMediaInputLinks(upNode)) {
-            if (!visited.has(upLink.origin_id)) queue.push({ id: upLink.origin_id, depth: depth + 1 });
-        }
-    }
-    return null;
-}
-
-export function collectUpstreamNodeIds(node) {
-    const app = getApp();
-    const ids = new Set();
-    if (!node || !app.graph) return ids;
-    const queue = [];
-    for (const link of getMediaInputLinks(node)) queue.push(link.origin_id);
-    while (queue.length > 0 && ids.size < 24) {
-        const upId = queue.shift();
-        if (ids.has(upId) || upId === node.id) continue;
-        ids.add(upId);
-        const upNode = app.graph.getNodeById?.(upId);
-        if (upNode) {
-            for (const upLink of getMediaInputLinks(upNode)) queue.push(upLink.origin_id);
-        }
-    }
-    return ids;
-}
-
-function collectNodeParams(node) {
-    const params = { ...(node?.properties?.filmlabVirtualWidgets || {}) };
-    if (!node?.widgets) return params;
-    for (const w of node.widgets) {
-        if (!w || !w.name || w.name === "filmlab_editor_bar" || w.name === "filmlab_preview") continue;
-        params[w.name] = w.value;
-    }
-    return params;
-}
-
-function computeImageClickNormalized(imgEl, clientX, clientY) {
-    const rect = imgEl.getBoundingClientRect();
-    const nw = imgEl.naturalWidth || 1;
-    const nh = imgEl.naturalHeight || 1;
-    if (rect.width <= 0 || rect.height <= 0) return { cx: 0.5, cy: 0.5 };
-    const boxAspect = rect.width / rect.height;
-    const imgAspect = nw / nh;
-    let drawW = rect.width;
-    let drawH = rect.height;
-    let offsetX = 0;
-    let offsetY = 0;
-    if (imgAspect > boxAspect) {
-        drawH = rect.width / imgAspect;
-        offsetY = (rect.height - drawH) * 0.5;
-    } else {
-        drawW = rect.height * imgAspect;
-        offsetX = (rect.width - drawW) * 0.5;
-    }
-    const relX = (clientX - rect.left - offsetX) / Math.max(drawW, 1);
-    const relY = (clientY - rect.top - offsetY) / Math.max(drawH, 1);
-    return { cx: Math.min(1.0, Math.max(0.0, relX)), cy: Math.min(1.0, Math.max(0.0, relY)) };
-}
-
-function writeWidgetValue(node, w, value, fireCallback = true) {
-    if (!w) return;
-    w.value = value;
-    if (w.inputEl) {
-        if (w.inputEl.type === "checkbox") w.inputEl.checked = Boolean(value);
-        else w.inputEl.value = value;
-    }
-    if (fireCallback && typeof w.callback === "function") {
-        w.callback(value);
-    }
-    if (typeof node.onWidgetChanged === "function") {
-        node.onWidgetChanged(w.name, value, undefined, w);
-    }
 }
 
 export function attachFilmLabNode(node) {
@@ -325,6 +93,11 @@ export function attachFilmLabNode(node) {
         cx: 0.5,
         cy: 0.5,
         bypass: false,
+        compareMode: "film",
+        splitPos: 0.5,
+        previewMotion: false,
+        previewFrame: 0,
+        rawOutputSignal: false,
         ownOutput: null,
         inputCacheId: null,
         expiredCacheIds: new Set(),
@@ -352,14 +125,38 @@ export function attachFilmLabNode(node) {
         }
     }
 
+    const findWidget = (name) => node.widgets?.find((cw) => cw?.name === name) || null;
+
+    function readParamValue(name) {
+        const w = findWidget(name);
+        if (w) return w.value;
+        const vw = node.properties?.filmlabVirtualWidgets;
+        if (vw && Object.prototype.hasOwnProperty.call(vw, name)) return vw[name];
+        return DEFAULT_PARAMS[name];
+    }
+
+    function writeParamValue(name, value, fireCallback = true) {
+        const w = findWidget(name);
+        node.properties = node.properties || {};
+        node.properties.filmlabVirtualWidgets = node.properties.filmlabVirtualWidgets || {};
+        if (w) {
+            writeWidgetValue(node, w, value, fireCallback);
+            if (Object.prototype.hasOwnProperty.call(node.properties.filmlabVirtualWidgets, name)) {
+                delete node.properties.filmlabVirtualWidgets[name];
+            }
+        } else {
+            node.properties.filmlabVirtualWidgets[name] = value;
+        }
+    }
+
     const bar = document.createElement("div");
     bar.className = "filmlab-node-bar";
 
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "filmlab-node-open-btn";
-    openBtn.textContent = "Open Editor";
-    openBtn.title = "Open Fullscreen FilmLab Studio v2";
+    openBtn.textContent = "Open Studio 2.0";
+    openBtn.title = "Open Fullscreen FilmLab Studio 2.0";
 
     const statusSpinner = document.createElement("span");
     statusSpinner.className = "fl-spinner fl-spinner-sm";
@@ -401,10 +198,10 @@ export function attachFilmLabNode(node) {
     }
 
     function updateStatusBar() {
-        const stock = node.widgets?.find((w) => w?.name === "film_stock")?.value || "Kodak Vision3 500T";
-        const fmt = node.widgets?.find((w) => w?.name === "film_format")?.value || "35mm 4-Perf";
-        const outW = node.widgets?.find((w) => w?.name === "output_space")?.value || "sRGB";
-        const inW = node.widgets?.find((w) => w?.name === "input_space")?.value || "Auto (Detect)";
+        const stock = readParamValue("film_stock") || "Kodak Vision3 500T";
+        const fmt = readParamValue("film_format") || "35mm 4-Perf";
+        const outW = readParamValue("output_space") || "sRGB";
+        const inW = readParamValue("input_space") || "Auto (Detect)";
         const effOut = !outW || outW === "Match Input" ? inW : outW;
         const nonSrgbOut = effOut && effOut !== "sRGB" && effOut !== "Auto (Detect)";
         statusEl.className = nonSrgbOut ? "filmlab-node-status warn" : "filmlab-node-status";
@@ -458,11 +255,9 @@ export function attachFilmLabNode(node) {
         if (!Array.isArray(node.widgets)) return;
         let changed = false;
         for (const [toggleName, children] of Object.entries(SECTION_CHILDREN)) {
-            const tw = node.widgets.find((w) => w?.name === toggleName);
-            const vw = node.properties?.filmlabVirtualWidgets?.[toggleName];
-            const enabled = tw ? Boolean(tw.value) : vw !== undefined ? Boolean(vw) : true;
+            const enabled = Boolean(readParamValue(toggleName));
             for (const childName of children) {
-                const cw = node.widgets.find((w) => w?.name === childName);
+                const cw = findWidget(childName);
                 if (!cw) continue;
                 if (Boolean(cw.disabled) !== !enabled) changed = true;
                 cw.disabled = !enabled;
@@ -472,33 +267,28 @@ export function attachFilmLabNode(node) {
     }
 
     function snapshotWatchedWidgets() {
-        const pw = node.widgets?.find((cw) => cw?.name === "optics_preset");
-        state.lastOpticsPreset = pw ? pw.value : "Modern Cinema (Clean)";
+        state.lastOpticsPreset = readParamValue("optics_preset") ?? "Modern Cinema (Clean)";
         state.lastOpticsSnapshot = {};
         for (const field of OPTICS_PRESET_FIELDS) {
-            const fw = node.widgets?.find((cw) => cw?.name === field);
+            const fw = findWidget(field);
             if (fw) state.lastOpticsSnapshot[field] = fw.value;
         }
         state.lastGrainSnapshot = {};
         for (const field of STOCK_GRAIN_FIELDS) {
-            const gw = node.widgets?.find((cw) => cw?.name === field);
+            const gw = findWidget(field);
             if (gw) state.lastGrainSnapshot[field] = gw.value;
         }
-        const sw = node.widgets?.find((cw) => cw?.name === "film_stock");
-        state.lastFilmStock = sw ? sw.value : "Kodak Vision3 500T";
+        state.lastFilmStock = readParamValue("film_stock") ?? "Kodak Vision3 500T";
     }
     snapshotWatchedWidgets();
 
     function applyStockGrainToSliders(stockName) {
-        const cfg = STOCK_GRAIN_PRESETS[stockName];
-        if (!cfg || !Array.isArray(node.widgets)) return false;
+        const cfg = getStockGrainConfig(stockName);
+        if (!cfg) return false;
         withBulkUpdate(() => {
             for (const [k, v] of Object.entries(cfg)) {
-                const tw = node.widgets.find((cw) => cw?.name === k);
-                if (tw) {
-                    writeWidgetValue(node, tw, v, true);
-                    state.lastGrainSnapshot[k] = v;
-                }
+                writeParamValue(k, v, true);
+                state.lastGrainSnapshot[k] = v;
             }
             node.setDirtyCanvas?.(true, true);
             app.graph?.setDirtyCanvas?.(true, true);
@@ -509,14 +299,11 @@ export function attachFilmLabNode(node) {
     function applyOpticsPresetToSliders(presetName) {
         const cfg = OPTICS_PRESETS[presetName];
         state.lastOpticsPreset = presetName;
-        if (!cfg || Object.keys(cfg).length === 0 || !Array.isArray(node.widgets)) return false;
+        if (!cfg || Object.keys(cfg).length === 0) return false;
         withBulkUpdate(() => {
             for (const [k, v] of Object.entries(cfg)) {
-                const tw = node.widgets.find((cw) => cw?.name === k);
-                if (tw) {
-                    writeWidgetValue(node, tw, v, true);
-                    state.lastOpticsSnapshot[k] = v;
-                }
+                writeParamValue(k, v, true);
+                state.lastOpticsSnapshot[k] = v;
             }
             node.setDirtyCanvas?.(true, true);
             app.graph?.setDirtyCanvas?.(true, true);
@@ -548,10 +335,9 @@ export function attachFilmLabNode(node) {
         }
         if (OPTICS_PRESET_FIELDS.has(wName)) {
             state.lastOpticsSnapshot[wName] = wVal;
-            const pw = node.widgets?.find((cw) => cw?.name === "optics_preset");
-            if (pw && pw.value !== "Custom (Manual)") {
+            if (readParamValue("optics_preset") !== "Custom (Manual)") {
                 withBulkUpdate(() => {
-                    writeWidgetValue(node, pw, "Custom (Manual)", false);
+                    writeParamValue("optics_preset", "Custom (Manual)", false);
                     state.lastOpticsPreset = "Custom (Manual)";
                     node.setDirtyCanvas?.(true, true);
                     app.graph?.setDirtyCanvas?.(true, true);
@@ -562,23 +348,10 @@ export function attachFilmLabNode(node) {
     }
 
     function setWidgetValueFromExternal(name, value) {
-        const w = node.widgets?.find((cw) => cw?.name === name);
-        if (!w) {
-            node.properties = node.properties || {};
-            node.properties.filmlabVirtualWidgets = node.properties.filmlabVirtualWidgets || {};
-            node.properties.filmlabVirtualWidgets[name] = value;
-            if (Object.prototype.hasOwnProperty.call(SECTION_CHILDREN, name)) {
-                syncSectionVisibility();
-            }
-            updateStatusBar();
-            node.setDirtyCanvas?.(true, true);
-            app.graph?.setDirtyCanvas?.(true, true);
-            return;
-        }
         state._updatingFromStudio = true;
         try {
             withBulkUpdate(() => {
-                writeWidgetValue(node, w, value, true);
+                writeParamValue(name, value, true);
                 syncPresetChangeFromWidget(name, value);
                 if (Object.prototype.hasOwnProperty.call(SECTION_CHILDREN, name)) {
                     syncSectionVisibility();
@@ -592,6 +365,67 @@ export function attachFilmLabNode(node) {
         }
     }
 
+    function captureParamSnapshot() {
+        const params = {};
+        for (const key of Object.keys(DEFAULT_PARAMS)) {
+            params[key] = readParamValue(key);
+        }
+        return { params, matchStockGrain: Boolean(node.properties.filmlabMatchStockGrain) };
+    }
+
+    function applyParamSnapshot(snapshot) {
+        if (!snapshot || !snapshot.params) return;
+        state._updatingFromStudio = true;
+        try {
+            withBulkUpdate(() => {
+                for (const [k, v] of Object.entries(snapshot.params)) {
+                    if (Object.prototype.hasOwnProperty.call(DEFAULT_PARAMS, k) && v !== undefined) {
+                        writeParamValue(k, v, true);
+                    }
+                }
+                node.properties.filmlabMatchStockGrain = Boolean(snapshot.matchStockGrain);
+                snapshotWatchedWidgets();
+                syncSectionVisibility();
+                updateStatusBar();
+            });
+            node.setDirtyCanvas?.(true, true);
+            app.graph?.setDirtyCanvas?.(true, true);
+        } finally {
+            state._updatingFromStudio = false;
+        }
+    }
+
+    function resetStageDefaults(colId) {
+        const colDef = STUDIO_COLUMNS.find((c) => c.id === colId);
+        if (!colDef) return false;
+        const keys = new Set();
+        if (colDef.toggle) keys.add(colDef.toggle);
+        for (const spec of [...colDef.basic, ...colDef.advanced]) {
+            if (Object.prototype.hasOwnProperty.call(DEFAULT_PARAMS, spec.name)) {
+                keys.add(spec.name);
+            }
+        }
+        state._updatingFromStudio = true;
+        try {
+            withBulkUpdate(() => {
+                for (const k of keys) {
+                    writeParamValue(k, DEFAULT_PARAMS[k], true);
+                }
+                if (colId === "grain") {
+                    node.properties.filmlabMatchStockGrain = false;
+                }
+                snapshotWatchedWidgets();
+                syncSectionVisibility();
+                updateStatusBar();
+            });
+            node.setDirtyCanvas?.(true, true);
+            app.graph?.setDirtyCanvas?.(true, true);
+        } finally {
+            state._updatingFromStudio = false;
+        }
+        return true;
+    }
+
     function getMatchStockGrain() {
         return Boolean(node.properties.filmlabMatchStockGrain);
     }
@@ -599,7 +433,7 @@ export function attachFilmLabNode(node) {
     function setMatchStockGrain(enabled) {
         node.properties.filmlabMatchStockGrain = Boolean(enabled);
         if (enabled) {
-            const curStock = node.widgets?.find((w) => w?.name === "film_stock")?.value || "Kodak Vision3 500T";
+            const curStock = readParamValue("film_stock") || "Kodak Vision3 500T";
             applyStockGrainToSliders(curStock);
         }
     }
@@ -642,7 +476,7 @@ export function attachFilmLabNode(node) {
     }
 
     function buildPreviewParamsForSource(source) {
-        const params = collectNodeParams(node);
+        const params = { ...DEFAULT_PARAMS, ...collectNodeParams(node) };
         const usingCacheId = Boolean(source?.cache_id);
         if (
             !usingCacheId &&
@@ -730,18 +564,14 @@ export function attachFilmLabNode(node) {
     }
 
     function resetAllDefaults() {
-        if (!Array.isArray(node.widgets)) return;
         withBulkUpdate(() => {
-            for (const w of node.widgets) {
-                if (!w || w === domWidget || w.name === "filmlab_editor_bar") continue;
-                const targetVal = Object.prototype.hasOwnProperty.call(DEFAULT_PARAMS, w.name)
-                    ? DEFAULT_PARAMS[w.name]
-                    : w._filmlabInitialValue;
-                if (targetVal !== undefined) writeWidgetValue(node, w, targetVal, true);
+            node.properties.filmlabVirtualWidgets = {};
+            for (const [k, v] of Object.entries(DEFAULT_PARAMS)) {
+                writeParamValue(k, v, true);
             }
             node.properties.filmlabMatchStockGrain = false;
-            node.properties.filmlabVirtualWidgets = {};
             state.bypass = false;
+            state.compareMode = "film";
             snapshotWatchedWidgets();
             syncSectionVisibility();
             updateStatusBar();
@@ -749,17 +579,40 @@ export function attachFilmLabNode(node) {
         });
     }
 
+    function syncStockWidgetOptions(presets) {
+        if (!Array.isArray(presets) || !presets.length) return;
+        const names = presets.map((p) => p.name).filter(Boolean);
+        const sw = findWidget("film_stock");
+        if (sw && sw.options && names.length) {
+            sw.options.values = names;
+        }
+        if (PICKER_DEFS.film_stock && names.length) {
+            PICKER_DEFS.film_stock.count = names.length;
+        }
+        if (PARAM_SPECS.film_stock && names.length) {
+            PARAM_SPECS.film_stock.options = names;
+        }
+        state._onSyncHeader?.();
+    }
+
     function openEditor() {
+        ensurePresetsHydrated(api, syncStockWidgetOptions);
         openFullscreenStudio(node, state, {
             getActiveSource,
             clearInputCache,
             buildPreviewParams: buildPreviewParamsForSource,
+            getParamValue: readParamValue,
             setWidgetValue: setWidgetValueFromExternal,
             fetchUpstream: fetchUpstreamFrame,
             resetDefaults: resetAllDefaults,
+            resetStageDefaults,
+            captureSnapshot: captureParamSnapshot,
+            applySnapshot: applyParamSnapshot,
             getMatchStockGrain,
             setMatchStockGrain,
             computeClickNorm: computeImageClickNormalized,
+            returnFocusEl: openBtn,
+            onPresetsReloaded: syncStockWidgetOptions,
         });
     }
 
@@ -798,18 +651,18 @@ export function attachFilmLabNode(node) {
             relayoutNodeSize(false);
         }
         let changed = false;
-        const sw = node.widgets.find((cw) => cw?.name === "film_stock");
+        const sw = findWidget("film_stock");
         if (sw && sw.value !== state.lastFilmStock) {
             syncPresetChangeFromWidget("film_stock", sw.value);
             changed = true;
         }
-        const pw = node.widgets.find((cw) => cw?.name === "optics_preset");
+        const pw = findWidget("optics_preset");
         if (pw && pw.value !== state.lastOpticsPreset) {
             syncPresetChangeFromWidget("optics_preset", pw.value);
             changed = true;
         }
         for (const field of OPTICS_PRESET_FIELDS) {
-            const fw = node.widgets.find((cw) => cw?.name === field);
+            const fw = findWidget(field);
             if (fw && state.lastOpticsSnapshot[field] !== undefined && fw.value !== state.lastOpticsSnapshot[field]) {
                 syncPresetChangeFromWidget(field, fw.value);
                 changed = true;
@@ -817,7 +670,7 @@ export function attachFilmLabNode(node) {
             }
         }
         for (const field of STOCK_GRAIN_FIELDS) {
-            const gw = node.widgets.find((cw) => cw?.name === field);
+            const gw = findWidget(field);
             if (gw && state.lastGrainSnapshot[field] !== undefined && gw.value !== state.lastGrainSnapshot[field]) {
                 syncPresetChangeFromWidget(field, gw.value);
                 changed = true;
@@ -839,6 +692,7 @@ export function attachFilmLabNode(node) {
     node.onConfigure = function () {
         const res = origOnConfigure?.apply(this, arguments);
         setTimeout(() => {
+            if (state.removed) return;
             snapshotWatchedWidgets();
             state.lastShowAdvanced = isShowAdvancedEnabled(node);
             syncSectionVisibility();
@@ -926,21 +780,17 @@ export function attachFilmLabNode(node) {
         }
         finishPendingFetch(true);
     };
-    node._filmlabInvalidateInputCache = () => {
-        clearInputCache();
-    };
+    node._filmlabInvalidateInputCache = () => clearInputCache();
     node._filmlabScheduleRefresh = () => {
         updateStatusBar();
         state._onExternalRefresh?.();
     };
     node._filmlabOpenEditor = openEditor;
+    node._filmlabCloseEditor = () => state._closeStudio?.();
 
+    ensurePresetsHydrated(api, syncStockWidgetOptions);
     relayoutNodeSize(true);
     syncSectionVisibility();
     updateStatusBar();
-    setTimeout(() => {
-        relayoutNodeSize(true);
-        syncSectionVisibility();
-        updateStatusBar();
-    }, 80);
+    setTimeout(() => { if (!state.removed) { relayoutNodeSize(true); syncSectionVisibility(); updateStatusBar(); } }, 80);
 }

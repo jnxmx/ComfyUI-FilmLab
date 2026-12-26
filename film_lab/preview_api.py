@@ -586,10 +586,25 @@ def render_option_gallery(
     raise ValueError(f"Unsupported gallery field: {field_name}")
 
 
-def _cap_preview_quality(quality: str) -> str:
+def _resolve_motion_kwarg(p: Dict[str, Any], key: str, default: float) -> float:
+    preset_name = str(p.get("optics_preset", "Custom (Manual)"))
+    opt_cfg = OPTICS_PRESETS.get(preset_name, {})
+    opt_def = OPTICS_PRESETS["Modern Cinema (Clean)"]
+    if key not in p:
+        return float(opt_cfg.get(key, default))
+    cur_val = float(p[key])
+    if not opt_cfg or preset_name == "Modern Cinema (Clean)":
+        return cur_val
+    def_val = float(opt_def.get(key, default))
+    return float(opt_cfg[key]) if abs(cur_val - def_val) < 1e-6 else cur_val
+
+
+def _cap_preview_quality(quality: str, mode: str = "fit", max_fit_size: int = 512) -> str:
     q = str(quality or "balanced")
-    if q in ("high", "ultra"):
-        return "balanced"
+    if mode == "crop":
+        return q
+    if q == "ultra" and not torch.cuda.is_available() and int(max_fit_size) > 768:
+        return "high"
     return q
 
 
@@ -623,6 +638,9 @@ def render_preview_tensor(
     max_fit_size: int = 512,
     bypass: bool = False,
     backend: str = "auto",
+    preview_frame: int = 0,
+    preview_motion: bool = False,
+    raw_output_signal: bool = False,
 ) -> Tuple[torch.Tensor, Tuple[int, int], Tuple[int, int, int, int]]:
     """Render a Fit or exact 1:1 100%-Crop preview tensor for any FilmLab node.
 
@@ -693,12 +711,18 @@ def render_preview_tensor(
         if film_format == "Custom (Pixels)":
             grain_radius = max(0.005, grain_radius * rad_scale)
 
-        quality = _cap_preview_quality(str(p.get("quality", "balanced")))
+        quality = _cap_preview_quality(str(p.get("quality", "balanced")), mode=mode, max_fit_size=max_fit_size)
         seed = int(p.get("seed", 12345))
         be = str(p.get("backend", backend))
 
         if node_class == "FilmLabEmulation":
             opt_args = _resolve_optics_kwargs(p)
+            eff_dither = str(p["dither"]) if "dither" in p else "Off"
+            motion_active = bool(preview_motion) or int(preview_frame) > 0
+            eff_weave = _resolve_motion_kwarg(p, "gate_weave", 0.50) if motion_active else 0.0
+            eff_breath = _resolve_motion_kwarg(p, "film_breath", 0.0) if motion_active else 0.0
+            eff_temporal = str(p.get("temporal_seed", "per_frame")) if motion_active else "fixed"
+            eff_frame_offset = max(0, int(preview_frame))
 
             out_patch = run_film_pipeline_streaming(
                 patch,
@@ -722,8 +746,8 @@ def render_preview_tensor(
                 optics_preset="Custom (Manual)",
                 highlight_expansion=float(p.get("highlight_expansion", 0.65)),
                 **opt_args,
-                gate_weave=0.0,
-                film_breath=0.0,
+                gate_weave=eff_weave,
+                film_breath=eff_breath,
                 gate_overscan=0.0,
                 callier_factor=float(p.get("callier_factor", 0.20)),
                 exposure_ev=float(p.get("exposure_ev", 0.0)),
@@ -739,9 +763,9 @@ def render_preview_tensor(
                 subtractive_sat_offset=float(p.get("subtractive_sat_offset", 0.0)),
                 shadow_toe_offset=float(p.get("shadow_toe_offset", 0.0)),
                 black_lift_offset=float(p.get("black_lift_offset", 0.0)),
-                dither="Off",
+                dither=eff_dither,
                 seed=seed,
-                temporal_seed="fixed",
+                temporal_seed=eff_temporal,
                 constant_planes=bool(p.get("constant_planes", False)),
                 augment_radius_jitter=float(p.get("augment_radius_jitter", 0.0)),
                 input_space=eff_in_space,
@@ -751,8 +775,11 @@ def render_preview_tensor(
                 reference_frame_width=ref_w,
                 crop_uv_rect=crop_uv_rect,
                 full_aspect=full_aspect,
+                frame_offset=eff_frame_offset,
             )
-            if eff_out_space != "sRGB" or float(out_patch.max().item()) > 1.05 or float(out_patch.min().item()) < -0.01:
+            if not raw_output_signal and (
+                eff_out_space != "sRGB" or float(out_patch.max().item()) > 1.05 or float(out_patch.min().item()) < -0.01
+            ):
                 out_patch = to_display_srgb(out_patch, eff_out_space)
         elif node_class == "FilmLab":
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1088,6 +1115,9 @@ def register_preview_routes() -> None:
                 crop_size = int(payload.get("crop_size", 384))
                 max_fit_size = int(payload.get("max_fit_size", 512))
                 bypass = bool(payload.get("bypass", False))
+                preview_frame = int(payload.get("preview_frame", 0))
+                preview_motion = bool(payload.get("preview_motion", False))
+                raw_output_signal = bool(payload.get("raw_output_signal", False))
 
                 def _work() -> Tuple[bytes, Tuple[int, int], Tuple[int, int, int, int]]:
                     with _GPU_RENDER_LOCK:
@@ -1102,6 +1132,9 @@ def register_preview_routes() -> None:
                             crop_size=crop_size,
                             max_fit_size=max_fit_size,
                             bypass=bypass,
+                            preview_frame=preview_frame,
+                            preview_motion=preview_motion,
+                            raw_output_signal=raw_output_signal,
                         )
                         return _tensor_to_png_bytes(prev_tensor), orig_hw, crop_box
 

@@ -391,7 +391,7 @@ export const DEFAULT_PARAMS = {
 };
 
 export const PICKER_DEFS = {
-    film_stock: { title: "Film Stock Library", label: "Film Stock", searchable: true, count: 24, isCrop: false },
+    film_stock: { title: "Film Stock Library", label: "Film Stock", searchable: true, count: 32, isCrop: false },
     readout_mode: { title: "Print & Scanner Readout", label: "Print / Readout", searchable: false, count: 6, isCrop: false },
     optics_preset: { title: "Optical Look Presets", label: "Optics Look", searchable: false, count: 9, isCrop: false },
     film_format: { title: "Film Gauge & Gate (1:1 Crop)", label: "Film Format", searchable: false, count: 6, isCrop: true },
@@ -402,9 +402,160 @@ export const PICKER_DEFS = {
     output_space: { title: "Output Encoding Signal", label: "Output Space", searchable: true, count: 15, isCrop: false },
 };
 
+const BASE_COLOR_SPACES = [
+    "sRGB", "Rec.709", "Linear", "HDR", "HDR ACEScct", "HDR LogC3", "HDR PQ",
+    "ACEScg", "ARRI LogC3", "ARRI LogC4", "Sony S-Log3", "DaVinci Intermediate", "RED Log3G10", "Cineon",
+];
+export const INPUT_SPACE_OPTIONS = ["Auto (Detect)", ...BASE_COLOR_SPACES];
+export const OUTPUT_SPACE_OPTIONS = ["Match Input", ...BASE_COLOR_SPACES];
+export const FILM_FORMAT_OPTIONS = ["65mm IMAX", "35mm VistaVision", "35mm 4-Perf", "Super 16mm", "Super 8", "Custom (Pixels)"];
+export const READOUT_MODE_OPTIONS = [
+    "Scanner (Direct)", "Scanner (Frontier SP-3000)", "Scanner (Noritsu HS-1800)",
+    "Kodak 2383 Print", "Fuji 3513 Print", "Kodak Endura Paper (RA-4)",
+];
+export const ILLUMINANT_OPTIONS = ["Auto (Stock Balanced)", "Daylight 5500K", "Tungsten 3200K", "Daylight + 85B Filter", "Tungsten + 80A Filter"];
+export const DIFFUSION_FILTER_OPTIONS = ["Black Pro-Mist", "Glimmerglass", "Hollywood Black Magic"];
+export const SQUEEZE_OPTIONS = ["1.0x", "1.33x", "1.5x", "1.8x", "2.0x"];
+export const FLARE_TINT_OPTIONS = ["Blue", "Amber", "Neutral"];
+export const GRAIN_MODE_OPTIONS = ["dye_clouds", "luminance", "rgb"];
+export const QUALITY_OPTIONS = ["balanced", "fast", "high", "ultra", "draft"];
+export const TEMPORAL_SEED_OPTIONS = ["per_frame", "fixed"];
+export const BACKEND_OPTIONS = ["auto", "cuda", "triton", "pytorch"];
+export const DITHER_OPTIONS = ["8-bit", "10-bit", "Off"];
+export const PRINT_READOUT_MODES = new Set(["Kodak 2383 Print", "Fuji 3513 Print", "Kodak Endura Paper (RA-4)"]);
+export const BUILTIN_LOOK_NAMES = [
+    "Cinema: Desert Amber 2049", "Cinema: Hong Kong 2000", "Cinema: Neo-Noir 1999", "Cinema: Nordic Winter",
+    "Cinema: Pastel Storybook", "Cinema: Silver Noir (B&W)", "Cinema: Teal & Orange 2383", "Cinema: Tokyo Neon Night",
+];
+export const FILM_STOCK_OPTIONS = [...Object.keys(STOCK_GRAIN_PRESETS), ...BUILTIN_LOOK_NAMES];
+export const OPTICS_PRESET_OPTIONS = Object.keys(OPTICS_PRESETS);
+
+export const DYNAMIC_STOCK_GRAIN_PRESETS = {};
+const _stockBwFlags = new Map([
+    ["Kodak Tri-X 400 (B&W)", true],
+    ["Ilford HP5 Plus (B&W)", true],
+    ["Kodak 5222 Double-X (B&W)", true],
+    ["Ilford Delta 100 (B&W)", true],
+    ["Cinema: Silver Noir (B&W)", true],
+]);
+
+export function registerDynamicStockPresets(items) {
+    if (!Array.isArray(items)) return;
+    for (const it of items) {
+        if (!it?.name) continue;
+        const g = it.grain || (typeof it.grain_radius === "number"
+            ? { grain_radius: it.grain_radius, grain_strength: it.grain_strength, grain_dev: it.grain_dev }
+            : null);
+        if (g && typeof g.grain_radius === "number") {
+            DYNAMIC_STOCK_GRAIN_PRESETS[it.name] = {
+                grain_radius: g.grain_radius,
+                grain_strength: g.grain_strength,
+                grain_dev: g.grain_dev,
+            };
+        }
+        if (typeof it.bw === "boolean") _stockBwFlags.set(it.name, it.bw);
+    }
+}
+
+export function getStockGrainConfig(stockName) {
+    return DYNAMIC_STOCK_GRAIN_PRESETS[stockName] || STOCK_GRAIN_PRESETS[stockName] || null;
+}
+
+export function isStockBW(stockName) {
+    if (_stockBwFlags.has(stockName)) return Boolean(_stockBwFlags.get(stockName));
+    return String(stockName || "").includes("(B&W)");
+}
+
+// Single source of truth mirroring FilmLabEmulation.INPUT_TYPES()["required"] (immune to LiteGraph 10x step).
+const _sl = (min, max, step, def, precision, unit = "") => ({ kind: "slider", min, max, step, default: def, precision, unit });
+const _cb = (options, def) => ({ kind: "combo", options, default: def });
+const _bl = (def) => ({ kind: "bool", default: def });
+
+export const PARAM_SPECS = {
+    film_format: _cb(FILM_FORMAT_OPTIONS, "35mm 4-Perf"),
+    input_space: _cb(INPUT_SPACE_OPTIONS, "Auto (Detect)"),
+    seed: { kind: "int", min: 0, max: 0x7FFFFFFF, step: 1, default: 12345, precision: 0, unit: "" },
+    output_space: _cb(OUTPUT_SPACE_OPTIONS, "sRGB"),
+    chunk_size: _sl(1, 32, 1, 8, 0, "fr"),
+    enable_grain: _bl(true),
+    grain_radius: _sl(0.01, 1.50, 0.01, 0.13, 2, ""),
+    grain_strength: _sl(0.0, 1.0, 0.02, 0.32, 2, ""),
+    quality: _cb(QUALITY_OPTIONS, "balanced"),
+    grain_mode: _cb(GRAIN_MODE_OPTIONS, "dye_clouds"),
+    print_grain_strength: _sl(0.0, 1.0, 0.05, 0.35, 2, ""),
+    cloud_softness: _sl(0.0, 2.5, 0.05, 1.0, 2, ""),
+    grain_dev: _sl(0.0, 0.60, 0.01, 0.22, 2, ""),
+    sigma_filter: _sl(0.0, 1.50, 0.01, 0.65, 2, "px"),
+    color_correlation: _sl(0.0, 1.0, 0.02, 0.68, 2, ""),
+    augment_radius_jitter: _sl(0.0, 0.50, 0.01, 0.0, 2, ""),
+    temporal_seed: _cb(TEMPORAL_SEED_OPTIONS, "per_frame"),
+    constant_planes: _bl(false),
+    backend: _cb(BACKEND_OPTIONS, "auto"),
+    enable_lens_optics: _bl(true),
+    optics_preset: _cb(OPTICS_PRESET_OPTIONS, "Modern Cinema (Clean)"),
+    lens_vignette: _sl(0.0, 2.0, 0.05, 0.0, 2, ""),
+    diffusion_strength: _sl(0.0, 1.5, 0.05, 0.0, 2, ""),
+    lens_diffusion_filter: _cb(DIFFUSION_FILTER_OPTIONS, "Black Pro-Mist"),
+    anamorphic_squeeze: _cb(SQUEEZE_OPTIONS, "1.0x"),
+    lens_edge_softness: _sl(0.0, 1.5, 0.05, 0.0, 2, ""),
+    chromatic_aberration: _sl(0.0, 2.0, 0.05, 0.0, 2, ""),
+    anamorphic_flare: _sl(0.0, 1.5, 0.05, 0.0, 2, ""),
+    anamorphic_flare_tint: _cb(FLARE_TINT_OPTIONS, "Blue"),
+    veiling_glare: _sl(0.0, 3.0, 0.05, 0.60, 2, ""),
+    pre_mtf_blur: _sl(0.0, 6.0, 0.05, 0.0, 2, "px"),
+    enable_halation_gate: _bl(true),
+    halation_strength: _sl(0.0, 2.0, 0.02, 0.28, 2, ""),
+    turbidity_strength: _sl(0.0, 2.5, 0.05, 0.75, 2, ""),
+    film_damage: _sl(0.0, 2.0, 0.05, 0.0, 2, ""),
+    halation_radius: _sl(2.0, 120.0, 1.0, 28.0, 0, "px"),
+    halation_aura: _sl(0.0, 2.0, 0.05, 0.25, 2, ""),
+    halation_threshold: _sl(0.0, 1.50, 0.02, 0.62, 2, ""),
+    bloom_strength: _sl(0.0, 1.0, 0.02, 0.06, 2, ""),
+    highlight_expansion: _sl(0.0, 3.0, 0.05, 0.65, 2, ""),
+    gate_weave: _sl(0.0, 3.0, 0.05, 0.50, 2, ""),
+    film_breath: _sl(0.0, 2.0, 0.05, 0.0, 2, ""),
+    callier_factor: _sl(0.0, 1.0, 0.05, 0.20, 2, ""),
+    scanner_acutance: _sl(0.0, 1.0, 0.02, 0.08, 2, ""),
+    enable_film_color: _bl(true),
+    film_stock: _cb(FILM_STOCK_OPTIONS, "Kodak Vision3 500T"),
+    readout_mode: _cb(READOUT_MODE_OPTIONS, "Scanner (Direct)"),
+    exposure_ev: _sl(-3.0, 3.0, 0.1, 0.0, 1, "EV"),
+    push_pull: _sl(-2.0, 3.0, 0.25, 0.0, 2, "EV"),
+    bleach_bypass: _sl(0.0, 1.0, 0.05, 0.0, 2, ""),
+    warmth: _sl(-1.0, 1.0, 0.02, 0.0, 2, ""),
+    color_strength: _sl(0.0, 1.5, 0.02, 0.85, 2, ""),
+    illuminant_filter: _cb(ILLUMINANT_OPTIONS, "Auto (Stock Balanced)"),
+    printer_red: _sl(-15.0, 15.0, 0.5, 0.0, 1, "pt"),
+    printer_green: _sl(-15.0, 15.0, 0.5, 0.0, 1, "pt"),
+    printer_blue: _sl(-15.0, 15.0, 0.5, 0.0, 1, "pt"),
+    pre_flash: _sl(0.0, 0.15, 0.005, 0.0, 3, ""),
+    dir_strength: _sl(0.0, 2.5, 0.05, 0.85, 2, ""),
+    subtractive_sat_offset: _sl(-0.5, 0.8, 0.02, 0.0, 2, ""),
+    shadow_toe_offset: _sl(-0.3, 0.5, 0.02, 0.0, 2, ""),
+    black_lift_offset: _sl(-0.02, 0.05, 0.002, 0.0, 3, ""),
+    dither: _cb(DITHER_OPTIONS, "8-bit"),
+};
+
+export function getControlDependencyHint(name, getVal, uiState = {}) {
+    const rm = String(getVal("readout_mode") || "Scanner (Direct)");
+    if (name === "print_grain_strength" && !PRINT_READOUT_MODES.has(rm)) return "Needs Print Readout";
+    if (name === "lens_diffusion_filter" && Number(getVal("diffusion_strength") || 0) <= 1e-4) return "Glow at 0.00";
+    if (name === "anamorphic_flare_tint" && Number(getVal("anamorphic_flare") || 0) <= 1e-4) return "Flare at 0.00";
+    if (name === "sigma_filter" && String(getVal("quality") || "balanced") === "draft") return "0 in draft";
+    if ((name === "gate_weave" || name === "film_breath") && !uiState.previewMotion) return "Enable Motion";
+    if (name === "temporal_seed" && !uiState.previewMotion) return "Video / Motion";
+    if (name === "augment_radius_jitter" && !uiState.previewMotion) return "Video / Motion";
+    if (name === "subtractive_sat_offset" && isStockBW(getVal("film_stock"))) return "B&W stock";
+    return "";
+}
+
+export const GLOBAL_PARAM_NAMES = new Set(["film_format", "seed", "chunk_size", "input_space", "output_space"]);
+
 export const STUDIO_COLUMNS = [
     {
         id: "stock",
+        stage: "01",
+        shortTitle: "Stock",
         title: "Film Stock & Color",
         toggle: "enable_film_color",
         basic: [
@@ -421,6 +572,8 @@ export const STUDIO_COLUMNS = [
     },
     {
         id: "lab",
+        stage: "02",
+        shortTitle: "Lab",
         title: "Print & Lab Chemistry",
         dimWith: "enable_film_color",
         basic: [
@@ -440,6 +593,8 @@ export const STUDIO_COLUMNS = [
     },
     {
         id: "lens",
+        stage: "03",
+        shortTitle: "Lens",
         title: "Lens & Anamorphic",
         toggle: "enable_lens_optics",
         basic: [
@@ -460,6 +615,8 @@ export const STUDIO_COLUMNS = [
     },
     {
         id: "halation",
+        stage: "04",
+        shortTitle: "Halation",
         title: "Halation & Gate",
         toggle: "enable_halation_gate",
         basic: [
@@ -481,6 +638,8 @@ export const STUDIO_COLUMNS = [
     },
     {
         id: "grain",
+        stage: "05",
+        shortTitle: "Grain",
         title: "Format & Grain",
         toggle: "enable_grain",
         basic: [
